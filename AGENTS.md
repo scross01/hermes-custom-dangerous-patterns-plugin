@@ -47,6 +47,18 @@ Read-only access is fine and is used deliberately: `cli.py` imports
 `DANGEROUS_PATTERNS` to *display* built-ins, and `patterns.py` reads it to warn
 about overlap. Neither writes.
 
+### `__init__.py` must stay importable as a bare top-level module
+
+pytest's root `Package` node (the repo root has `__init__.py`) imports `__init__.py`
+standalone at setup, where a relative import raises `ImportError: attempted relative
+import with no known parent package` — and that error hits EVERY test. So module-scope
+relative imports in `__init__.py` must be guarded (`from .logfile import log_match` in
+its `try/except`) or, preferably, deferred into functions (`register()`'s
+`from .config import ...`, `_hook`'s `from .messages import ...`). An unguarded
+module-scope `from .x import y` there compiles, passes `ruff`, and detonates test
+setup. Plugin submodules (`config.py`, `patterns.py`, `messages.py`, …) have no such
+constraint — only `__init__.py`.
+
 ### Match commands the way Hermes does, not over raw text
 
 Custom block/deny rules used to be appended to `DANGEROUS_PATTERNS_COMPILED`, so
@@ -60,6 +72,11 @@ line continuations all evade a plain regex while the built-in gate catches them.
 `custom-dangerous-patterns test` uses the same matcher on purpose, so it cannot
 report "no match" for a command that will actually gate. If you add a matcher,
 add it to both, or the CLI starts lying.
+
+Message text has the same constraint. The deny block message and the approval
+prompt are built once in `messages.py`, returned by the hook AND printed by
+`custom-dangerous-patterns test` as its "presented output" section. Edit them
+there, never inline in `__init__.py` or `cli.py`.
 
 ### `rule_key` must be derived from the regex
 
@@ -185,6 +202,7 @@ test_p.set_defaults(func=_handle_test)
 | `logs.py` | Log extraction and filtering from `~/.hermes/logs/hermes.log`. Supports level/date filtering, limit, and follow (tail) mode. |
 | `__init__.py` | Calls `ctx.register_cli_command(name=..., setup_fn=cli.register_cli)` during plugin startup. Imports **no** Hermes module at module scope — everything Hermes is imported lazily inside functions, which `tests/test_core_surface.py` enforces. |
 | `patterns.py` | Matcher and config compiler. Reads `tools.approval_detection` read-only (`_command_detection_variants` for parity, `DANGEROUS_PATTERNS` for the overlap report, `detect_dangerous_command` for the runtime overlap probe). Never writes. |
+| `messages.py` | Single source of truth for the deny block message and the approval prompt text (plus the redacted/capped command preview). Returned by the hook and printed verbatim by `test`, so the CLI preview cannot drift from runtime. No Hermes imports. |
 | `config.py` | Exposes `save_config()` for config write-back and `resolve_config_path()` for CLI path display |
 
 ### CLI vs Runtime

@@ -240,6 +240,141 @@ def test_hook_deny_has_no_rule_key(init_register):
     assert "rule_key" not in result
 
 
+def test_deny_message_is_two_lines_rule_first(init_register):
+    """Same slim layout as the approval message: matched rule (attribution)
+    then the blocked command. The first line keeps the BLOCKED lead because
+    the tool result has no framing title around it."""
+    hook = _hook(init_register, DENY_CONFIG)
+    message = hook("terminal", {"command": "ruby -e 'system(\"ls\")'"})["message"]
+    lines = message.splitlines()
+    assert lines == [
+        "BLOCKED by deny pattern: Ruby system exec (custom-dangerous-patterns)",
+        "Command: ruby -e 'system(\"ls\")'",
+    ]
+    assert "To permit this command" not in message
+
+
+# ---------------------------------------------------------------------------
+# Hook: approval message shows the matched command (issue #6)
+# ---------------------------------------------------------------------------
+
+
+def _stub_agent_redact(monkeypatch, fn):
+    """Install a fake ``agent.redact`` whose redact_sensitive_text is ``fn``."""
+    agent_pkg = types.ModuleType("agent")
+    agent_redact = types.ModuleType("agent.redact")
+    agent_redact.redact_sensitive_text = fn
+    agent_pkg.redact = agent_redact
+    monkeypatch.setitem(sys.modules, "agent", agent_pkg)
+    monkeypatch.setitem(sys.modules, "agent.redact", agent_redact)
+
+
+def test_block_message_contains_command_and_description(init_register):
+    """The matched command must be visible in the approval message: Hermes
+    hardcodes the card's 'Requested command' slot to
+    ``<terminal> (plugin approval rule)``, so the message is the only channel
+    to the human (issue #6)."""
+    hook = _hook(init_register, BLOCK_CONFIG)
+    result = hook("terminal", {"command": "vultr instance list --region ams"})
+    assert result["action"] == "approve"
+    assert "Command: vultr instance list --region ams" in result["message"]
+    assert "Vultr CLI (custom-dangerous-patterns)" in result["message"]
+
+
+def test_block_message_is_two_lines_rule_first(init_register):
+    """Layout: `{desc} (custom-dangerous-patterns)` then `Command: …`, and
+    nothing else. The TUI glues the message to its `⚠ approval required ·`
+    title row, so the rule line completes that sentence and the command sits
+    below; the approval actions are rendered by every surface's own UI and
+    must NOT be repeated in the message."""
+    hook = _hook(init_register, BLOCK_CONFIG)
+    message = hook("terminal", {"command": "vultr instance list"})["message"]
+    lines = message.splitlines()
+    assert lines == [
+        "Vultr CLI (custom-dangerous-patterns)",
+        "Command: vultr instance list",
+    ]
+    assert "Approve once" not in message
+    assert "allow for this session" not in message
+
+
+def test_block_message_collapses_multiline_command(init_register):
+    """A heredoc must not explode the prompt layout."""
+    hook = _hook(init_register, BLOCK_CONFIG)
+    message = hook("terminal", {"command": "vultr instance list\n  --region  ams"})["message"]
+    assert "Command: vultr instance list --region ams" in message
+    assert "vultr instance list\n" not in message
+
+
+def test_block_message_bounds_long_command(init_register):
+    """The embedded command is capped (300 chars + ellipsis) so the
+    unbounded-reason adapters cannot be handed a giant payload."""
+    long_command = "vultr " + "x" * 5000
+    hook = _hook(init_register, BLOCK_CONFIG)
+    message = hook("terminal", {"command": long_command})["message"]
+    assert long_command not in message
+    shown = next(line for line in message.splitlines() if line.startswith("Command: "))
+    assert shown.endswith("…")
+    assert len(shown) <= len("Command: ") + 300 + 1
+
+
+def test_block_message_redacts_secrets(init_register, monkeypatch):
+    """Gateway surfaces redact the message themselves, but the CLI approval
+    prompt and the pending-approval payload do not — the plugin redacts up
+    front."""
+    _stub_agent_redact(monkeypatch, lambda s: s.replace("hunter2token", "REDACTED"))
+    hook = _hook(init_register, BLOCK_CONFIG)
+    message = hook("terminal", {"command": "vultr instance list --token hunter2token"})["message"]
+    assert "hunter2token" not in message
+    assert "Command: vultr instance list --token REDACTED" in message
+
+
+def test_block_message_survives_redaction_failure(init_register, monkeypatch):
+    """A broken redactor degrades to the raw command and the gate still
+    escalates: Hermes fails closed on hook exceptions, so a raise would block
+    every terminal call, not just this one."""
+
+    def boom(text):
+        raise RuntimeError("redactor exploded")
+
+    _stub_agent_redact(monkeypatch, boom)
+    hook = _hook(init_register, BLOCK_CONFIG)
+    result = hook("terminal", {"command": "vultr instance list --token hunter2token"})
+    assert result["action"] == "approve"
+    assert "Command: vultr instance list --token hunter2token" in result["message"]
+
+
+def test_hook_deny_uses_shared_message_builder(init_register, monkeypatch):
+    """The hook's message comes from messages.py so
+    ``custom-dangerous-patterns test`` (which prints the same builders) can
+    never drift from what the surfaces show — same parity rule as matchers."""
+    import importlib
+
+    messages_mod = importlib.import_module("hermes_plugins.messages")
+    monkeypatch.setattr(
+        messages_mod,
+        "deny_block_message",
+        lambda desc, command: f"SENTINEL-DENY {desc}",
+    )
+    hook = _hook(init_register, DENY_CONFIG)
+    result = hook("terminal", {"command": "ruby -e 'system(\"ls\")'"})
+    assert result["message"] == "SENTINEL-DENY Ruby system exec"
+
+
+def test_hook_block_uses_shared_message_builder(init_register, monkeypatch):
+    import importlib
+
+    messages_mod = importlib.import_module("hermes_plugins.messages")
+    monkeypatch.setattr(
+        messages_mod,
+        "approval_message",
+        lambda desc, command: f"SENTINEL-APPROVE {desc}",
+    )
+    hook = _hook(init_register, BLOCK_CONFIG)
+    result = hook("terminal", {"command": "vultr x"})
+    assert result["message"] == "SENTINEL-APPROVE Vultr CLI"
+
+
 # ---------------------------------------------------------------------------
 # Rule key stability -- the load-bearing property
 # ---------------------------------------------------------------------------

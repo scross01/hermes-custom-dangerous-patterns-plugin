@@ -430,9 +430,9 @@ hermes custom-dangerous-patterns test "vultr account info" --verbose
 hermes custom-dangerous-patterns test "git push --force" --skip-builtins
 ```
 
-Shows which patterns match and the result: **DENY** (blocked immediately), **APPROVAL PROMPT** (interactive prompt), **PASS** (no patterns matched), or **UNKNOWN** (no custom match, but Hermes's built-in patterns could not be read — run inside Hermes). `UNKNOWN` exists so that failing to read the built-in table is never reported as "nothing matched": that would be an overclaim.
+Output leads with the exact message a match will present, followed by the verdict — **DENY** (blocked immediately), **APPROVAL PROMPT** (interactive prompt), **PASS** (no patterns matched), or **UNKNOWN** (no custom match, but Hermes's built-in patterns could not be read — run inside Hermes) — then a single `Checks:` row summarising every gate in evaluation order, and the config path used. (Commands with no match have nothing to present, so the verdict leads those outputs on its own.) `UNKNOWN` exists so that failing to read the built-in table is never reported as "nothing matched": that would be an overclaim.
 
-Retired `allow_patterns` are listed for visibility but are never counted toward the verdict — such a command is not exempt. If one matches, the output ends with an explicit "This command is NOT exempt" note.
+Retired `allow_patterns` are ignored entirely: the output no longer references them at all — such a command is not exempt.
 
 `--verbose` shows full pattern regex and built-in matches. `--skip-builtins` omits Hermes's built-in patterns to focus on custom patterns.
 

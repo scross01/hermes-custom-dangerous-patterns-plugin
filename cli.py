@@ -157,25 +157,27 @@ def cmd_test(
       2. Block patterns (trigger approval prompt)
       3. Built-in patterns (alongside block patterns)
 
-    Allow patterns are RETIRED and are shown for visibility only. They are
-    deliberately excluded from the verdict: reporting "ALLOW" would be a lie,
-    because such a command is no longer exempt.
+    Layout is presented-first: the exact text the surfaces will present
+    leads (built by the same builders the runtime hook returns --
+    messages.py -- so this preview cannot drift), then the result panel
+    verdict, then one aligned ``Checks:`` row summarising every gate in
+    evaluation order, then the config path used. The old numbered 1-5
+    walkthrough spent most of its lines printing "(no matches)" and
+    re-stating evaluation order; the Checks row carries that in a single
+    line, and there are no section headings.
+
+    Allow patterns are RETIRED and are not referenced anywhere in the output:
+    reporting "ALLOW" would be a lie, and documenting a gate that no longer
+    exists is noise.
     """
     from .config import load_config, resolve_config_path
-    from .display import (
-        muted,
-        path_info,
-        result_panel,
-        subheading,
-        success,
-        warn_mark,
-    )
+    from .display import _s, literal, muted, result_panel, section
+    from .messages import approval_message, deny_block_message
     from .patterns import (
         _normalized_variants,
         builtin_overlaps,
         compile_all,
         get_block_patterns,
-        is_allow_pattern,
         is_deny_pattern,
     )
 
@@ -192,64 +194,28 @@ def cmd_test(
     else:
         path_display = str(config_path)
 
-    lines: list[str] = []
-    lines.append(path_info("Config", path_display))
-    lines.append("")
+    # ── Evaluate, in runtime order ─────────────────────────────────────────
 
-    # Step 1: Deny patterns
+    # Step 1: deny patterns — unconditional and promptless.
     deny_match = is_deny_pattern(command)
-    lines.append(subheading("1. DENY Patterns  — checked first, block immediately"))
-    if deny_match:
-        lines.append(success(f"MATCH: {deny_match}"))
-    else:
-        lines.append(muted("  (no matches)"))
 
-    # Step 2: Allow patterns (RETIRED — shown for visibility, never enforced)
-    allow_match = is_allow_pattern(command)
-    lines.append(
-        subheading("2. ALLOW Patterns — [dim]retired, NOT enforced[/dim]")
-    )
-    if allow_match:
-        lines.append(
-            f"  [yellow]⚠[/yellow] WOULD HAVE EXEMPTED (no longer enforced): {allow_match}"
-        )
-    else:
-        lines.append(muted("  (no matches)"))
-
-    # Step 3: Block patterns (only if no deny match)
+    # Step 2: block patterns (only while deny has not already decided).
     block_matches: list[tuple[str, str]] = []
     deferred = False
     if deny_match is None:
-        lines.append(subheading("3. BLOCK Patterns — checked third, trigger approval prompt"))
         for regex_obj, desc in get_block_patterns():
             if any(regex_obj.search(v) for v in _normalized_variants(command)):
                 block_matches.append((regex_obj.pattern, desc))
+        # A block match that Hermes's own gate would flag anyway DEFERDS to
+        # the built-in gate rather than prompting separately: the prompt the
+        # user actually sees shows the BUILT-IN description, not this rule's,
+        # so reporting a bare hit would overstate what happens. This probe is
+        # exact -- unlike the startup overlap report, it asks Hermes about
+        # this specific command.
         if block_matches:
-            # A block match that Hermes's own gate would flag anyway DEFERRS to
-            # the built-in gate rather than prompting separately. Say so here:
-            # the prompt the user actually sees shows the BUILT-IN description,
-            # not the one below, so reporting a bare MATCH would overstate what
-            # happens. This probe is exact -- unlike the startup overlap report,
-            # it asks Hermes about this specific command.
             deferred = builtin_overlaps(command)
-            for pattern_str, desc in block_matches:
-                if deferred:
-                    lines.append(
-                        f"  [yellow]⚠[/yellow] MATCH: {desc} "
-                        f"[dim]— deferred: Hermes's built-in gate also flags this "
-                        f"command, so the prompt will show the built-in "
-                        f"description[/dim]"
-                    )
-                else:
-                    lines.append(f"  [yellow]⚠[/yellow] MATCH: {desc}")
-                if verbose:
-                    lines.append(f"    [dim]Pattern: {pattern_str}[/dim]")
-        else:
-            lines.append(muted("  (no matches)"))
-    else:
-        lines.append(subheading("3. BLOCK Patterns — [dim]skipped (deny already matched)[/dim]"))
 
-    # Step 4: Built-in patterns.
+    # Step 3: built-in patterns.
     #
     # Resolved ONCE and reused by the verdict. `None` means Hermes's table
     # could not be read at all -- which is NOT "no built-ins matched", and must
@@ -261,22 +227,56 @@ def cmd_test(
     # "Hermes's table could not be read" (PASS would be an overclaim).
     builtins_unavailable = not skip_builtins and builtin_matches is None
 
-    if not skip_builtins:
-        lines.append(subheading("4. BUILT-IN Patterns — checked alongside block patterns"))
-        if builtin_matches is None:
-            lines.append(muted("  (built-in patterns unavailable — run inside Hermes)"))
-        elif builtin_matches:
-            for bm in builtin_matches:
-                lines.append(f"  [yellow]⚠[/yellow] MATCH: {bm}")
-        else:
-            lines.append(muted("  (no matches)"))
+    def _field(label: str, value: str) -> str:
+        """One ``Label: value`` row; keys are padded so values line up."""
+        return f"[label]{(label + ':'):<9}[/label]{value}"
 
-    # Determine result
+    def _gate(label: str, hit: bool, detail: str = "") -> str:
+        """``label ✗`` (miss, dim) or ``label ⚠ detail`` (hit, flagged)."""
+        mark = _s("[warning]⚠[/warning]", "⚠") if hit else _s("[muted]✗[/muted]", "✗")
+        return f"{label} {mark}" + (f" {detail}" if detail else "")
+
+    lines: list[str] = []
+
+    # ── Presented: the exact text the surfaces will show ────────────────────
     #
-    # The verdict is computed from deny -> block -> built-ins ONLY. Allow
-    # patterns are retired and deliberately excluded: reporting ALLOW here
-    # would be a lie, because the command is no longer exempt.
-    lines.append("")
+    # Built by the same builders the runtime hook returns (messages.py) —
+    # sharing them is what keeps this preview honest (AGENTS.md: share the
+    # code, or the CLI lies). Emitted verbatim and unindented so the builders'
+    # output can be asserted as an exact substring — byte-exact on non-TTY
+    # (what the tests assert); on a TTY literal() escapes brackets first, so
+    # only the rendered text matches there.
+    if deny_match is not None:
+        lines.append(section("Presented — block message (tool result)"))
+        lines.append(literal(deny_block_message(deny_match, command)))
+    elif block_matches:
+        if deferred:
+            lines.append(section("Presented — built-in approval prompt"))
+            lines.append(
+                muted(
+                    "This plugin's message is NOT shown: the command is gated "
+                    "by Hermes's own prompt (see the Checks row below)."
+                )
+            )
+        else:
+            lines.append(section("Presented — approval reason"))
+            lines.append(literal(approval_message(block_matches[0][1], command)))
+            lines.append(
+                muted(
+                    "+ harness adds '<terminal> (plugin approval rule)' and the "
+                    "approval actions"
+                )
+            )
+
+    # ── Verdict: follows the text it is judging ─────────────────────────────
+    #
+    # Computed from deny -> block -> built-ins ONLY. Allow patterns are
+    # retired and deliberately excluded: reporting ALLOW here would be a lie,
+    # because the command is no longer exempt. When there is presented content
+    # above, one blank line separates it from the panel; PASS and UNKNOWN have
+    # none, so the panel then leads the output on its own.
+    if lines:
+        lines.append("")
     if deny_match is not None:
         lines.append(
             result_panel(
@@ -291,7 +291,7 @@ def cmd_test(
                 "APPROVAL PROMPT",
                 (
                     "one prompt, but shown by Hermes's BUILT-IN gate — your rule "
-                    "defers to it, so [a]lways would allowlist the built-in key, "
+                    "defers to it, so (a)lways would allowlist the built-in key, "
                     "not your pattern"
                     if deferred
                     else "user will see (o)nce/(s)ession/(a)lways/(d)eny"
@@ -320,14 +320,53 @@ def cmd_test(
             )
         )
 
-    if allow_match is not None:
-        lines.append("")
-        lines.append(
-            warn_mark(
-                "This command is NOT exempt. Allow patterns are retired — "
-                "the verdict above is what will actually happen."
+    # ── Checks: every gate, evaluation order, one row ───────────────────────
+    gates: list[str] = []
+    if deny_match is not None:
+        gates.append(_gate("deny", True, literal(deny_match)))
+    else:
+        gates.append(_gate("deny", False))
+    if deny_match is not None:
+        gates.append(
+            "block "
+            + _s("[muted]skipped (deny wins)[/muted]", "skipped (deny wins)")
+        )
+    elif block_matches:
+        detail = ", ".join(
+            literal(desc) + (f" [{literal(pattern)}]" if verbose else "")
+            for pattern, desc in block_matches
+        )
+        if deferred:
+            detail += " (defers to built-in gate)"
+        gates.append(_gate("block", True, detail))
+    else:
+        gates.append(_gate("block", False))
+    if skip_builtins:
+        gates.append(
+            "built-in "
+            + _s(
+                "[muted]skipped (--skip-builtins)[/muted]",
+                "skipped (--skip-builtins)",
             )
         )
+    elif builtin_matches is None:
+        # Never rendered as "no match": the table could not be read at all.
+        gates.append(
+            _s(
+                "[warning]built-in patterns unavailable[/warning] (run inside Hermes)",
+                "built-in patterns unavailable (run inside Hermes)",
+            )
+        )
+    elif builtin_matches:
+        gates.append(
+            _gate("built-in", True, ", ".join(literal(m) for m in builtin_matches))
+        )
+    else:
+        gates.append(_gate("built-in", False))
+
+    lines.append("")
+    lines.append(_field("Checks", " · ".join(gates)))
+    lines.append(_field("Config", _s(f"[path]{path_display}[/path]", path_display)))
 
     return ("\n".join(lines) + "\n", 0)
 

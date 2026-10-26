@@ -430,22 +430,13 @@ def test_cmd_test_never_reports_allow_verdict(monkeypatch, cli_module, tmp_path)
     output, exit_code = cli_module.cmd_test("vultr account info")
     assert exit_code == 0
     assert "command runs immediately" not in output
-    # "ALLOW Patterns" legitimately appears as the retired step-2 heading;
-    # what must never appear is an ALLOW VERDICT.
+    # What must never appear is an ALLOW VERDICT...
     assert not re.search(r"^\s*ALLOW\s*$", output, re.MULTILINE)
-    # ...but the user is told what used to match, and that it no longer applies.
-    assert "Read-only Vultr" in output
-    assert "NOT exempt" in output
-
-
-def test_cmd_test_allow_step_says_not_enforced(monkeypatch, cli_module, tmp_path):
-    """Step 2's heading must say the section is retired."""
-    _stub_test_command(
-        monkeypatch, cli_module, allow=(r"\bvultr\s+account\s+info\b", "Read-only Vultr")
-    )
-
-    output, _ = cli_module.cmd_test("vultr account info")
-    assert "not enforced" in output.lower()
+    # ...and the retired gate is no longer referenced anywhere in the output:
+    # no allow section, no "not exempt" note, not even the matched description.
+    assert "Read-only Vultr" not in output
+    assert "NOT exempt" not in output
+    assert "ALLOW" not in output
 
 
 def test_cmd_test_reports_block_verdict_despite_allow_match(monkeypatch, cli_module, tmp_path):
@@ -474,7 +465,8 @@ def test_cmd_test_reports_pass_despite_allow_match(monkeypatch, cli_module, tmp_
     assert exit_code == 0
     assert "PASS" in output
     assert not re.search(r"^\s*ALLOW\s*$", output, re.MULTILINE)
-    assert "NOT exempt" in output
+    # The retired allow match is simply not part of the output any more.
+    assert "NOT exempt" not in output
 
 
 def test_cmd_test_approval_prompt(monkeypatch, cli_module, tmp_path):
@@ -517,6 +509,73 @@ def test_cmd_test_approval_prompt(monkeypatch, cli_module, tmp_path):
     assert exit_code == 0
     assert "APPROVAL PROMPT" in output
     assert "Vultr CLI" in output
+
+
+def test_cmd_test_deny_shows_presented_block_message(monkeypatch, cli_module):
+    """The Presented section prints the EXACT deny block message the hook returns."""
+    import importlib
+
+    _stub_test_command(monkeypatch, cli_module, deny=(r"\bgit\s+push\b", "Force git push"))
+
+    output, exit_code = cli_module.cmd_test("git push --force")
+    messages_mod = importlib.import_module("hermes_plugins.messages")
+    assert exit_code == 0
+    assert "Presented — block message (tool result)" in output
+    assert messages_mod.deny_block_message("Force git push", "git push --force") in output
+
+
+def test_cmd_test_block_shows_presented_approval_message(monkeypatch, cli_module):
+    """The Presented section prints the EXACT approval message the hook returns,
+    so the CLI can never preview wording the surfaces will not show."""
+    import importlib
+
+    _stub_test_command(monkeypatch, cli_module, block=(r"\bvultr\b", "Vultr CLI"))
+
+    output, exit_code = cli_module.cmd_test("vultr instance delete")
+    messages_mod = importlib.import_module("hermes_plugins.messages")
+    assert exit_code == 0
+    assert "Presented — approval reason" in output
+    assert messages_mod.approval_message("Vultr CLI", "vultr instance delete") in output
+    assert "Command: vultr instance delete" in output
+    # The presented text leads, the verdict follows it, and every gate is
+    # summarised on one Checks row after the panel.
+    assert output.index("Presented") < output.index("APPROVAL PROMPT")
+    assert output.index("APPROVAL PROMPT") < output.index("Checks:")
+    assert "Checks:" in output
+
+
+def test_cmd_test_deferred_block_shows_no_custom_message(monkeypatch, cli_module):
+    """A deferred block match is gated by Hermes's own prompt; presenting the
+    plugin's message there would be a lie."""
+    _stub_test_command(monkeypatch, cli_module, block=(r"\bvultr\b", "Vultr CLI"))
+    monkeypatch.setattr(
+        sys.modules["hermes_plugins.patterns"],
+        "builtin_overlaps",
+        lambda cmd: True,
+    )
+
+    output, exit_code = cli_module.cmd_test("vultr instance delete")
+    assert exit_code == 0
+    assert "Presented — built-in approval prompt" in output
+    assert "NOT shown" in output
+    assert "Command: vultr instance delete" not in output
+    assert "Vultr CLI (custom-dangerous-patterns)" not in output
+
+
+def test_cmd_test_presented_output_uses_shared_builders(monkeypatch, cli_module):
+    """cmd_test renders the messages.py builders, not local copies."""
+    import importlib
+
+    _stub_test_command(monkeypatch, cli_module, block=(r"\bvultr\b", "Vultr CLI"))
+    messages_mod = importlib.import_module("hermes_plugins.messages")
+    monkeypatch.setattr(
+        messages_mod,
+        "approval_message",
+        lambda desc, command: "SENTINEL-APPROVAL",
+    )
+
+    output, _ = cli_module.cmd_test("vultr instance delete")
+    assert "SENTINEL-APPROVAL" in output
 
 
 def test_cmd_test_skip_builtins(monkeypatch, cli_module, tmp_path):

@@ -225,6 +225,21 @@ def bold(text: str) -> str:
     return _s(f"[bold]{text}[/bold]", text)
 
 
+def literal(text: str) -> str:
+    """Escape dynamic text for Rich-markup output so it renders verbatim.
+
+    Payload text like the plugin's approval message contains literal brackets
+    (``[custom-dangerous-patterns]``) that Rich would parse as tags. Same
+    treatment as pattern_entry's user data: escaped on TTY, raw elsewhere
+    (markup stripping never touches those brackets — see ``_strip_markup``).
+    """
+    if _has_rich and not should_strip():
+        from rich.markup import escape as _rich_escape
+
+        return _rich_escape(text)
+    return text
+
+
 # ── Result panels ────────────────────────────────────────────────────────
 
 def result_panel(title: str, subtitle: str, colour: str) -> str:
@@ -233,7 +248,9 @@ def result_panel(title: str, subtitle: str, colour: str) -> str:
     On TTY: Rich Panel with colored border. On non-TTY: plain text.
     """
     if should_strip():
-        return f"\n{'─' * (len(title) + 6)}\n  {title}\n  {subtitle}\n{'─' * (len(title) + 6)}\n"
+        # No leading/trailing newlines: the caller owns the spacing between
+        # blocks, and a baked-in newline doubled every gap when joined.
+        return f"{'─' * (len(title) + 6)}\n  {title}\n  {subtitle}\n{'─' * (len(title) + 6)}"
 
     content = Text()
     content.append(title, style=f"bold {colour}")

@@ -221,6 +221,15 @@ def _make_policy_hook(block_checker, deny_checker):
     """
 
     def _hook(tool_name: str, args: dict, **kwargs) -> dict | None:
+        # Imported here, never at module scope: __init__.py must stay
+        # importable as a bare top-level module (pytest's root Package node
+        # imports it standalone, where a relative import has no parent
+        # package) — the same reason register() imports .config/.patterns
+        # lazily. messages.py is the single source of truth for the text,
+        # shared with `custom-dangerous-patterns test` so its preview cannot
+        # drift from this. #6
+        from .messages import approval_message, deny_block_message
+
         if tool_name != "terminal":
             return None
 
@@ -239,13 +248,9 @@ def _make_policy_hook(block_checker, deny_checker):
             _log_match(command, "deny", desc, regex)
             return {
                 "action": "block",
-                "message": (
-                    f"BLOCKED by deny pattern: {desc}\n\n"
-                    f"[custom-dangerous-patterns] This command matches a "
-                    f"deny-pattern rule and was blocked without a prompt. "
-                    f"To permit this command, disable or remove the deny "
-                    f"pattern in ~/.hermes/custom-dangerous-patterns.yaml."
-                ),
+                # Built by messages.py — shared with `custom-dangerous-patterns
+                # test`, so its preview cannot drift from this. #6
+                "message": deny_block_message(desc, command),
             }
 
         # 2. Block patterns escalate to the native human approval gate.
@@ -267,12 +272,9 @@ def _make_policy_hook(block_checker, deny_checker):
         _log_match(command, "block", desc, regex)
         return {
             "action": "approve",
-            "message": (
-                f"Command flagged as dangerous ({desc})\n\n"
-                f"[custom-dangerous-patterns] This command matches a custom "
-                f"block pattern. Approve once, allow for this session, or "
-                f"allow permanently for this specific rule."
-            ),
+            # Built by messages.py — shared with `custom-dangerous-patterns
+            # test`, so its preview cannot drift from this. #6
+            "message": approval_message(desc, command),
             "rule_key": _rule_key_for(regex),
         }
 
