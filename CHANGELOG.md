@@ -1,11 +1,9 @@
 # Change Log
 
-## Unreleased
+## 0.5.2
 
 - Show the matched command in the approval message so chat approval cards display what is being approved instead of only the pattern description. #6
-- `custom-dangerous-patterns test` now prints the exact block message or approval prompt a match will present, produced by the same builder the runtime hook returns. #6
-- Slim the deny block message to the matched rule and the blocked command, mirroring the approval message.
-- Rework `custom-dangerous-patterns test` output: the presented message leads, the verdict follows it, and one aligned `Checks:` row plus the config path close the output, replacing the numbered 1-5 sections and their `(no matches)` lines. Retired allow patterns are no longer referenced anywhere in the output.
+- `custom-dangerous-patterns test` now prints the block message or approval prompt a match will present, produced by the same builder the runtime hook returns. #6
 
 ## 0.5.1
 
