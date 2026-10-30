@@ -1,0 +1,97 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-10-30T00:00:00Z",
+  "title": "Design System: Custom Dangerous Patterns",
+  "extensions": {
+    "colorMeta": {
+      "primary": { "role": "primary", "displayName": "Hermes Cyan", "canonical": "cyan", "tonalRamp": ["#003333", "#005555", "#007777", "#009999", "#00aaaa", "#00cccc", "#55ffff", "#aaffff"] },
+      "success": { "role": "success", "displayName": "Success Green", "canonical": "green", "tonalRamp": ["#003300", "#005500", "#007700", "#009900", "#00aa00", "#00cc00", "#55ff55", "#aaffaa"] },
+      "error": { "role": "error", "displayName": "Error Red", "canonical": "red", "tonalRamp": ["#330000", "#550000", "#770000", "#990000", "#aa0000", "#cc0000", "#ff5555", "#ffaaaa"] },
+      "warning": { "role": "warning", "displayName": "Warning Yellow", "canonical": "yellow", "tonalRamp": ["#333300", "#555500", "#777700", "#999900", "#aaaa00", "#cccc00", "#ffff55", "#ffffaa"] },
+      "neutral-text": { "role": "neutral", "displayName": "Terminal White", "canonical": "white", "tonalRamp": ["#111111", "#333333", "#555555", "#777777", "#999999", "#bbbbbb", "#dddddd", "#ffffff"] },
+      "neutral-muted": { "role": "neutral", "displayName": "Terminal Gray", "canonical": "gray", "tonalRamp": ["#0a0a0a", "#1a1a1a", "#2a2a2a", "#3a3a3a", "#5a5a5a", "#7a7a7a", "#9a9a9a", "#bababa"] }
+    },
+    "typographyMeta": {
+      "body": { "displayName": "Body", "purpose": "All terminal output text; monospace character-cell grid." },
+      "heading": { "displayName": "Heading", "purpose": "Panel titles and command headings." },
+      "label": { "displayName": "Label", "purpose": "Keys in key/value rows." }
+    },
+    "shadows": [],
+    "motion": [],
+    "breakpoints": []
+  },
+  "components": [
+    {
+      "name": "Heading Panel",
+      "kind": "card",
+      "refersTo": "panel",
+      "description": "Cyan-bordered square panel used for command titles and headings.",
+      "html": "<div class=\"ds-panel\"><div class=\"ds-panel-title\">custom-dangerous-patterns</div><div class=\"ds-panel-sub\">Manage custom dangerous command patterns</div></div>",
+      "css": ".ds-panel { background: #000; color: #fff; border: 1px solid cyan; border-radius: 0; padding: 0 1ch; display: inline-block; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; } .ds-panel-title { color: cyan; font-weight: 700; } .ds-panel-sub { color: cyan; opacity: 0.7; }"
+    },
+    {
+      "name": "Result Panel (DENY)",
+      "kind": "card",
+      "refersTo": "result-panel",
+      "description": "Red-bordered square panel for a DENY verdict.",
+      "html": "<div class=\"ds-result ds-result-deny\"><div class=\"ds-result-title\">DENY</div><div class=\"ds-result-sub\">command BLOCKED immediately, no prompt shown</div></div>",
+      "css": ".ds-result { background: #000; color: #fff; border: 1px solid; border-radius: 0; padding: 0 1ch; display: inline-block; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; } .ds-result-deny { border-color: red; } .ds-result-title { color: red; font-weight: 700; } .ds-result-sub { color: #fff; opacity: 0.7; }"
+    },
+    {
+      "name": "Result Panel (PASS)",
+      "kind": "card",
+      "refersTo": "result-panel",
+      "description": "Green-bordered square panel for a PASS verdict.",
+      "html": "<div class=\"ds-result ds-result-pass\"><div class=\"ds-result-title\">PASS</div><div class=\"ds-result-sub\">no patterns matched. Command would run normally</div></div>",
+      "css": ".ds-result-pass { border-color: green; } .ds-result-pass .ds-result-title { color: green; }"
+    },
+    {
+      "name": "Pattern Entry",
+      "kind": "custom",
+      "refersTo": "pattern-entry",
+      "description": "Single pattern row: index, status glyph, description, optional group.",
+      "html": "<div class=\"ds-entry\"><span class=\"ds-idx\">[1]</span> <span class=\"ds-ok\">✓</span> Vultr destructive instance/snapshot command <span class=\"ds-group\">group: cloud</span></div>",
+      "css": ".ds-entry { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; padding: 0 2ch; } .ds-idx { color: cyan; opacity: 0.7; } .ds-ok { color: green; font-weight: 700; } .ds-group { color: gray; }"
+    },
+    {
+      "name": "Status Glyphs",
+      "kind": "custom",
+      "refersTo": "pattern-entry",
+      "description": "The four status glyphs used throughout output.",
+      "html": "<div class=\"ds-glyphs\"><span class=\"ds-g-ok\">✓</span> success &nbsp; <span class=\"ds-g-err\">✗</span> error &nbsp; <span class=\"ds-g-warn\">⚠</span> warning &nbsp; <span class=\"ds-g-sec\">◆</span> section</div>",
+      "css": ".ds-glyphs { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; } .ds-g-ok { color: green; font-weight: 700; } .ds-g-err { color: red; font-weight: 700; } .ds-g-warn { color: yellow; font-weight: 700; } .ds-g-sec { color: cyan; font-weight: 700; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Native CLI Voice",
+    "overview": "This plugin's visual system is inherited, not invented. It mirrors Hermes's own built-in command output (status, doctor) so that hermes custom-dangerous-patterns reads as a first-party command rather than a third-party add-on: cyan headings, square-bordered panels, colored status glyphs, and dim secondary text. The aesthetic is informative and restrained — color carries meaning (status, severity, section), never decoration. Every surface degrades to plain text when stdout is not a TTY, so pipes and tests receive clean, markup-free output.",
+    "keyCharacteristics": [
+      "Cyan (primary) is the single brand/structural color; it marks headings, sections, and borders, never status.",
+      "Status is encoded by glyph + color: ✓ green (success), ✗ red (error/fail), ⚠ yellow (warning), ◆ cyan (section marker).",
+      "All corners are square (box.SQUARE); no rounding anywhere.",
+      "Panels are the only containers; everything else is indented text.",
+      "Auto-degrades to plain text on non-TTY (no Rich markup leaks into pipes/tests)."
+    ],
+    "rules": [
+      { "name": "The One Voice Rule", "body": "Cyan is the only structural color. Status colors (green/red/yellow) appear only on glyphs and result panels, never on headings or borders. If a screen has more than a few colored glyphs, the output is probably too noisy.", "section": "colors" },
+      { "name": "The Plain-Text Parity Rule", "body": "Every styled string has a stripped fallback. No information may exist only in color or markup; non-TTY output must be fully intelligible.", "section": "colors" },
+      { "name": "The Weight-Only Emphasis Rule", "body": "Emphasis is expressed through weight (bold) and intensity (dim), never through size changes or alternate fonts. The terminal fixes the size.", "section": "typography" },
+      { "name": "The Flat-By-Default Rule", "body": "Nothing floats. If an element needs emphasis, change its border color or glyph, not its elevation.", "section": "elevation" }
+    ],
+    "dos": [
+      "Do match Hermes's built-in command vocabulary (cyan headings, box.SQUARE panels, status glyphs) so the plugin feels first-party.",
+      "Do provide a stripped plain-text fallback for every styled string (_s/styled).",
+      "Do use color only for meaning: status (green/red/yellow), structure (cyan), or muted secondary (dim).",
+      "Do keep output compact and aligned; pad labels to fixed widths.",
+      "Do escape user-supplied text (descriptions, patterns) before Rich rendering."
+    ],
+    "donts": [
+      "Don't introduce new colors, fonts, or decorative elements not present in Hermes's own CLI output.",
+      "Don't use rounded corners or shadows — terminals have none.",
+      "Don't let Rich markup leak into non-TTY output (pipes/tests).",
+      "Don't put information only in color; always include a glyph or text equivalent.",
+      "Don't expand panels to full terminal width; keep them content-sized.",
+      "Don't add web/CSS assumptions (responsive breakpoints, hover states, focus rings) to terminal output."
+    ]
+  }
+}
