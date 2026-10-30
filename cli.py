@@ -709,9 +709,20 @@ def _toggle_patterns(
         return (f"[dim]Pattern(s) already {action}: {names}[/dim]\n", 0)
 
     if dry_run:
-        lines = [f"[bold]Would {action} the following patterns:[/bold]"]
+        from .display import pattern_entry
+
+        lines = [
+            f"[bold]Would {('enable' if enable else 'disable')} the following patterns:[/bold]"
+        ]
         for e in matched:
-            lines.append(f"  [{get_index(e, all_entries)}] {e['description']}")
+            lines.append(
+                pattern_entry(
+                    get_index(e, all_entries),
+                    e.get("enabled", True),
+                    e.get("description", ""),
+                    e.get("group", ""),
+                )
+            )
         return ("\n".join(lines) + "\n", 0)
 
     # Apply the toggle
@@ -847,7 +858,7 @@ def _toggle_interactive(
     if already:
         return (f'Pattern [{idx}] "{entry["description"]}" is already {action_past}.\n', 0)
 
-    type_label = entry["_section"].replace("_patterns", "").upper()
+    type_label = _section_label(entry["_section"])
     print(f'\nYou selected: [{idx}] "{entry["description"]}" ({type_label})')
 
     try:
@@ -860,7 +871,7 @@ def _toggle_interactive(
 
     if dry_run:
         return (
-            f"Would {action} {type_label} pattern [{idx}]: "
+            f"Would {('enable' if enable else 'disable')} {type_label} pattern [{idx}]: "
             f'"{entry["description"]}"\n'
             f"Use without --dry-run to confirm.\n",
             0,
@@ -1095,18 +1106,20 @@ def cmd_info() -> tuple[str, int]:
         disabled = len(entries) - active
         if active and disabled:
             lines.append(
-                f"  [bold]{label}:[/bold] {len(entries):>3}"
+                f"  [bold]{label:<18}:[/bold] {len(entries):>3}"
                 f" [dim]({active} active,"
                 f" {disabled} disabled)[/dim]"
             )
         elif active:
-            lines.append(f"  [bold]{label}:[/bold] {len(entries):>3} [dim]({active} active)[/dim]")
+            lines.append(
+                f"  [bold]{label:<18}:[/bold] {len(entries):>3} [dim]({active} active)[/dim]"
+            )
         elif entries:
             lines.append(
-                f"  [bold]{label}:[/bold] {len(entries):>3} [dim]({disabled} disabled)[/dim]"
+                f"  [bold]{label:<18}:[/bold] {len(entries):>3} [dim]({disabled} disabled)[/dim]"
             )
         else:
-            lines.append(f"  [bold]{label}:[/bold] {len(entries):>3}")
+            lines.append(f"  [bold]{label:<18}:[/bold] {len(entries):>3}")
 
     # Protected patterns
     # Protected patterns
@@ -1148,9 +1161,9 @@ def cmd_info() -> tuple[str, int]:
             stats = groups[grp]
             extra = ""
             if stats["active"] == 0:
-                extra = " [dim], all disabled[/dim]"
+                extra = ", all disabled"
             lines.append(
-                f"  [bold]{grp}:[/bold] {stats['total']:>2} patterns "
+                f"  [bold]{grp:<18}:[/bold] {stats['total']:>2} patterns "
                 f"[dim]({stats['active']} active{extra})[/dim]"
             )
 
@@ -1734,7 +1747,7 @@ def _remove_interactive(
             1,
         )
 
-    type_label = entry["_section"].replace("_patterns", "").upper()
+    type_label = _section_label(entry["_section"])
     print(f'\nYou selected: [{idx}] "{entry["description"]}" ({type_label})')
 
     try:
@@ -1837,7 +1850,7 @@ def _remove_by_target(
 
     entry = matched[0]
     eidx = get_index(entry, all_entries)
-    type_label = entry["_section"].replace("_patterns", "").upper()
+    type_label = _section_label(entry["_section"])
 
     # Check protected
     if entry.get("protected"):
@@ -2103,6 +2116,13 @@ def _cleanup_sections(all_entries: list[dict[str, Any]]) -> None:
     """Remove _section marker from all entries before saving."""
     for entry in all_entries:
         entry.pop("_section", None)
+
+
+def _section_label(section_key: str) -> str:
+    """Map a config section key to its display label."""
+    return {"patterns": "BLOCK", "allow_patterns": "ALLOW", "deny_patterns": "DENY"}.get(
+        section_key, section_key.replace("_patterns", "").upper()
+    )
 
 
 def _config_update_reminder() -> str:
