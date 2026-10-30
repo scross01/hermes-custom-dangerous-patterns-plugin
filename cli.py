@@ -428,7 +428,7 @@ def cmd_init(
     dir_path = config_path.parent / "custom-dangerous-patterns"
     config_path = dir_path
 
-    from .display import success
+    from .display import bold, success
 
     # Check if config already exists
     if config_path.exists():
@@ -465,12 +465,12 @@ def cmd_init(
         ),
         f"  [dim]{total_block} block, {total_allow} allow, {total_deny} deny patterns[/dim]",
         "",
-        "[bold]Next steps:[/bold]",
-        "  1. Review the config: [bold]hermes custom-dangerous-patterns list[/bold]",
-        "  2. Enable test patterns:"
-        " [bold]hermes custom-dangerous-patterns"
-        " enable --group testing[/bold]",
-        "  3. Add new patterns: [bold]hermes custom-dangerous-patterns add[/bold]",
+        bold("Next steps:"),
+        "  1. Review the config: " + bold("hermes custom-dangerous-patterns list"),
+        "  2. Enable test patterns: " + bold(
+            "hermes custom-dangerous-patterns enable --group testing"
+        ),
+        "  3. Add new patterns: " + bold("hermes custom-dangerous-patterns add"),
         "  4. Restart Hermes for changes to take effect",
     ]
     return ("\n".join(lines) + "\n", 0)

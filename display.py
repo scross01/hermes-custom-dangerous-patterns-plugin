@@ -228,6 +228,10 @@ def muted(text: str) -> str:
     return _s(f"[muted]{text}[/muted]", text)
 
 
+def bold(text: str) -> str:
+    return _s(f"[bold]{text}[/bold]", text)
+
+
 def dim(text: str) -> str:
     return _s(f"[dim]{text}[/dim]", text)
 
