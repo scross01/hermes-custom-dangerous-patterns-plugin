@@ -90,7 +90,7 @@ def get_config_path_display() -> str:
     path = _resolve_config_path()
     if path.is_dir():
         yaml_files = sorted(path.glob("*.yaml"))
-        return f"{path} ({len(yaml_files)} files loaded)"
+        return f"{path} ({len(yaml_files)} files)"
     return str(path)
 
 
