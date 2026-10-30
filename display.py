@@ -11,6 +11,7 @@ needing to call _emit().
 
 from __future__ import annotations
 
+import os
 import re
 import sys
 from typing import Any
@@ -78,6 +79,12 @@ def _strip_markup(text: str) -> str:
 def should_strip() -> bool:
     """Return True if markup should be stripped (non-TTY or no Rich)."""
     if not _has_rich:
+        return True
+    # Honor the de-facto NO_COLOR convention and dumb terminals.
+    if os.environ.get("NO_COLOR"):
+        return True
+    term = os.environ.get("TERM", "")
+    if term in ("", "dumb"):
         return True
     return not _console.is_terminal
 
@@ -221,8 +228,16 @@ def muted(text: str) -> str:
     return _s(f"[muted]{text}[/muted]", text)
 
 
-def bold(text: str) -> str:
-    return _s(f"[bold]{text}[/bold]", text)
+def dim(text: str) -> str:
+    return _s(f"[dim]{text}[/dim]", text)
+
+
+def path(text: str) -> str:
+    return _s(f"[path]{text}[/path]", text)
+
+
+def label(text: str) -> str:
+    return _s(f"[label]{text}[/label]", text)
 
 
 def literal(text: str) -> str:
@@ -270,7 +285,15 @@ def result_panel(title: str, subtitle: str, colour: str) -> str:
 # ── Divider ──────────────────────────────────────────────────────────────
 
 def divider() -> str:
-    return _s("[dim]" + "─" * 60 + "[/dim]", "─" * 60)
+    width = 60
+    try:
+        if _console is not None:
+            cw = getattr(_console, "width", None)
+            if isinstance(cw, int) and cw > 0:
+                width = max(20, min(60, cw))
+    except Exception:
+        pass
+    return _s("[dim]" + "─" * width + "[/dim]", "─" * width)
 
 
 # ── Config path display ──────────────────────────────────────────────────
@@ -286,17 +309,14 @@ def path_info(label: str, path: str) -> str:
 
 def _render(renderable: Any) -> str:
     """Render a Rich renderable to a string."""
-    if not _has_rich:
+    if not _has_rich or _console is None:
         if hasattr(renderable, "renderable"):
             return str(getattr(renderable, "renderable", renderable))
         return str(renderable)
 
-    from io import StringIO
-
-    buf = StringIO()
-    tmp = Console(file=buf, force_terminal=_console.is_terminal)
-    tmp.print(renderable)
-    return buf.getvalue().rstrip("\n")
+    with _console.capture() as capture:
+        _console.print(renderable)
+    return capture.get().rstrip("\n")
 
 
 def render_and_print(text: str) -> None:
