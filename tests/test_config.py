@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -587,6 +588,17 @@ def test_check_protected_patterns_no_previous(caplog):
     assert not any("PROTECTED" in r.message for r in caplog.records)
 
 
+def _complete_inspection(validated: dict, raw: dict | None = None):
+    from config import ConfigInspection
+
+    return ConfigInspection(
+        config=validated,
+        raw={} if raw is None else raw,
+        diagnostics=[],
+        complete=True,
+    )
+
+
 def test_check_config_integrity_hash_changed(caplog, tmp_path):
     """Changed config hash logs WARNING on second run."""
     import json
@@ -595,7 +607,6 @@ def test_check_config_integrity_hash_changed(caplog, tmp_path):
 
     config_path = tmp_path / "config.yaml"
     hash_path = tmp_path / ".custom-patterns-hash"
-    raw_text = "patterns:\n  - pattern: test"
     validated = {"patterns": [{}], "allow_patterns": [], "deny_patterns": []}
 
     # Simulate a previous session with a different config hash
@@ -606,7 +617,9 @@ def test_check_config_integrity_hash_changed(caplog, tmp_path):
     hash_path.write_text(json.dumps(hash_data), encoding="utf-8")
 
     with caplog.at_level("WARNING"):
-        _check_config_integrity(config_path, raw_text, validated, True)
+        _check_config_integrity(
+            config_path, _complete_inspection(validated), validated, True
+        )
 
     assert any("CONFIG CHANGED" in r.message for r in caplog.records)
 
@@ -616,11 +629,12 @@ def test_check_config_integrity_first_run_no_warning(caplog, tmp_path):
     from config import _check_config_integrity
 
     config_path = tmp_path / "config.yaml"
-    raw_text = "patterns: []"
     validated = {"patterns": [], "allow_patterns": [], "deny_patterns": []}
 
     with caplog.at_level("WARNING"):
-        _check_config_integrity(config_path, raw_text, validated, True)
+        _check_config_integrity(
+            config_path, _complete_inspection(validated), validated, True
+        )
 
     assert not any("CONFIG CHANGED" in r.message for r in caplog.records)
 
@@ -630,11 +644,12 @@ def test_check_config_integrity_disabled(caplog, tmp_path):
     from config import _check_config_integrity
 
     config_path = tmp_path / "config.yaml"
-    raw_text = "patterns: []"
     validated = {"patterns": [], "allow_patterns": [], "deny_patterns": []}
 
     with caplog.at_level("WARNING"):
-        _check_config_integrity(config_path, raw_text, validated, False)
+        _check_config_integrity(
+            config_path, _complete_inspection(validated), validated, False
+        )
 
     assert not caplog.records
 
@@ -2431,3 +2446,345 @@ def test_precedence_roundtrip_sections_keep_source_order(tmp_path, section):
 
     assert [e["description"] for e in entries] == ["override"]
     assert entries[0]["enabled"] is False
+
+
+# ---------------------------------------------------------------------------
+# Integrity boundary hardening (plan 025)
+# ---------------------------------------------------------------------------
+
+
+def _seed_hash(
+    config_path: Path,
+    protected: dict[str, str] | None = None,
+) -> Path:
+    """Write a previous-session integrity baseline next to *config_path*."""
+    hash_path = config_path.parent / ".custom-patterns-hash"
+    hash_path.write_text(
+        json.dumps(
+            {
+                "config_hash": "legacyhash",
+                "pattern_counts": {
+                    "patterns": 1,
+                    "allow_patterns": 0,
+                    "deny_patterns": 0,
+                },
+                "protected": (
+                    {"0:Protected rule": "deadbeef"}
+                    if protected is None
+                    else protected
+                ),
+            }
+        ),
+        encoding="utf-8",
+    )
+    return hash_path
+
+
+def _load_with_override(monkeypatch, config_path: Path):
+    """Point the plugin at *config_path* and force one uncached load."""
+    from config import load_config
+
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(config_path))
+    return load_config(force=True)
+
+
+@pytest.mark.parametrize(
+    "text", ["[]", "null", '"text"', "42"], ids=["list", "null", "string", "number"]
+)
+def test_integrity_boundary_hash_root_shapes(tmp_path, caplog, text):
+    """A non-mapping metadata root is discarded without raising."""
+    from config import _load_hash_data
+
+    hash_path = tmp_path / ".custom-patterns-hash"
+    hash_path.write_text(text, encoding="utf-8")
+
+    with caplog.at_level("WARNING"):
+        assert _load_hash_data(hash_path) == {}
+
+    assert any("not a JSON object" in record.message for record in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "payload, kept",
+    [
+        ({"config_hash": 5, "protected": {"a": "b"}}, {"protected": {"a": "b"}}),
+        ({"config_hash": "abc", "pattern_counts": {"patterns": True}}, {"config_hash": "abc"}),
+        ({"config_hash": "abc", "pattern_counts": {"patterns": -1}}, {"config_hash": "abc"}),
+        ({"config_hash": "abc", "pattern_counts": {"mystery": 1}}, {"config_hash": "abc"}),
+        ({"config_hash": "abc", "protected": {"a": 1}}, {"config_hash": "abc"}),
+        ({"config_hash": "abc", "protected": ["a"]}, {"config_hash": "abc"}),
+    ],
+    ids=[
+        "hash-not-string",
+        "count-bool",
+        "count-negative",
+        "count-unknown-section",
+        "protected-value-not-string",
+        "protected-not-mapping",
+    ],
+)
+def test_integrity_boundary_hash_malformed_fields(tmp_path, caplog, payload, kept):
+    """One malformed field is dropped; the valid fields survive."""
+    from config import _load_hash_data
+
+    hash_path = tmp_path / ".custom-patterns-hash"
+    hash_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    with caplog.at_level("WARNING"):
+        assert _load_hash_data(hash_path) == kept
+
+    assert any("ignoring malformed" in record.message for record in caplog.records)
+
+
+def test_integrity_boundary_hash_accepts_legacy_short_digest(tmp_path):
+    """Field types are validated, not 64-character digest length."""
+    from config import _load_hash_data
+
+    payload = {
+        "config_hash": "abc123",
+        "pattern_counts": {"patterns": 1, "allow_patterns": 0, "deny_patterns": 0},
+        "protected": {"0:legacy": "deadbeef"},
+    }
+    hash_path = tmp_path / ".custom-patterns-hash"
+    hash_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    assert _load_hash_data(hash_path) == payload
+
+
+def test_integrity_boundary_hash_invalid_utf8(tmp_path, caplog):
+    """Undecodable metadata bytes are a warning, not an exception."""
+    from config import _load_hash_data
+
+    hash_path = tmp_path / ".custom-patterns-hash"
+    hash_path.write_bytes(b"\xff\xfe\x00{")
+
+    with caplog.at_level("WARNING"):
+        assert _load_hash_data(hash_path) == {}
+
+    assert any("cannot read hash file" in record.message for record in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "previous",
+    [
+        {"protected": ["not", "a", "mapping"]},
+        {"protected": {"key": 1}},
+        {"protected": {"key": "hash"}},
+    ],
+    ids=["list", "non-string-value", "valid-key"],
+)
+def test_integrity_boundary_direct_protected_metadata_never_raises(caplog, previous):
+    """Direct helper calls tolerate malformed metadata and entries."""
+    from config import _check_protected_patterns
+
+    validated = {
+        "patterns": [
+            "not-a-mapping",
+            {"pattern": ["unhashable"], "description": "bad pattern"},
+            {"pattern": r"\becho\b", "description": "echo", "protected": True},
+        ],
+        "allow_patterns": "not-a-list",
+        "deny_patterns": [],
+    }
+
+    with caplog.at_level("WARNING"):
+        _check_protected_patterns(validated, previous)
+
+
+def test_integrity_boundary_first_run_absence_is_quiet(
+    monkeypatch, tmp_path, caplog
+):
+    """No policy and no metadata stays quiet and writes nothing."""
+    config_path = tmp_path / "custom-dangerous-patterns"
+    config_path.mkdir()
+
+    with caplog.at_level("WARNING"):
+        result = _load_with_override(monkeypatch, config_path)
+
+    assert result == _empty_policy()
+    assert not any(
+        "CONFIG" in record.message or "PROTECTED" in record.message
+        for record in caplog.records
+    )
+    assert not (tmp_path / ".custom-patterns-hash").exists()
+
+
+def test_integrity_boundary_confirmed_disappearance_reports_missing(
+    monkeypatch, tmp_path, caplog
+):
+    """A deleted entire source is confirmed absence, not unverifiable state."""
+    config_path = tmp_path / "custom-dangerous-patterns.yaml"
+    config_path.write_text(
+        "patterns:\n"
+        "  - pattern: '\\becho\\b'\n"
+        "    description: 'Protected rule'\n"
+        "    protected: true\n",
+        encoding="utf-8",
+    )
+    _load_with_override(monkeypatch, config_path)
+    hash_path = tmp_path / ".custom-patterns-hash"
+    baseline = hash_path.read_bytes()
+
+    config_path.unlink()
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        result = _load_with_override(monkeypatch, config_path)
+
+    assert result == _empty_policy()
+    messages = [record.message for record in caplog.records]
+    assert any("CONFIG UNAVAILABLE" in message for message in messages)
+    assert any("PROTECTED PATTERN MISSING" in message for message in messages)
+    assert not any("UNVERIFIABLE" in message for message in messages)
+    assert hash_path.read_bytes() == baseline
+
+
+@pytest.mark.parametrize("shape", ["empty-mapping", "empty-directory"])
+def test_integrity_boundary_complete_empty_policy_updates_baseline(
+    monkeypatch, tmp_path, caplog, shape
+):
+    """A complete empty policy reports missing protection and reseeds."""
+    from config import _load_hash_data
+
+    if shape == "empty-mapping":
+        config_path = tmp_path / "custom-dangerous-patterns.yaml"
+        config_path.write_text(
+            "patterns:\n"
+            "  - pattern: '\\becho\\b'\n"
+            "    description: 'Protected rule'\n"
+            "    protected: true\n",
+            encoding="utf-8",
+        )
+        _load_with_override(monkeypatch, config_path)
+        config_path.write_text("{}\n", encoding="utf-8")
+    else:
+        config_path = tmp_path / "custom-dangerous-patterns"
+        _write_source(
+            config_path,
+            "00-source.yaml",
+            "patterns:\n"
+            "  - pattern: '\\becho\\b'\n"
+            "    description: 'Protected rule'\n"
+            "    protected: true\n",
+        )
+        _load_with_override(monkeypatch, config_path)
+        for member in config_path.glob("*.yaml"):
+            member.unlink()
+
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        _load_with_override(monkeypatch, config_path)
+
+    assert any("PROTECTED PATTERN MISSING" in r.message for r in caplog.records)
+    assert not any("UNVERIFIABLE" in r.message for r in caplog.records)
+    assert _load_hash_data(tmp_path / ".custom-patterns-hash")["protected"] == {}
+
+
+def test_integrity_boundary_unparseable_file_keeps_baseline(
+    monkeypatch, tmp_path, caplog
+):
+    """Invalid policy is unverifiable, never proof of deletion."""
+    config_path = tmp_path / "custom-dangerous-patterns.yaml"
+    config_path.write_text("patterns: []\n", encoding="utf-8")
+    hash_path = _seed_hash(config_path)
+    baseline = hash_path.read_bytes()
+
+    config_path.write_text("{{{{ not yaml", encoding="utf-8")
+    with caplog.at_level("WARNING"):
+        result = _load_with_override(monkeypatch, config_path)
+
+    assert result == _empty_policy()
+    messages = [record.message for record in caplog.records]
+    assert any("CONFIG UNAVAILABLE" in message for message in messages)
+    assert any("UNVERIFIABLE" in message for message in messages)
+    assert not any("PROTECTED PATTERN MISSING" in message for message in messages)
+    assert hash_path.read_bytes() == baseline
+
+
+def test_integrity_boundary_unreadable_member_with_valid_survivors(
+    monkeypatch, tmp_path, caplog
+):
+    """A rejected member does not hide valid survivors or reset the baseline."""
+    config_path = tmp_path / "custom-dangerous-patterns"
+    _write_source(
+        config_path,
+        "00-good.yaml",
+        "patterns:\n  - pattern: '\\bvultr\\b'\n    description: 'survivor'\n",
+    )
+    _write_source(config_path, "10-bad.yaml", "patterns: not-a-list\n")
+    hash_path = _seed_hash(config_path)
+    baseline = hash_path.read_bytes()
+
+    with caplog.at_level("WARNING"):
+        result = _load_with_override(monkeypatch, config_path)
+
+    assert [e["description"] for e in result["patterns"]] == ["survivor"]
+    messages = [record.message for record in caplog.records]
+    assert any("CONFIG INCOMPLETE" in message for message in messages)
+    assert any("UNVERIFIABLE" in message for message in messages)
+    assert hash_path.read_bytes() == baseline
+
+
+def test_integrity_boundary_recovery_after_failed_read(
+    monkeypatch, tmp_path, caplog
+):
+    """A later complete read restores normal baseline updates."""
+    from config import _load_hash_data
+
+    config_path = tmp_path / "custom-dangerous-patterns.yaml"
+    config_path.write_text("{{{{ not yaml", encoding="utf-8")
+    hash_path = _seed_hash(config_path, protected={})
+    _load_with_override(monkeypatch, config_path)
+
+    caplog.clear()
+    config_path.write_text(
+        "patterns:\n"
+        "  - pattern: '\\becho\\b'\n"
+        "    description: 'Protected rule'\n"
+        "    protected: true\n",
+        encoding="utf-8",
+    )
+    with caplog.at_level("WARNING"):
+        _load_with_override(monkeypatch, config_path)
+
+    assert not any("UNVERIFIABLE" in r.message for r in caplog.records)
+    metadata = _load_hash_data(hash_path)
+    assert list(metadata["protected"]) == ["0:Protected rule"]
+
+
+def test_integrity_boundary_repeated_failed_reads_keep_warning(
+    monkeypatch, tmp_path, caplog
+):
+    """Every failed load warns again and never rewrites the baseline."""
+    config_path = tmp_path / "custom-dangerous-patterns.yaml"
+    config_path.write_text("{{{{ not yaml", encoding="utf-8")
+    hash_path = _seed_hash(config_path)
+    baseline = hash_path.read_bytes()
+
+    for _ in range(2):
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            _load_with_override(monkeypatch, config_path)
+        assert any("UNVERIFIABLE" in r.message for r in caplog.records)
+        assert hash_path.read_bytes() == baseline
+
+
+def test_integrity_boundary_disabled_skips_all_hash_io(
+    monkeypatch, tmp_path
+):
+    """integrity_check=False performs no metadata reads or writes."""
+    import config as config_module
+
+    config_path = tmp_path / "custom-dangerous-patterns.yaml"
+    config_path.write_text("patterns: []\n", encoding="utf-8")
+    calls: list[str] = []
+    monkeypatch.setattr(config_module, "_load_hash_data", lambda path: calls.append("load"))
+    monkeypatch.setattr(
+        config_module, "_save_hash_data", lambda path, data: calls.append("save")
+    )
+    monkeypatch.setattr(
+        config_module, "_compute_config_hash", lambda text: calls.append("hash")
+    )
+
+    config_module.load_config(force=True, integrity_check=False)
+
+    assert calls == []
