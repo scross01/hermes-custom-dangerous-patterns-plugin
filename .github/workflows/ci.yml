@@ -1,0 +1,54 @@
+name: CI
+
+"on":
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv and Python ${{ matrix.python-version }}
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+          # uv.lock is intentionally untracked; key the download cache on the
+          # declared dependency ranges instead of a developer's local lockfile.
+          cache-dependency-glob: pyproject.toml
+
+      - name: Sync declared dependencies
+        run: uv sync --extra dev
+
+      - name: Record resolved interpreter and dependency versions
+        run: |
+          uv run --no-sync python - <<'PY'
+          import importlib.metadata as metadata
+          import platform
+
+          print("Python", platform.python_version())
+          for name in ("rich", "ruamel.yaml"):
+              print(name, metadata.version(name))
+          PY
+
+      - name: Lint
+        run: env -u HERMES_CUSTOM_PATTERNS_PATH -u HERMES_HOME uv run --no-sync .venv/bin/ruff check --no-cache .
+
+      - name: Test
+        run: env -u HERMES_CUSTOM_PATTERNS_PATH -u HERMES_HOME uv run --no-sync python -m pytest -p no:cacheprovider -o addopts= -q
