@@ -226,6 +226,14 @@ def _validate_pattern(entry: Any, index: int, field: str) -> dict[str, str] | No
     pattern = entry.get("pattern")
     glob_str = entry.get("glob")
 
+    # Use relative import when loaded as part of hermes_plugins package,
+    # fall back to direct import for standalone testing. Imported here (not at
+    # module scope) so config stays importable without the plugin package.
+    try:
+        from .patterns import EXPECTED_REGEX_ERRORS, glob_to_regex
+    except ImportError:
+        from patterns import EXPECTED_REGEX_ERRORS, glob_to_regex  # type: ignore[import-untyped]
+
     # If glob is a non-empty string but pattern is missing/invalid,
     # auto-generate pattern from glob.
     if (
@@ -233,14 +241,18 @@ def _validate_pattern(entry: Any, index: int, field: str) -> dict[str, str] | No
         and isinstance(glob_str, str)
         and glob_str.strip()
     ):
-        # Use relative import when loaded as part of hermes_plugins package,
-        # fall back to direct import for standalone testing.
         try:
-            from .patterns import glob_to_regex
-        except ImportError:
-            from patterns import glob_to_regex  # type: ignore[import-untyped]
-
-        generated = glob_to_regex(glob_str.strip())
+            generated = glob_to_regex(glob_str.strip())
+        except EXPECTED_REGEX_ERRORS as exc:
+            logger.warning(
+                "custom-dangerous-patterns: %s[%d] glob %r could not be converted "
+                "to a regex: %s — skipping",
+                field,
+                index,
+                glob_str,
+                exc,
+            )
+            return None
         if generated:
             pattern = generated
         else:
@@ -264,7 +276,7 @@ def _validate_pattern(entry: Any, index: int, field: str) -> dict[str, str] | No
 
     try:
         re.compile(pattern, re.IGNORECASE | re.DOTALL)
-    except re.error as exc:
+    except EXPECTED_REGEX_ERRORS as exc:
         logger.warning(
             "custom-dangerous-patterns: %s[%d] invalid regex %r: %s — skipping",
             field,

@@ -32,6 +32,18 @@ logger = logging.getLogger(__name__)
 
 _RE_FLAGS = re.IGNORECASE | re.DOTALL
 
+# The failures Python's regex compiler reports for invalid *input*: re.error
+# for syntax errors, OverflowError for oversized repetition counts, and
+# RecursionError for deeply nested groups. Policy boundaries contain exactly
+# this family and nothing wider -- MemoryError, KeyboardInterrupt, SystemExit
+# and ordinary programming errors must stay visible. Shared so config, the
+# compile helpers and the CLI cannot drift apart (plan 045).
+EXPECTED_REGEX_ERRORS: tuple[type[BaseException], ...] = (
+    re.error,
+    OverflowError,
+    RecursionError,
+)
+
 # Module-level compiled patterns, set once by compile_all().
 _block_compiled: list[tuple[re.Pattern, str]] = []
 _allow_compiled: list[tuple[re.Pattern, str]] = []
@@ -177,7 +189,7 @@ def compile_block_patterns(raw_patterns: list[dict[str, str]]) -> list[tuple[re.
         description = entry.get("description", pattern_str)
         try:
             compiled.append((re.compile(pattern_str, _RE_FLAGS), description))
-        except re.error as exc:
+        except EXPECTED_REGEX_ERRORS as exc:
             logger.warning(
                 "custom-dangerous-patterns: skipping invalid block regex %r: %s",
                 pattern_str,
@@ -230,7 +242,7 @@ def catch_all_reason(pattern_str: Any) -> str | None:
         return "empty or whitespace-only allow pattern would exempt every command"
     try:
         compiled = re.compile(pattern_str, _RE_FLAGS)
-    except re.error:
+    except EXPECTED_REGEX_ERRORS:
         return None
 
     for probe in _CATCH_ALL_PROBES:
@@ -283,7 +295,7 @@ def compile_allow_patterns(raw_patterns: list[dict[str, str]]) -> list[tuple[re.
             continue
         try:
             compiled.append((re.compile(pattern_str, _RE_FLAGS), description))
-        except re.error as exc:
+        except EXPECTED_REGEX_ERRORS as exc:
             logger.warning(
                 "custom-dangerous-patterns: skipping invalid allow regex %r: %s",
                 pattern_str,
@@ -307,7 +319,7 @@ def compile_deny_patterns(raw_patterns: list[dict[str, str]]) -> list[tuple[re.P
         description = entry.get("description", pattern_str)
         try:
             compiled.append((re.compile(pattern_str, _RE_FLAGS), description))
-        except re.error as exc:
+        except EXPECTED_REGEX_ERRORS as exc:
             logger.warning(
                 "custom-dangerous-patterns: skipping invalid deny regex %r: %s",
                 pattern_str,

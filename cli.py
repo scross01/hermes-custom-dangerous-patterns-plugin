@@ -384,7 +384,7 @@ def _check_builtins_for_test(
     """
     import re as _re
 
-    from .patterns import _normalized_variants
+    from .patterns import EXPECTED_REGEX_ERRORS, _normalized_variants
 
     builtins = _get_builtin_patterns()
     if builtins is None:
@@ -401,7 +401,10 @@ def _check_builtins_for_test(
                     matches.append(f"{desc} (pattern: {pat})")
                 else:
                     matches.append(desc)
-        except _re.error:
+        except EXPECTED_REGEX_ERRORS:
+            # A built-in expression the compiler rejects (oversized repetition,
+            # deep nesting) is skipped like any other uncompilable pattern; the
+            # remaining table entries still report.
             pass
     return matches
 
@@ -986,18 +989,30 @@ def cmd_validate(
             # Warn if glob and pattern disagree
             glob_str = entry.get("glob")
             if glob_str and pat:
-                from .patterns import glob_to_regex
+                from .patterns import EXPECTED_REGEX_ERRORS, glob_to_regex
 
-                generated = glob_to_regex(glob_str)
-                if generated and generated != pat:
+                try:
+                    generated = glob_to_regex(glob_str)
+                except EXPECTED_REGEX_ERRORS as exc:
+                    # The stored explicit pattern still wins: report that the
+                    # comparison could not run and keep the entry untouched.
                     warnings.append(
                         warn_mark(
                             f"{section_label}[{i}] glob warning: "
-                            f"glob '[bold]{glob_str}[/bold]' generates "
-                            f"pattern '[bold]{generated}[/bold]' but stored "
-                            f"pattern is '[bold]{pat}[/bold]'"
+                            f"could not convert glob '[bold]{glob_str}[/bold]' "
+                            f"for comparison: {exc}"
                         )
                     )
+                else:
+                    if generated and generated != pat:
+                        warnings.append(
+                            warn_mark(
+                                f"{section_label}[{i}] glob warning: "
+                                f"glob '[bold]{glob_str}[/bold]' generates "
+                                f"pattern '[bold]{generated}[/bold]' but stored "
+                                f"pattern is '[bold]{pat}[/bold]'"
+                            )
+                        )
 
     if warnings:
         lines.append("")
@@ -1252,7 +1267,7 @@ def cmd_add(
     report and delete them.
     """
     from .config import load_config, resolve_config_path
-    from .patterns import glob_to_regex
+    from .patterns import EXPECTED_REGEX_ERRORS, glob_to_regex
 
     config_path = resolve_config_path()
 
@@ -1294,7 +1309,14 @@ def cmd_add(
                 "[error]✗[/error] Error: --glob cannot be empty or whitespace-only.\n",
                 1,
             )
-        pattern = glob_to_regex(glob_str)
+        try:
+            pattern = glob_to_regex(glob_str)
+        except EXPECTED_REGEX_ERRORS as exc:
+            return (
+                "[error]✗[/error] Error: --glob could not be converted to a regex: "
+                f"{exc}\nPattern not added.\n",
+                1,
+            )
         if not pattern:
             return (
                 "[error]✗[/error] Error: --glob produced an empty regex. "
@@ -1340,7 +1362,7 @@ def _add_interactive(
       3. Optional example testing with validation loop
       4. Description, group, enabled, protected
     """
-    from .patterns import glob_to_regex
+    from .patterns import EXPECTED_REGEX_ERRORS, glob_to_regex
 
     print()
     print("Pattern type:")
@@ -1369,7 +1391,13 @@ def _add_interactive(
     glob_str = ""
     if glob_input:
         glob_str = glob_input
-        pattern = glob_to_regex(glob_input)
+        try:
+            pattern = glob_to_regex(glob_input)
+        except EXPECTED_REGEX_ERRORS as exc:
+            return (
+                f"Error: could not convert glob to a regex: {exc}\nPattern not added.\n",
+                1,
+            )
         print(f"\nGenerated regex: {pattern}")
 
         try:
@@ -1386,7 +1414,14 @@ def _add_interactive(
                     glob_str = ""  # Fall through to raw regex
                 else:
                     glob_str = glob_input
-                    pattern = glob_to_regex(glob_input)
+                    try:
+                        pattern = glob_to_regex(glob_input)
+                    except EXPECTED_REGEX_ERRORS as exc:
+                        return (
+                            f"Error: could not convert glob to a regex: {exc}\n"
+                            "Pattern not added.\n",
+                            1,
+                        )
                     print(f"Generated regex: {pattern}")
                     confirm2 = input("Accept generated regex? [Y/n/edit]: ").strip().lower()
                     if confirm2 == "n":
@@ -1417,7 +1452,7 @@ def _add_interactive(
         print("\nTesting example against generated regex...")
         try:
             compiled = re.compile(pattern, re.IGNORECASE | re.DOTALL)
-        except re.error as exc:
+        except EXPECTED_REGEX_ERRORS as exc:
             return (f"Error: generated regex is invalid: {exc}\n", 1)
 
         if compiled.search(example):
@@ -1434,11 +1469,18 @@ def _add_interactive(
                     glob_input = input("Enter glob pattern: ").strip()
                     if glob_input:
                         glob_str = glob_input
-                        pattern = glob_to_regex(glob_input)
+                        try:
+                            pattern = glob_to_regex(glob_input)
+                        except EXPECTED_REGEX_ERRORS as exc:
+                            return (
+                                f"Error: could not convert glob to a regex: {exc}\n"
+                                "Pattern not added.\n",
+                                1,
+                            )
                         print(f"Generated regex: {pattern}")
                         try:
                             compiled = re.compile(pattern, re.IGNORECASE | re.DOTALL)
-                        except re.error as compile_exc:
+                        except EXPECTED_REGEX_ERRORS as compile_exc:
                             print(f"  Error: generated regex is invalid: {compile_exc}")
                         else:
                             print("Re-testing...")
@@ -1539,11 +1581,12 @@ def _add_noninteractive(
 ) -> tuple[str, str, int]:
     """Add a pattern via CLI flags."""
     from .config import append_to_yaml_file, save_config
+    from .patterns import EXPECTED_REGEX_ERRORS
 
     # Validate regex
     try:
         re.compile(pattern, re.IGNORECASE | re.DOTALL)
-    except re.error as exc:
+    except EXPECTED_REGEX_ERRORS as exc:
         return (
             f"[error]✗[/error] Error: invalid regex '[bold]{pattern}[/bold]': {exc}\n"
             f"Pattern not added.\n",

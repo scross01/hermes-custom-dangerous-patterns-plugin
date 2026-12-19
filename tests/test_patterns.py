@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
 from ruamel.yaml import YAML
 
 # Scan-safe test fixtures live in a .yaml file (tests/fixtures/) rather than
@@ -844,3 +845,88 @@ def test_find_block_match_cleans_up_module_state():
     patterns_mod._deny_compiled = []
     assert patterns_mod.find_block_match("rm -rf /") is None
     assert patterns_mod.find_deny_match("rm -rf /") is None
+
+
+# ---------------------------------------------------------------------------
+# Compiler boundaries (plan 045)
+# ---------------------------------------------------------------------------
+
+# Inert expressions that make Python's real compiler report each expected
+# failure class: an oversized repetition count and bounded deep nesting.
+_OVERSIZED_REPETITION = "a{4294967296}"
+_DEEP_NESTING = "(" * 1000 + "a" + ")" * 1000
+
+
+def _raising(exc: BaseException):
+    """Return a replacement callable that raises ``exc``."""
+
+    def raise_(*_args, **_kwargs):
+        raise exc
+
+    return raise_
+
+
+def test_compiler_boundary_block_patterns_skip_oversized_repetition():
+    """A real OverflowError skips one rule and keeps its valid neighbor."""
+    from patterns import compile_block_patterns
+
+    compiled = compile_block_patterns(
+        [
+            {"pattern": _OVERSIZED_REPETITION, "description": "oversized"},
+            {"pattern": r"\becho\b", "description": "valid neighbor"},
+        ]
+    )
+    assert [description for _, description in compiled] == ["valid neighbor"]
+
+
+def test_compiler_boundary_block_patterns_skip_deep_nesting():
+    """A real RecursionError is contained like any other invalid regex."""
+    from patterns import compile_block_patterns
+
+    assert (
+        compile_block_patterns([{"pattern": _DEEP_NESTING, "description": "deep"}])
+        == []
+    )
+
+
+def test_compiler_boundary_deny_patterns_skip_oversized_repetition():
+    """Deny compilation contains the same family and keeps valid rules."""
+    from patterns import compile_deny_patterns
+
+    compiled = compile_deny_patterns(
+        [
+            {"pattern": _OVERSIZED_REPETITION, "description": "oversized"},
+            {"pattern": r"\becho\b", "description": "valid neighbor"},
+        ]
+    )
+    assert [description for _, description in compiled] == ["valid neighbor"]
+
+
+def test_compiler_boundary_allow_patterns_skip_deep_nesting():
+    """The retained allow-report helper contains a real RecursionError."""
+    from patterns import compile_allow_patterns
+
+    assert (
+        compile_allow_patterns([{"pattern": _DEEP_NESTING, "description": "deep"}])
+        == []
+    )
+
+
+def test_compiler_boundary_catch_all_reason_contains_compiler_failures():
+    """catch_all_reason must not re-raise on entries the compiler rejects."""
+    from patterns import catch_all_reason
+
+    assert catch_all_reason(_OVERSIZED_REPETITION) is None
+    assert catch_all_reason(_DEEP_NESTING) is None
+
+
+def test_compiler_boundary_patterns_unexpected_error_propagates(monkeypatch):
+    """A programming error is not converted into an invalid-input skip."""
+    import patterns as patterns_mod
+
+    monkeypatch.setattr(re, "compile", _raising(RuntimeError("programming error")))
+
+    with pytest.raises(RuntimeError):
+        patterns_mod.compile_block_patterns(
+            [{"pattern": r"\becho\b", "description": "valid"}]
+        )
