@@ -802,7 +802,13 @@ def _toggle_patterns(
         changed.append(entry)
 
     _cleanup_sections(all_entries)
-    save_config(config, config_path)
+    try:
+        save_config(config, config_path)
+    except OSError as exc:
+        return (
+            f"[error]✗[/error] Failed to save configuration: {exc}\n",
+            1,
+        )
 
     lines = [f"[bold]{action.capitalize()} {len(changed)} pattern(s):[/bold]"]
     for e in changed:
@@ -950,7 +956,13 @@ def _toggle_interactive(
         entry["enabled"] = False
 
     _cleanup_sections(all_entries)
-    save_config(config, config_path)
+    try:
+        save_config(config, config_path)
+    except OSError as exc:
+        return (
+            f"[error]✗[/error] Failed to save configuration: {exc}\n",
+            1,
+        )
 
     return (
         f"\u2713 {action_past.capitalize()} {type_label} pattern [{idx}]: "
@@ -1784,12 +1796,24 @@ def _add_noninteractive(
 
         prior_entries = list(config.get(section_key) or [])
         clean_entry = _clean_for_serialization([entry])[0]
-        append_to_yaml_file(clean_entry, target_path, section_key)
+        try:
+            append_to_yaml_file(clean_entry, target_path, section_key)
+        except OSError as exc:
+            return (
+                f"[error]✗[/error] Failed to write [path]{target_path}[/path]: {exc}\n",
+                1,
+            )
     else:
         # Normal path: add to merged config and let save_config handle delta
         prior_entries = list(config.get(section_key) or [])
         config.setdefault(section_key, []).append(entry)
-        save_config(config, config_path)
+        try:
+            save_config(config, config_path)
+        except OSError as exc:
+            return (
+                f"[error]✗[/error] Failed to save configuration: {exc}\n",
+                1,
+            )
 
     index, index_state = _locate_effective_add(config_path, section_key, entry, prior_entries)
     if index_state == "effective" and index is not None:
@@ -1960,16 +1984,24 @@ def _remove_interactive(
             0,
         )
 
-    # In directory/combined mode, disable the entry (write to 99-custom.yaml)
-    # instead of deleting from source files — source files are user-managed.
-    if not config_path.is_dir():
-        remove_entry_from_file(entry, config_path)
+    try:
+        # In directory/combined mode, disable the entry (write to 99-custom.yaml)
+        # instead of deleting from source files — source files are user-managed.
+        if not config_path.is_dir():
+            if not remove_entry_from_file(entry, config_path):
+                return (
+                    "[error]✗[/error] Pattern was not found on disk; "
+                    "nothing was removed.\n",
+                    1,
+                )
 
-    # Remove from config (by index — entry is the original with _section)
-    section = config.get(entry["_section"], [])
-    section.pop(section.index(entry))
-    _cleanup_sections(all_entries)
-    save_config(config, config_path)
+        # Remove from config (by index — entry is the original with _section)
+        section = config.get(entry["_section"], [])
+        section.pop(section.index(entry))
+        _cleanup_sections(all_entries)
+        save_config(config, config_path)
+    except OSError as exc:
+        return (f"[error]✗[/error] Failed to remove pattern: {exc}\n", 1)
 
     return (
         f'\u2713 Removed {type_label} pattern [{idx}]: "{entry["description"]}"\n'
@@ -2081,15 +2113,23 @@ def _remove_by_target(
         if confirm != "y":
             return ("Cancelled.\n", 0)
 
-    # In directory/combined mode, disable the entry (write to 99-custom.yaml)
-    # instead of deleting from source files — source files are user-managed.
-    if not config_path.is_dir():
-        remove_entry_from_file(entry, config_path)
+    try:
+        # In directory/combined mode, disable the entry (write to 99-custom.yaml)
+        # instead of deleting from source files — source files are user-managed.
+        if not config_path.is_dir():
+            if not remove_entry_from_file(entry, config_path):
+                return (
+                    "[error]✗[/error] Pattern was not found on disk; "
+                    "nothing was removed.\n",
+                    1,
+                )
 
-    section = config.get(entry["_section"], [])
-    section.pop(section.index(entry))
-    _cleanup_sections(all_entries)
-    save_config(config, config_path)
+        section = config.get(entry["_section"], [])
+        section.pop(section.index(entry))
+        _cleanup_sections(all_entries)
+        save_config(config, config_path)
+    except OSError as exc:
+        return (f"[error]✗[/error] Failed to remove pattern: {exc}\n", 1)
 
     return (
         f"[success]✓[/success] Removed {type_label}"

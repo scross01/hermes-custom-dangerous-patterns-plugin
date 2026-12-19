@@ -2141,3 +2141,145 @@ def test_compiler_boundary_builtin_matching_skips_rejected_expression(
     )
 
     assert cli_module._check_builtins_for_test("echo hi", False) == ["echo"]
+
+
+# ---------------------------------------------------------------------------
+# Atomic persistence dispatch (plan 011)
+# ---------------------------------------------------------------------------
+
+
+def _atomic_policy_dir(tmp_path: Path) -> Path:
+    directory = tmp_path / "policy"
+    directory.mkdir()
+    (directory / "10-source.yaml").write_text(
+        "patterns:\n  - pattern: '\\becho\\b'\n    description: Echo\n",
+        encoding="utf-8",
+    )
+    return directory
+
+
+def _fail_save(monkeypatch) -> list[tuple]:
+    cfg = sys.modules["hermes_plugins.config"]
+    calls: list[tuple] = []
+
+    def fail(*args, **kwargs):
+        calls.append(args)
+        raise OSError("disk full (simulated)")
+
+    monkeypatch.setattr(cfg, "save_config", fail)
+    return calls
+
+
+def test_atomic_persistence_toggle_failure_reports_no_success(
+    monkeypatch, cli_module, tmp_path
+):
+    directory = _atomic_policy_dir(tmp_path)
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(directory))
+    calls = _fail_save(monkeypatch)
+
+    output, exit_code = cli_module.cmd_disable(target="1")
+
+    assert exit_code == 1
+    assert "disk full (simulated)" in output
+    assert "Disabled" not in output
+    assert len(calls) == 1
+
+
+def test_atomic_persistence_add_failure_reports_no_success(
+    monkeypatch, cli_module, tmp_path
+):
+    directory = _atomic_policy_dir(tmp_path)
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(directory))
+    calls = _fail_save(monkeypatch)
+
+    output, exit_code = cli_module.cmd_add(
+        pattern_type="block", pattern=r"\baws\b", description="AWS",
+    )
+
+    assert exit_code == 1
+    assert "disk full (simulated)" in output
+    assert "Added" not in output
+    assert len(calls) == 1
+
+
+def test_atomic_persistence_remove_failure_reports_no_success(
+    monkeypatch, cli_module, tmp_path
+):
+    directory = _atomic_policy_dir(tmp_path)
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(directory))
+    calls = _fail_save(monkeypatch)
+
+    output, exit_code = cli_module.cmd_remove(target="1", force=True)
+
+    assert exit_code == 1
+    assert "disk full (simulated)" in output
+    assert "Removed" not in output
+    assert len(calls) == 1
+
+
+def test_atomic_persistence_dry_run_writes_nothing(
+    monkeypatch, cli_module, tmp_path
+):
+    directory = _atomic_policy_dir(tmp_path)
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(directory))
+    source = directory / "10-source.yaml"
+    before = source.read_bytes()
+    cfg = sys.modules["hermes_plugins.config"]
+
+    def forbid(*args, **kwargs):
+        raise AssertionError("dry run must not write")
+
+    monkeypatch.setattr(cfg, "save_config", forbid)
+    monkeypatch.setattr(cfg, "append_to_yaml_file", forbid)
+
+    assert cli_module.cmd_add(
+        pattern_type="block", pattern=r"\baws\b", description="AWS", dry_run=True,
+    )[1] == 0
+    assert cli_module.cmd_remove(target="1", dry_run=True, force=True)[1] == 0
+    assert cli_module.cmd_disable(target="1", dry_run=True)[1] == 0
+    assert source.read_bytes() == before
+
+
+def test_atomic_persistence_init_failure_preserves_existing(
+    monkeypatch, cli_module, tmp_path
+):
+    dir_path = tmp_path / "policy"
+    dir_path.mkdir()
+    target = dir_path / "00-test.yaml"
+    target.write_text("old\n", encoding="utf-8")
+    _patch_init_resolver(monkeypatch, dir_path)
+    cfg = sys.modules["hermes_plugins.config"]
+
+    def fail(*args, **kwargs):
+        raise OSError("replace failed (simulated)")
+
+    monkeypatch.setattr(cfg, "_atomic_write_text", fail)
+
+    output, exit_code = cli_module.cmd_init(force=True)
+
+    assert exit_code == 1
+    assert "Created:" not in output
+    assert "replace failed (simulated)" in output
+    assert target.read_text(encoding="utf-8") == "old\n"
+
+
+def test_atomic_persistence_init_writers_use_primitive(
+    monkeypatch, cli_module, tmp_path
+):
+    cfg = sys.modules["hermes_plugins.config"]
+    seen: list[Path] = []
+    monkeypatch.setattr(
+        cfg,
+        "_atomic_write_text",
+        lambda path, text: seen.append(Path(path)),
+    )
+
+    cli_module._write_init_yaml(
+        cli_module._build_minimal_starter_config(), tmp_path / "00-test.yaml"
+    )
+    assert seen == [tmp_path / "00-test.yaml"]
+
+    copied = cli_module._copy_example_files(tmp_path / "policy")
+    assert copied
+    assert len(seen) == 1 + len(copied)
+    assert all(path.parent == tmp_path / "policy" for path in seen[1:])
