@@ -41,6 +41,7 @@ def logs_modules(monkeypatch, tmp_path):
 
     log_dir = tmp_path / "logs"
     log_dir.mkdir()
+    assert log_dir.resolve().is_relative_to(tmp_path.resolve())
     match_log = log_dir / "custom-dangerous-patterns.log"
 
     # Redirect every module-level path global to the tmp dir.
@@ -141,6 +142,31 @@ def test_log_match_creates_log_dir(monkeypatch, tmp_path):
     logfile.log_match("cmd", "allow", "d", "r")
     assert fresh.is_dir()
     assert match.is_file()
+
+
+def test_log_resolution_falls_back_to_isolated_home(
+    blocked_hermes_constants, monkeypatch, tmp_path
+):
+    """Without hermes_constants, logfile resolves under the test HOME.
+
+    blocked_hermes_constants makes the import fail the way it does on a host
+    with no Hermes package; the autouse isolated_home fixture has already
+    redirected HOME, so the fallback must land inside tmp_path -- never the
+    operator's real ~/.hermes.
+    """
+    plugin_dir = Path(__file__).resolve().parent.parent
+    pkg = types.ModuleType("hermes_plugins")
+    pkg.__path__ = [str(plugin_dir)]
+    monkeypatch.setitem(sys.modules, "hermes_plugins", pkg)
+    spec = importlib.util.spec_from_file_location(
+        "hermes_plugins.logfile", plugin_dir / "logfile.py"
+    )
+    logfile = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "hermes_plugins.logfile", logfile)
+    spec.loader.exec_module(logfile)
+
+    assert logfile._LOG_DIR == Path.home() / ".hermes" / "logs"
+    assert logfile._LOG_DIR.resolve().is_relative_to(tmp_path.resolve())
 
 
 # ---------------------------------------------------------------------------

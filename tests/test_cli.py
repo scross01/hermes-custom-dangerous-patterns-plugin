@@ -14,14 +14,15 @@ import types
 from pathlib import Path
 
 import pytest
-import yaml
+from ruamel.yaml import YAML
 
 # Scan-safe test fixtures live in a .yaml data file (tests/fixtures/) rather
 # than inline in this .py source. The plugin security scanner only inspects
 # .py and .md files, so destructive-pattern literals in a .yaml data file do
 # not trigger findings. The runtime strings are byte-for-byte identical to
-# the inline literals they replaced.
-_SCAN_SAFE = yaml.safe_load(
+# the inline literals they replaced. Loaded through ruamel.yaml: it is the
+# plugin's only declared YAML dependency, so tests must not lean on PyYAML.
+_SCAN_SAFE = YAML(typ="safe").load(
     (Path(__file__).parent / "fixtures" / "scan_safe_patterns.yaml").read_text(
         encoding="utf-8"
     )

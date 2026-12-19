@@ -10,9 +10,13 @@ import re
 import time
 from pathlib import Path
 
-import yaml
+from ruamel.yaml import YAML
 
 import patterns
+
+# The plugin's only declared YAML dependency is ruamel.yaml, so fixtures are
+# parsed with its safe loader rather than PyYAML (which was never declared).
+_YAML = YAML(typ="safe")
 
 EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "examples"
 
@@ -32,7 +36,7 @@ def _example_documents():
     first-match-wins deny evaluation.
     """
     for path in sorted(EXAMPLES_DIR.glob("*.yaml")):
-        yield path.name, yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        yield path.name, _YAML.load(path.read_text(encoding="utf-8")) or {}
 
 
 def _regex_source(entry):
