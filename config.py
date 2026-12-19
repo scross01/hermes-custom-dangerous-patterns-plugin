@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import os
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,48 @@ _ENV_OVERRIDE = "HERMES_CUSTOM_PATTERNS_PATH"
 
 # Module-level cache — loaded once per process, never stale within a run.
 _config_cache: dict[str, Any] | None = None
+
+_KNOWN_SECTIONS = ("patterns", "allow_patterns", "deny_patterns")
+
+
+# ---------------------------------------------------------------------------
+# Inspection report
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ConfigDiagnostic:
+    """One problem found while inspecting configuration sources.
+
+    ``source`` is the path of the file the problem came from (None when the
+    problem is not tied to one file), ``section`` is one of the known policy
+    sections, and ``index`` is the zero-based entry index inside that section.
+    Messages describe only the location and error class; they never embed raw
+    input values.
+    """
+
+    severity: str
+    source: str | None
+    section: str | None
+    index: int | None
+    code: str
+    message: str
+
+
+@dataclass
+class ConfigInspection:
+    """Result of inspecting every configuration source for one path.
+
+    ``config`` is the validated three-section policy (valid survivors only),
+    ``raw`` the merged raw mapping kept for compatibility, ``diagnostics``
+    every rejected source or entry, and ``complete`` is False whenever a
+    source could not be read or a schema error was reported.
+    """
+
+    config: dict[str, Any]
+    raw: dict[str, Any] | None
+    diagnostics: list[ConfigDiagnostic]
+    complete: bool
 
 
 # ---------------------------------------------------------------------------
@@ -99,76 +142,60 @@ def get_config_path_display() -> str:
 # ---------------------------------------------------------------------------
 
 
-def _load_yaml(path: Path) -> dict[str, Any] | None:
-    """Parse a YAML file or directory of *.yaml files.
+def _empty_config() -> dict[str, Any]:
+    """Return an empty three-section policy mapping."""
+    return {"patterns": [], "allow_patterns": [], "deny_patterns": []}
 
-    If path is a directory, loads all *.yaml files in alphabetical
-    order and merges them (later files' lists append, later files'
-    scalars override). Returns None on missing/unreadable/invalid.
+
+def _add_diagnostic(
+    diagnostics: list[ConfigDiagnostic] | None,
+    severity: str,
+    source: Path | str | None,
+    section: str | None,
+    index: int | None,
+    code: str,
+    message: str,
+) -> None:
+    """Append one inspection diagnostic when a sink was supplied."""
+    if diagnostics is None:
+        return
+    diagnostics.append(
+        ConfigDiagnostic(
+            severity=severity,
+            source=str(source) if source is not None else None,
+            section=section,
+            index=index,
+            code=code,
+            message=message,
+        )
+    )
+
+
+def _diagnostics_complete(diagnostics: list[ConfigDiagnostic]) -> bool:
+    """An inspection is complete when no error-level diagnostic was recorded."""
+    return not any(d.severity == "error" for d in diagnostics)
+
+
+def _read_yaml_source(path: Path) -> tuple[dict[str, Any] | None, list[ConfigDiagnostic]]:
+    """Read one YAML file, returning its mapping (or None) plus diagnostics.
+
+    This is the internal reader used by :func:`inspect_config`; it never
+    recurses back through :func:`_load_single_yaml`.
     """
-    # Directory mode (v0.2.0): load *.yaml files in alphabetical order
-    if path.is_dir():
-        yaml_files = sorted(path.glob("*.yaml"))
+    diagnostics: list[ConfigDiagnostic] = []
 
-        # Combined mode: start by loading the sibling .yaml file as baseline
-        # (e.g., ~/.hermes/custom-dangerous-patterns.yaml alongside
-        #  ~/.hermes/custom-dangerous-patterns/). Directory files are
-        # merged on top so they take precedence via dedup (last wins).
-        sibling_file = path.parent / (path.stem + ".yaml")
-        if sibling_file.is_file():
-            base = _load_single_yaml(sibling_file) or {}
-        else:
-            base = {}
-
-        if not yaml_files and not base:
-            logger.debug(
-                "custom-dangerous-patterns: no *.yaml files in directory %s",
-                path,
-            )
-            return None
-
-        merged: dict[str, Any] = dict(base)
-        for yf in yaml_files:
-            single = _load_single_yaml(yf)
-            if single:
-                for key, val in single.items():
-                    if key in merged and isinstance(merged[key], list) and isinstance(val, list):
-                        merged[key].extend(val)
-                    else:
-                        merged[key] = val
-                merged.setdefault("patterns", [])
-                merged.setdefault("allow_patterns", [])
-                merged.setdefault("deny_patterns", [])
-        # Ensure sections exist even if neither base nor any yaml_file had them
-        for key in ("patterns", "allow_patterns", "deny_patterns"):
-            if key not in merged:
-                merged[key] = []
-    # Deduplicate pattern entries by key (later files win) so that
-    # removals written to 99-custom.yaml (enabled: False) correctly
-    # override matching entries from user-created files — without
-    # this, the same pattern appears once enabled and once disabled.
-        for section in ("patterns", "allow_patterns", "deny_patterns"):
-            if section in merged:
-                merged[section] = _dedup_entries(merged[section])
-        if merged:
-            source_desc = f"{len(yaml_files)} files in {path}"
-            if base:
-                source_desc += f" + {sibling_file.name}"
-            logger.info(
-                "custom-dangerous-patterns: loaded config from %s",
-                source_desc,
-            )
-        return merged if merged else None
-
-    # Single file mode
-    return _load_single_yaml(path)
-
-
-def _load_single_yaml(path: Path) -> dict[str, Any] | None:
-    """Parse a single YAML file. Returns None on missing/unreadable/invalid."""
     if not path.is_file():
         logger.debug("custom-dangerous-patterns: config not found at %s", path)
-        return None
+        _add_diagnostic(
+            diagnostics,
+            "error",
+            path,
+            None,
+            None,
+            "source-missing",
+            "configuration source not found",
+        )
+        return None, diagnostics
 
     try:
         from ruamel.yaml import YAML
@@ -177,18 +204,55 @@ def _load_single_yaml(path: Path) -> dict[str, Any] | None:
             "custom-dangerous-patterns: ruamel.yaml not installed -- cannot load config. "
             "Install the ruamel.yaml package to enable config support."
         )
-        return None
+        _add_diagnostic(
+            diagnostics,
+            "error",
+            path,
+            None,
+            None,
+            "yaml-unavailable",
+            "the YAML parser is not installed",
+        )
+        return None, diagnostics
 
     try:
-        yaml = YAML(typ="safe")
-        raw = yaml.load(path.read_text(encoding="utf-8"))
-    except Exception as exc:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
         logger.warning(
             "custom-dangerous-patterns: failed to read config at %s: %s",
             path,
             exc,
         )
-        return None
+        _add_diagnostic(
+            diagnostics,
+            "error",
+            path,
+            None,
+            None,
+            "source-unreadable",
+            f"configuration source could not be read ({type(exc).__name__})",
+        )
+        return None, diagnostics
+
+    try:
+        yaml = YAML(typ="safe")
+        raw = yaml.load(text)
+    except Exception as exc:
+        logger.warning(
+            "custom-dangerous-patterns: failed to parse config at %s: %s",
+            path,
+            exc,
+        )
+        _add_diagnostic(
+            diagnostics,
+            "error",
+            path,
+            None,
+            None,
+            "yaml-invalid",
+            f"configuration source is not valid YAML ({type(exc).__name__})",
+        )
+        return None, diagnostics
 
     if not isinstance(raw, dict):
         logger.warning(
@@ -196,9 +260,177 @@ def _load_single_yaml(path: Path) -> dict[str, Any] | None:
             path,
             type(raw).__name__,
         )
-        return None
+        _add_diagnostic(
+            diagnostics,
+            "error",
+            path,
+            None,
+            None,
+            "root-not-mapping",
+            f"YAML root must be a mapping, got {type(raw).__name__}",
+        )
+        return None, diagnostics
 
+    return raw, diagnostics
+
+
+def _load_single_yaml(path: Path) -> dict[str, Any] | None:
+    """Parse a single YAML file. Returns None on missing/unreadable/invalid."""
+    raw, _diagnostics = _read_yaml_source(path)
     return raw
+
+
+def inspect_config(path: Path | None = None) -> ConfigInspection:
+    """Inspect every configuration source for *path* without writing anything.
+
+    Directory mode merges the sibling ``.yaml`` file first, then the
+    directory's ``*.yaml`` files in alphabetical order, exactly like the
+    historical loader. Each source is validated before any identity lookup:
+    malformed sections and entries are skipped with a diagnostic instead of
+    aborting the whole load, and valid neighbors keep their source order.
+
+    ``raw`` keeps the loader's compatibility shape (None when nothing could
+    be loaded), while ``config`` always contains the validated survivors and
+    ``complete`` says whether every source was read and accepted.
+    """
+    if path is None:
+        path = _resolve_config_path()
+    path = Path(path)
+
+    diagnostics: list[ConfigDiagnostic] = []
+
+    if path.is_dir():
+        directory_mode = True
+        # Combined mode: the sibling .yaml file is the baseline and directory
+        # files merge on top (later files win through dedup).
+        sibling_file = path.parent / (path.stem + ".yaml")
+        yaml_files = sorted(path.glob("*.yaml"))
+        sources: list[Path] = []
+        if sibling_file.is_file():
+            sources.append(sibling_file)
+        sources.extend(yaml_files)
+        if not sources:
+            logger.debug(
+                "custom-dangerous-patterns: no *.yaml files in directory %s",
+                path,
+            )
+            return ConfigInspection(_empty_config(), None, diagnostics, True)
+    elif path.is_file():
+        directory_mode = False
+        sources = [path]
+    else:
+        logger.debug("custom-dangerous-patterns: config not found at %s", path)
+        _add_diagnostic(
+            diagnostics,
+            "error",
+            path,
+            None,
+            None,
+            "source-missing",
+            "configuration source not found",
+        )
+        return ConfigInspection(_empty_config(), None, diagnostics, False)
+
+    merged: dict[str, Any] = {}
+    loaded_any = False
+    for source in sources:
+        raw, source_diagnostics = _read_yaml_source(source)
+        diagnostics.extend(source_diagnostics)
+        if raw is None:
+            continue
+        loaded_any = True
+        for key, value in raw.items():
+            if key in _KNOWN_SECTIONS:
+                if value is None:
+                    continue  # null section is accepted as absent
+                if not isinstance(value, list):
+                    logger.warning(
+                        "custom-dangerous-patterns: '%s' in %s must be a list, got %s",
+                        key,
+                        source,
+                        type(value).__name__,
+                    )
+                    _add_diagnostic(
+                        diagnostics,
+                        "error",
+                        source,
+                        key,
+                        None,
+                        "section-invalid",
+                        f"section must be a list, got {type(value).__name__}",
+                    )
+                    # Never let a malformed later section erase a valid one.
+                    continue
+                target = merged.setdefault(key, [])
+                for index, entry in enumerate(value):
+                    if _validate_pattern(
+                        entry,
+                        index,
+                        key,
+                        diagnostics=diagnostics,
+                        source=source,
+                    ) is not None:
+                        target.append(entry)
+            elif (
+                key in merged
+                and isinstance(merged[key], list)
+                and isinstance(value, list)
+            ):
+                merged[key].extend(value)
+            else:
+                merged[key] = value
+
+    if directory_mode:
+        if not yaml_files and not merged:
+            # An empty sibling file has always loaded as "nothing".
+            return ConfigInspection(
+                _empty_config(),
+                None,
+                diagnostics,
+                _diagnostics_complete(diagnostics),
+            )
+        # Ensure sections exist even if neither the sibling nor any file had them
+        for key in _KNOWN_SECTIONS:
+            merged.setdefault(key, [])
+        # Deduplicate pattern entries by key (later files win) so that
+        # removals written to 99-custom.yaml (enabled: False) correctly
+        # override matching entries from user-created files.
+        for section in _KNOWN_SECTIONS:
+            merged[section] = _dedup_entries(
+                merged[section],
+                diagnostics=diagnostics,
+                source=path,
+                section=section,
+            )
+        raw_out: dict[str, Any] | None = merged
+        if merged:
+            source_desc = f"{len(yaml_files)} files in {path}"
+            if sibling_file.is_file():
+                source_desc += f" + {sibling_file.name}"
+            logger.info(
+                "custom-dangerous-patterns: loaded config from %s",
+                source_desc,
+            )
+    else:
+        # A successfully read source keeps its (possibly empty) mapping even
+        # when every entry in it was rejected; only unreadable sources are None.
+        raw_out = merged if loaded_any else None
+
+    config = _validate_config(merged) if raw_out is not None else _empty_config()
+    return ConfigInspection(
+        config=config,
+        raw=raw_out,
+        diagnostics=diagnostics,
+        complete=_diagnostics_complete(diagnostics),
+    )
+
+
+def _load_yaml(path: Path) -> dict[str, Any] | None:
+    """Compatibility wrapper returning :attr:`ConfigInspection.raw`.
+
+    Prefer :func:`inspect_config` when diagnostics or completeness matter.
+    """
+    return inspect_config(path).raw
 
 
 # ---------------------------------------------------------------------------
@@ -206,14 +438,27 @@ def _load_single_yaml(path: Path) -> dict[str, Any] | None:
 # ---------------------------------------------------------------------------
 
 
-def _validate_pattern(entry: Any, index: int, field: str) -> dict[str, str] | None:
+def _validate_pattern(
+    entry: Any,
+    index: int,
+    field: str,
+    diagnostics: list[ConfigDiagnostic] | None = None,
+    source: Path | str | None = None,
+) -> dict[str, str] | None:
     """Validate a single pattern entry. Returns normalized dict or None.
 
     If ``pattern`` is missing but ``glob`` is provided, the glob is
     automatically converted to a regex pattern via :func:`glob_to_regex`.
     If both ``glob`` and ``pattern`` are present, ``pattern`` is used
     as-is.
+
+    When *diagnostics* is supplied, every rejected entry appends exactly one
+    :class:`ConfigDiagnostic` attributed to *source*, *field* and *index*.
     """
+
+    def reject(code: str, message: str) -> None:
+        _add_diagnostic(diagnostics, "error", source, field, index, code, message)
+
     if not isinstance(entry, dict):
         logger.warning(
             "custom-dangerous-patterns: %s[%d] must be a mapping, got %s — skipping",
@@ -221,6 +466,7 @@ def _validate_pattern(entry: Any, index: int, field: str) -> dict[str, str] | No
             index,
             type(entry).__name__,
         )
+        reject("entry-invalid", f"entry must be a mapping, got {type(entry).__name__}")
         return None
 
     pattern = entry.get("pattern")
@@ -252,6 +498,10 @@ def _validate_pattern(entry: Any, index: int, field: str) -> dict[str, str] | No
                 glob_str,
                 exc,
             )
+            reject(
+                "glob-invalid",
+                "glob could not be converted to a regular expression",
+            )
             return None
         if generated:
             pattern = generated
@@ -262,6 +512,7 @@ def _validate_pattern(entry: Any, index: int, field: str) -> dict[str, str] | No
                 index,
                 glob_str,
             )
+            reject("glob-invalid", "glob produced an empty regular expression")
             return None
 
     if not isinstance(pattern, str) or not pattern.strip():
@@ -270,6 +521,7 @@ def _validate_pattern(entry: Any, index: int, field: str) -> dict[str, str] | No
             field,
             index,
         )
+        reject("pattern-missing", "entry has no usable 'pattern' or 'glob'")
         return None
 
     import re
@@ -284,6 +536,7 @@ def _validate_pattern(entry: Any, index: int, field: str) -> dict[str, str] | No
             pattern,
             exc,
         )
+        reject("regex-invalid", "pattern is not a valid regular expression")
         return None
 
     # NOTE: catch-all allow patterns are no longer refused at load time.
@@ -332,58 +585,66 @@ def _validate_pattern(entry: Any, index: int, field: str) -> dict[str, str] | No
     return result
 
 
-def _validate_config(raw: dict[str, Any]) -> dict[str, Any]:
+def _validate_config(
+    raw: dict[str, Any],
+    diagnostics: list[ConfigDiagnostic] | None = None,
+    source: Path | str | None = None,
+) -> dict[str, Any]:
     """Validate and normalize the raw config dict.
 
-    Returns a clean dict with 'patterns' and 'allow_patterns' lists.
-    Invalid entries are logged and skipped — never raises.
+    Returns a clean dict with 'patterns', 'allow_patterns' and
+    'deny_patterns' lists. Invalid sections and entries are logged and
+    skipped — never raises. When *diagnostics* is supplied, each rejected
+    section or entry appends one record attributed to *source*.
     """
-    result: dict[str, Any] = {"patterns": [], "allow_patterns": [], "deny_patterns": []}
+    result: dict[str, Any] = _empty_config()
 
-    # Block patterns
-    raw_patterns = raw.get("patterns")
-    if raw_patterns is None:
-        pass  # no patterns defined — valid
-    elif not isinstance(raw_patterns, list):
+    if not isinstance(raw, dict):
         logger.warning(
-            "custom-dangerous-patterns: 'patterns' must be a list, got %s",
-            type(raw_patterns).__name__,
+            "custom-dangerous-patterns: config root must be a mapping, got %s",
+            type(raw).__name__,
         )
-    else:
-        for i, entry in enumerate(raw_patterns):
-            validated = _validate_pattern(entry, i, "patterns")
-            if validated:
-                result["patterns"].append(validated)
+        _add_diagnostic(
+            diagnostics,
+            "error",
+            source,
+            None,
+            None,
+            "root-not-mapping",
+            f"config root must be a mapping, got {type(raw).__name__}",
+        )
+        return result
 
-    # Allow patterns
-    raw_allow = raw.get("allow_patterns")
-    if raw_allow is None:
-        pass
-    elif not isinstance(raw_allow, list):
-        logger.warning(
-            "custom-dangerous-patterns: 'allow_patterns' must be a list, got %s",
-            type(raw_allow).__name__,
-        )
-    else:
-        for i, entry in enumerate(raw_allow):
-            validated = _validate_pattern(entry, i, "allow_patterns")
+    for section in _KNOWN_SECTIONS:
+        raw_entries = raw.get(section)
+        if raw_entries is None:
+            continue  # no entries defined — valid
+        if not isinstance(raw_entries, list):
+            logger.warning(
+                "custom-dangerous-patterns: '%s' must be a list, got %s",
+                section,
+                type(raw_entries).__name__,
+            )
+            _add_diagnostic(
+                diagnostics,
+                "error",
+                source,
+                section,
+                None,
+                "section-invalid",
+                f"section must be a list, got {type(raw_entries).__name__}",
+            )
+            continue
+        for i, entry in enumerate(raw_entries):
+            validated = _validate_pattern(
+                entry,
+                i,
+                section,
+                diagnostics=diagnostics,
+                source=source,
+            )
             if validated:
-                result["allow_patterns"].append(validated)
-
-    # Deny patterns (v0.2.0) — matched commands are blocked immediately, no prompt
-    raw_deny = raw.get("deny_patterns")
-    if raw_deny is None:
-        pass
-    elif not isinstance(raw_deny, list):
-        logger.warning(
-            "custom-dangerous-patterns: 'deny_patterns' must be a list, got %s",
-            type(raw_deny).__name__,
-        )
-    else:
-        for i, entry in enumerate(raw_deny):
-            validated = _validate_pattern(entry, i, "deny_patterns")
-            if validated:
-                result["deny_patterns"].append(validated)
+                result[section].append(validated)
 
     return result
 
@@ -584,25 +845,95 @@ def _load_yaml_excluding(directory: Path, exclude_filename: str) -> dict[str, An
 def _pattern_key(entry: dict[str, Any]) -> str:
     """Return the comparison key for a pattern entry (its regex pattern).
 
-    Falls back to ``glob`` when ``pattern`` is absent, so that glob-only
-    entries (which haven't been validated yet) are not all treated as the
-    same key by :func:`_dedup_entries` during raw YAML loading.
+    Falls back to ``glob`` when ``pattern`` is not a non-empty string, so
+    that glob-only entries are not all treated as the same key by
+    :func:`_dedup_entries` during raw YAML loading, and a malformed
+    (mapping/list-valued) pattern can never become an unhashable dict key.
     """
-    return entry.get("pattern", "") or entry.get("glob", "")
+    if not isinstance(entry, dict):
+        return ""
+    pattern = entry.get("pattern")
+    if isinstance(pattern, str) and pattern:
+        return pattern
+    glob = entry.get("glob")
+    if isinstance(glob, str) and glob:
+        return glob
+    return ""
 
 
-def _dedup_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _dedup_entries(
+    entries: list[dict[str, Any]],
+    diagnostics: list[ConfigDiagnostic] | None = None,
+    source: Path | str | None = None,
+    section: str | None = None,
+) -> list[dict[str, Any]]:
     """Deduplicate pattern entries by pattern key, keeping the last occurrence.
 
     When the same regex pattern appears in multiple YAML files, later
     files' version wins. This is critical for directory mode where
     99-custom.yaml (sorted last) needs its enabled=False override to
     correctly suppress patterns removed from user-created files.
+
+    Direct calls are hardened: a non-list container yields an empty list,
+    non-mapping entries are skipped, and entries without a string identity
+    never reach the ``seen`` dict. Each rejection is logged and, when
+    *diagnostics* is supplied, recorded once.
     """
+    if not isinstance(entries, list):
+        logger.warning(
+            "custom-dangerous-patterns: %s entries must be a list, got %s — ignoring",
+            section or "pattern",
+            type(entries).__name__,
+        )
+        _add_diagnostic(
+            diagnostics,
+            "error",
+            source,
+            section,
+            None,
+            "entries-invalid",
+            f"section entries must be a list, got {type(entries).__name__}",
+        )
+        return []
+
     seen: dict[str, int] = {}
     deduped: list[dict[str, Any]] = []
-    for entry in entries:
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            logger.warning(
+                "custom-dangerous-patterns: %s[%d] must be a mapping, got %s — skipping",
+                section or "pattern",
+                index,
+                type(entry).__name__,
+            )
+            _add_diagnostic(
+                diagnostics,
+                "error",
+                source,
+                section,
+                index,
+                "entry-invalid",
+                f"entry must be a mapping, got {type(entry).__name__}",
+            )
+            continue
         key = _pattern_key(entry)
+        if not key:
+            logger.warning(
+                "custom-dangerous-patterns: %s[%d] has no string pattern or "
+                "glob identity — skipping",
+                section or "pattern",
+                index,
+            )
+            _add_diagnostic(
+                diagnostics,
+                "error",
+                source,
+                section,
+                index,
+                "identity-invalid",
+                "entry has no string pattern or glob identity",
+            )
+            continue
         if key in seen:
             deduped[seen[key]] = entry  # replace previous occurrence
         else:
@@ -1091,23 +1422,24 @@ def load_config(force: bool = False, integrity_check: bool = True) -> dict[str, 
         return _config_cache
 
     path = _resolve_config_path()
-    raw = _load_yaml(path)
+    inspection = inspect_config(path)
+    result = inspection.config
 
-    if raw is None:
-        result = {"patterns": [], "allow_patterns": [], "deny_patterns": []}
-    else:
-        result = _validate_config(raw)
-        if integrity_check:
-            try:
-                raw_text = _load_raw_config_text(path)
-                if raw_text:
-                    _check_config_integrity(path, raw_text, result, integrity_check)
-            except OSError:
-                logger.warning(
-                    "custom-dangerous-patterns: unable to read config for "
-                    "integrity check at %s",
-                    path,
-                )
+    # Preserve the historical integrity trigger: only run when the loader
+    # produced raw data (a missing or unparseable source never wrote a
+    # baseline). Diagnostics collected by the inspection are already logged
+    # as they were found; none are discarded here.
+    if inspection.raw is not None and integrity_check:
+        try:
+            raw_text = _load_raw_config_text(path)
+            if raw_text:
+                _check_config_integrity(path, raw_text, result, integrity_check)
+        except OSError:
+            logger.warning(
+                "custom-dangerous-patterns: unable to read config for "
+                "integrity check at %s",
+                path,
+            )
 
     n_block = len(result["patterns"])
     n_allow = len(result["allow_patterns"])

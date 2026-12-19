@@ -1226,3 +1226,449 @@ def test_compiler_boundary_config_unexpected_compile_error_propagates(monkeypatc
 
     with pytest.raises(RuntimeError):
         _validate_pattern({"pattern": r"\becho\b"}, 0, "patterns")
+
+
+# ---------------------------------------------------------------------------
+# Safe config inspection (plan 019)
+# ---------------------------------------------------------------------------
+
+
+def _write_source(directory: Path, name: str, text: str) -> Path:
+    """Write a YAML source file below *directory* and return its path."""
+    path = directory / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _empty_policy() -> dict:
+    return {"patterns": [], "allow_patterns": [], "deny_patterns": []}
+
+
+def test_safe_inspection_first_run_empty_directory(tmp_path):
+    """An empty directory is a complete empty policy, not a failure."""
+    from config import inspect_config
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    directory.mkdir()
+
+    report = inspect_config(directory)
+
+    assert report.complete is True
+    assert report.diagnostics == []
+    assert report.raw is None
+    assert report.config == _empty_policy()
+
+
+def test_safe_inspection_empty_mapping_is_complete_empty_policy(tmp_path):
+    """An empty YAML mapping is valid empty policy."""
+    from config import inspect_config
+
+    path = _write_source(tmp_path, "empty.yaml", "{}\n")
+
+    report = inspect_config(path)
+
+    assert report.complete is True
+    assert report.diagnostics == []
+    assert report.raw == {}
+    assert report.config == _empty_policy()
+
+
+def test_safe_inspection_missing_path_is_incomplete(tmp_path):
+    """A requested path that does not exist is reported, not guessed at."""
+    from config import inspect_config
+
+    path = tmp_path / "absent.yaml"
+
+    report = inspect_config(path)
+
+    assert report.complete is False
+    assert report.raw is None
+    assert report.config == _empty_policy()
+    assert [(d.code, d.source) for d in report.diagnostics] == [
+        ("source-missing", str(path))
+    ]
+
+
+def test_safe_inspection_non_mapping_document_is_incomplete(tmp_path):
+    """A scalar YAML document is invalid, unlike an empty mapping."""
+    from config import inspect_config
+
+    path = _write_source(tmp_path, "scalar.yaml", "just a string\n")
+
+    report = inspect_config(path)
+
+    assert report.complete is False
+    assert report.raw is None
+    assert [d.code for d in report.diagnostics] == ["root-not-mapping"]
+
+
+def test_safe_inspection_null_sections_are_absent(tmp_path):
+    """Null sections are accepted as absent, matching the validator."""
+    from config import inspect_config
+
+    path = _write_source(
+        tmp_path,
+        "nulls.yaml",
+        "patterns:\nallow_patterns: null\ndeny_patterns: ~\n",
+    )
+
+    report = inspect_config(path)
+
+    assert report.complete is True
+    assert report.diagnostics == []
+    assert report.config == _empty_policy()
+
+
+def test_safe_inspection_scalar_section_preserves_other_sections(tmp_path):
+    """One malformed section cannot erase the other valid sections."""
+    from config import inspect_config
+
+    path = _write_source(
+        tmp_path,
+        "mixed.yaml",
+        "patterns: not-a-list\n"
+        "allow_patterns:\n"
+        "  - pattern: '\\becho\\b'\n"
+        "    description: 'valid neighbor'\n",
+    )
+
+    report = inspect_config(path)
+
+    assert report.complete is False
+    assert [entry["description"] for entry in report.config["allow_patterns"]] == [
+        "valid neighbor"
+    ]
+    assert report.config["patterns"] == []
+    assert [(d.section, d.index, d.code) for d in report.diagnostics] == [
+        ("patterns", None, "section-invalid")
+    ]
+
+
+def test_safe_inspection_scalar_entries_are_skipped(tmp_path):
+    """A scalar entry is rejected while its valid neighbor survives."""
+    from config import inspect_config
+
+    path = _write_source(
+        tmp_path,
+        "entries.yaml",
+        "patterns:\n"
+        "  - just-a-string\n"
+        "  - pattern: '\\becho\\b'\n"
+        "    description: 'valid neighbor'\n",
+    )
+
+    report = inspect_config(path)
+
+    assert report.complete is False
+    assert [entry["description"] for entry in report.config["patterns"]] == [
+        "valid neighbor"
+    ]
+    assert [(d.section, d.index, d.code) for d in report.diagnostics] == [
+        ("patterns", 0, "entry-invalid")
+    ]
+
+
+def test_safe_inspection_mapping_identity_is_rejected(tmp_path):
+    """A mapping-valued identity is rejected without aborting the load."""
+    from config import inspect_config
+
+    path = _write_source(
+        tmp_path,
+        "identity.yaml",
+        "patterns:\n"
+        "  - pattern:\n"
+        "      nested: value\n"
+        "    description: 'mapping identity'\n"
+        "  - pattern: '\\becho\\b'\n"
+        "    description: 'valid neighbor'\n",
+    )
+
+    report = inspect_config(path)
+
+    assert report.complete is False
+    assert [entry["description"] for entry in report.config["patterns"]] == [
+        "valid neighbor"
+    ]
+    assert [(d.section, d.index, d.code) for d in report.diagnostics] == [
+        ("patterns", 0, "pattern-missing")
+    ]
+
+
+def test_safe_inspection_list_identity_never_reaches_dedup_key(tmp_path):
+    """A list-valued pattern with a valid glob cannot become a dict key."""
+    from config import inspect_config
+
+    directory = tmp_path / "config.d"
+    path = _write_source(
+        directory,
+        "00-glob.yaml",
+        "patterns:\n"
+        "  - pattern:\n"
+        "      - '\\becho\\b'\n"
+        "    glob: 'echo hello'\n"
+        "    description: 'glob survives'\n",
+    )
+
+    report = inspect_config(directory)
+
+    assert path.exists()
+    assert report.complete is True
+    assert len(report.config["patterns"]) == 1
+    assert report.config["patterns"][0]["description"] == "glob survives"
+    assert report.config["patterns"][0]["glob"] == "echo hello"
+
+
+def test_safe_inspection_malformed_file_beside_valid_file(tmp_path):
+    """A bad directory member is reported, and the valid file still loads."""
+    from config import inspect_config
+
+    directory = tmp_path / "config.d"
+    valid = _write_source(
+        directory,
+        "00-valid.yaml",
+        "patterns:\n  - pattern: '\\becho\\b'\n    description: 'valid'\n",
+    )
+    bad = _write_source(directory, "10-bad.yaml", "{{{{ invalid: yaml\n")
+
+    report = inspect_config(directory)
+
+    assert report.complete is False
+    assert [entry["description"] for entry in report.config["patterns"]] == ["valid"]
+    assert report.raw is not None
+    bad_diagnostics = [d for d in report.diagnostics if d.source == str(bad)]
+    assert [d.code for d in bad_diagnostics] == ["yaml-invalid"]
+    assert not any(d.source == str(valid) for d in report.diagnostics)
+
+
+def test_safe_inspection_malformed_later_section_keeps_earlier_rules(tmp_path):
+    """A malformed later file cannot erase rules merged from an earlier one."""
+    from config import inspect_config
+
+    directory = tmp_path / "config.d"
+    _write_source(
+        directory,
+        "00-good.yaml",
+        "patterns:\n  - pattern: '\\becho\\b'\n    description: 'kept'\n",
+    )
+    bad = _write_source(directory, "99-bad.yaml", "patterns: not-a-list\n")
+
+    report = inspect_config(directory)
+
+    assert report.complete is False
+    assert [entry["description"] for entry in report.config["patterns"]] == ["kept"]
+    assert [(d.source, d.section, d.index, d.code) for d in report.diagnostics] == [
+        (str(bad), "patterns", None, "section-invalid")
+    ]
+
+
+def test_safe_inspection_source_and_index_attribution(tmp_path):
+    """Diagnostics keep per-source order and zero-based entry indices."""
+    from config import inspect_config
+
+    directory = tmp_path / "config.d"
+    first = _write_source(
+        directory,
+        "00-first.yaml",
+        "patterns:\n  - pattern: '\\becho\\b'\n  - just-a-string\n",
+    )
+    second = _write_source(
+        directory,
+        "10-second.yaml",
+        "deny_patterns:\n  - just-a-string\n",
+    )
+
+    report = inspect_config(directory)
+
+    assert [(d.source, d.section, d.index, d.code) for d in report.diagnostics] == [
+        (str(first), "patterns", 1, "entry-invalid"),
+        (str(second), "deny_patterns", 0, "entry-invalid"),
+    ]
+
+
+def test_safe_inspection_reports_each_rejection_once(tmp_path):
+    """One rejected entry produces exactly one diagnostic."""
+    from config import inspect_config
+
+    path = _write_source(
+        tmp_path,
+        "one-bad.yaml",
+        "patterns:\n  - just-a-string\n",
+    )
+
+    report = inspect_config(path)
+
+    assert len(report.diagnostics) == 1
+    assert report.diagnostics[0].code == "entry-invalid"
+
+
+def test_safe_inspection_glob_conversion_failure_is_attributed(tmp_path, monkeypatch):
+    """A failed 045 glob conversion is one attributed diagnostic."""
+    import patterns
+
+    def fail(glob):
+        raise RecursionError("bounded test failure")
+
+    monkeypatch.setattr(patterns, "glob_to_regex", fail)
+
+    from config import inspect_config
+
+    path = _write_source(
+        tmp_path,
+        "glob.yaml",
+        "patterns:\n"
+        "  - glob: '{a,b}{a,b}'\n"
+        "    description: 'bad glob'\n"
+        "  - pattern: '\\becho\\b'\n"
+        "    description: 'valid neighbor'\n",
+    )
+
+    report = inspect_config(path)
+
+    assert report.complete is False
+    assert [entry["description"] for entry in report.config["patterns"]] == [
+        "valid neighbor"
+    ]
+    assert [(d.source, d.section, d.index, d.code) for d in report.diagnostics] == [
+        (str(path), "patterns", 0, "glob-invalid")
+    ]
+
+
+def test_safe_inspection_combined_failures_in_one_fixture(tmp_path, monkeypatch):
+    """Failed glob, scalar entry, and malformed section in one source file."""
+    import patterns
+
+    def fail(glob):
+        raise RecursionError("bounded test failure")
+
+    monkeypatch.setattr(patterns, "glob_to_regex", fail)
+
+    from config import inspect_config
+
+    directory = tmp_path / "config.d"
+    _write_source(
+        directory,
+        "00-valid.yaml",
+        "patterns:\n  - pattern: '\\becho\\b'\n    description: 'valid'\n",
+    )
+    bad = _write_source(
+        directory,
+        "10-bad.yaml",
+        "patterns:\n"
+        "  - glob: '{a,b}{a,b}'\n"
+        "    description: 'bad glob'\n"
+        "  - just-a-string\n"
+        "allow_patterns: not-a-list\n",
+    )
+
+    report = inspect_config(directory)
+
+    assert report.complete is False
+    assert [entry["description"] for entry in report.config["patterns"]] == ["valid"]
+    assert [(d.source, d.section, d.index, d.code) for d in report.diagnostics] == [
+        (str(bad), "patterns", 0, "glob-invalid"),
+        (str(bad), "patterns", 1, "entry-invalid"),
+        (str(bad), "allow_patterns", None, "section-invalid"),
+    ]
+
+
+@pytest.mark.parametrize("section", ["patterns", "allow_patterns", "deny_patterns"])
+def test_safe_inspection_each_section_rejects_scalar(tmp_path, section):
+    """Every known section reports a scalar value instead of aborting."""
+    from config import inspect_config
+
+    path = _write_source(tmp_path, f"{section}.yaml", f"{section}: not-a-list\n")
+
+    report = inspect_config(path)
+
+    assert report.complete is False
+    assert report.config == _empty_policy()
+    assert [(d.section, d.index, d.code) for d in report.diagnostics] == [
+        (section, None, "section-invalid")
+    ]
+
+
+def test_safe_inspection_writes_nothing(tmp_path):
+    """Inspection never writes config, hash state, or new files."""
+    from config import inspect_config
+
+    directory = tmp_path / "config.d"
+    path = _write_source(
+        directory,
+        "00-valid.yaml",
+        "patterns:\n  - pattern: '\\becho\\b'\n    description: 'valid'\n",
+    )
+    before = path.read_text(encoding="utf-8")
+
+    inspect_config(directory)
+
+    assert path.read_text(encoding="utf-8") == before
+    assert list(directory.glob("*")) == [path]
+    assert not (directory / ".custom-patterns-hash").exists()
+
+
+def test_safe_inspection_does_not_refresh_runtime_cache(tmp_path, monkeypatch):
+    """Inspection leaves the per-process runtime cache untouched."""
+    import config as config_module
+
+    sentinel = {"patterns": ["sentinel"], "allow_patterns": [], "deny_patterns": []}
+    monkeypatch.setattr(config_module, "_config_cache", sentinel)
+    path = _write_source(
+        tmp_path,
+        "valid.yaml",
+        "patterns:\n  - pattern: '\\becho\\b'\n    description: 'valid'\n",
+    )
+
+    config_module.inspect_config(path)
+
+    assert config_module._config_cache is sentinel
+
+
+def test_safe_inspection_direct_dedup_invalid_container():
+    """A direct dedup call with a non-list returns [] plus one diagnostic."""
+    from config import _dedup_entries
+
+    diagnostics = []
+
+    result = _dedup_entries("not-a-list", diagnostics=diagnostics)
+
+    assert result == []
+    assert [d.code for d in diagnostics] == ["entries-invalid"]
+
+
+def test_safe_inspection_direct_dedup_skips_invalid_entries():
+    """Direct dedup never uses a collection-valued identity as a dict key."""
+    from config import _dedup_entries
+
+    diagnostics = []
+
+    result = _dedup_entries(
+        [
+            "scalar",
+            {"pattern": {"nested": "value"}},
+            {"pattern": "\\becho\\b", "description": "valid"},
+        ],
+        diagnostics=diagnostics,
+    )
+
+    assert [entry["description"] for entry in result] == ["valid"]
+    assert [d.code for d in diagnostics] == ["entry-invalid", "identity-invalid"]
+
+
+def test_safe_inspection_load_config_keeps_valid_survivors(
+    reset_config_cache, mock_hermes_constants, tmp_hermes_home
+):
+    """Runtime loading consumes the report's config, not just its raw mapping."""
+    from config import load_config
+
+    directory = tmp_hermes_home / "custom-dangerous-patterns"
+    _write_source(
+        directory,
+        "00-valid.yaml",
+        "patterns:\n  - pattern: '\\becho\\b'\n    description: 'valid'\n",
+    )
+    _write_source(directory, "10-bad.yaml", "{{{{ invalid: yaml\n")
+
+    result = load_config(integrity_check=False)
+
+    assert [entry["description"] for entry in result["patterns"]] == ["valid"]
