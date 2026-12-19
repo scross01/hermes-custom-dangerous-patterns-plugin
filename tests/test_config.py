@@ -2122,3 +2122,312 @@ def test_identity_roundtrip_protected_collision_observation():
     assert len(result) == 1  # one effective-regex identity...
     assert result[0]["description"] == "later duplicate"
     assert result[0].get("protected") is not True  # ...protection is not carried
+
+
+# ---------------------------------------------------------------------------
+# Config source precedence (plan 021)
+# ---------------------------------------------------------------------------
+
+
+def _cli_file(directory: Path) -> Path:
+    return directory / "99-custom.yaml"
+
+
+def _source_entry(pattern: str, description: str, enabled: bool | None = None) -> str:
+    """Render one YAML list entry for a source file."""
+    text = f"  - pattern: '{pattern}'\n    description: '{description}'\n"
+    if enabled is not None:
+        text += f"    enabled: {'true' if enabled else 'false'}\n"
+    return text
+
+
+def test_precedence_roundtrip_overlapping_sibling_and_directory(tmp_path):
+    """The directory member wins over the sibling, and no-op save stays quiet."""
+    from config import inspect_config, save_config
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    sibling = tmp_path / "custom-dangerous-patterns.yaml"
+    sibling.write_text(
+        "patterns:\n" + _source_entry(r"\becho\b", "sibling"),
+        encoding="utf-8",
+    )
+    source = _write_source(
+        directory,
+        "00-source.yaml",
+        "patterns:\n" + _source_entry(r"\becho\b", "directory"),
+    )
+    sibling_bytes, source_bytes = sibling.read_bytes(), source.read_bytes()
+
+    report = inspect_config(directory)
+    assert [e["description"] for e in report.config["patterns"]] == ["directory"]
+
+    save_config(report.config, directory)
+
+    assert sibling.read_bytes() == sibling_bytes
+    assert source.read_bytes() == source_bytes
+    assert not _cli_file(directory).exists(), "no-op save manufactured a CLI override"
+
+
+def test_precedence_roundtrip_reserved_file_beats_later_filename(tmp_path):
+    """99-custom.yaml wins even when another member sorts after it."""
+    from config import _load_single_yaml, inspect_config, save_config
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    source = _write_source(
+        directory,
+        "zz-user.yaml",
+        "patterns:\n" + _source_entry(r"\becho\b", "user source", enabled=True),
+    )
+    cli = _write_source(
+        directory,
+        "99-custom.yaml",
+        "patterns:\n" + _source_entry(r"\becho\b", "cli override", enabled=False),
+    )
+    source_bytes = source.read_bytes()
+
+    report = inspect_config(directory)
+    winner = report.config["patterns"][0]
+    assert winner["description"] == "cli override"
+    assert winner["enabled"] is False
+
+    save_config(report.config, directory)
+
+    assert source.read_bytes() == source_bytes
+    saved = _load_single_yaml(cli)["patterns"]
+    assert [e["description"] for e in saved] == ["cli override"]
+    assert saved[0]["enabled"] is False
+
+
+def test_precedence_roundtrip_no_cli_file_writes_only_delta(tmp_path):
+    """Without a CLI file, only genuinely new entries are written."""
+    from config import _load_single_yaml, save_config
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    source = _write_source(
+        directory,
+        "00-source.yaml",
+        "patterns:\n" + _source_entry(r"\bvultr\b", "Vultr CLI"),
+    )
+    source_bytes = source.read_bytes()
+    requested = _empty_policy()
+    requested["patterns"] = [
+        _validated_entry({"pattern": r"\bvultr\b", "description": "Vultr CLI"}),
+        _validated_entry({"pattern": r"\bgcloud\b", "description": "GCP CLI"}),
+    ]
+
+    save_config(requested, directory)
+
+    assert source.read_bytes() == source_bytes
+    saved = _load_single_yaml(_cli_file(directory))["patterns"]
+    assert [e["description"] for e in saved] == ["GCP CLI"]
+
+
+def test_precedence_roundtrip_no_sibling(tmp_path):
+    """A directory-only config needs no sibling and no CLI file for a no-op."""
+    from config import inspect_config, save_config
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    source = _write_source(
+        directory,
+        "10-source.yaml",
+        "patterns:\n" + _source_entry(r"\becho\b", "echo"),
+    )
+    source_bytes = source.read_bytes()
+
+    save_config(inspect_config(directory).config, directory)
+
+    assert source.read_bytes() == source_bytes
+    assert not _cli_file(directory).exists()
+
+
+def test_precedence_roundtrip_scalar_metadata_order(tmp_path):
+    """Scalar metadata from later sources wins, with the reserved file last."""
+    from config import inspect_config
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    (tmp_path / "custom-dangerous-patterns.yaml").write_text(
+        "version: 1\n", encoding="utf-8"
+    )
+    _write_source(directory, "00-source.yaml", "version: 2\n")
+    _write_source(directory, "zz-source.yaml", "version: 3\n")
+    _write_source(directory, "99-custom.yaml", "version: 4\n")
+
+    assert inspect_config(directory).raw["version"] == 4
+
+
+def test_precedence_roundtrip_unchanged_save_writes_nothing(tmp_path):
+    """Saving the effective config unchanged creates no CLI file."""
+    from config import inspect_config, save_config
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    _write_source(
+        directory,
+        "00-source.yaml",
+        "patterns:\n"
+        + _source_entry(r"\becho\b", "echo")
+        + _source_entry(r"\bvultr\b", "Vultr CLI"),
+    )
+
+    save_config(inspect_config(directory).config, directory)
+
+    assert not _cli_file(directory).exists()
+
+
+def test_precedence_roundtrip_cli_disable_remove_reenable(tmp_path):
+    """CLI overrides round-trip through disable, remove and re-enable."""
+    from config import _load_single_yaml, inspect_config, save_config
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    source = _write_source(
+        directory,
+        "00-source.yaml",
+        "patterns:\n" + _source_entry(r"\becho\b", "echo"),
+    )
+    source_bytes = source.read_bytes()
+
+    disabled = _empty_policy()
+    disabled["patterns"] = [
+        _validated_entry({"pattern": r"\becho\b", "description": "echo", "enabled": False})
+    ]
+    save_config(disabled, directory)
+    saved = _load_single_yaml(_cli_file(directory))["patterns"]
+    assert len(saved) == 1 and saved[0]["enabled"] is False
+
+    save_config(_empty_policy(), directory)
+    saved = _load_single_yaml(_cli_file(directory))["patterns"]
+    assert len(saved) == 1 and saved[0]["enabled"] is False
+
+    enabled = _empty_policy()
+    enabled["patterns"] = [
+        _validated_entry({"pattern": r"\becho\b", "description": "echo", "enabled": True})
+    ]
+    save_config(enabled, directory)
+    saved = _load_single_yaml(_cli_file(directory))["patterns"]
+    assert len(saved) == 1 and saved[0].get("enabled", True) is True
+
+    assert source.read_bytes() == source_bytes
+    assert inspect_config(directory).config["patterns"][0].get("enabled", True) is True
+
+
+def test_precedence_roundtrip_unrelated_source_edit_after_save(tmp_path):
+    """A later source edit is not frozen into CLI overrides by an earlier save."""
+    from config import _load_single_yaml, inspect_config, save_config
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    source = _write_source(
+        directory,
+        "00-source.yaml",
+        "patterns:\n"
+        + _source_entry(r"\becho\b", "echo")
+        + _source_entry(r"\bvultr\b", "Vultr CLI"),
+    )
+
+    # Remove Vultr through the CLI model: one disabled tombstone.
+    removed = _empty_policy()
+    removed["patterns"] = [
+        _validated_entry({"pattern": r"\becho\b", "description": "echo"})
+    ]
+    save_config(removed, directory)
+    assert [e.get("enabled") for e in _load_single_yaml(_cli_file(directory))["patterns"]] == [
+        False
+    ]
+
+    # An unrelated source edit (description only) must not become a CLI entry.
+    source.write_text(
+        "patterns:\n"
+        + _source_entry(r"\becho\b", "echo renamed")
+        + _source_entry(r"\bvultr\b", "Vultr CLI"),
+        encoding="utf-8",
+    )
+    save_config(inspect_config(directory).config, directory)
+
+    saved = _load_single_yaml(_cli_file(directory))["patterns"]
+    assert [e["description"] for e in saved] == ["Vultr CLI"]
+    assert saved[0]["enabled"] is False
+    assert "echo renamed" not in {e["description"] for e in saved}
+
+
+def test_precedence_roundtrip_repeated_saves_are_stable(tmp_path):
+    """Saving the same delta twice leaves the CLI document byte-identical."""
+    from config import save_config
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    _write_source(
+        directory,
+        "00-source.yaml",
+        "patterns:\n" + _source_entry(r"\becho\b", "echo"),
+    )
+    requested = _empty_policy()
+    requested["patterns"] = [
+        _validated_entry({"pattern": r"\becho\b", "description": "echo"}),
+        _validated_entry({"pattern": r"\bgcloud\b", "description": "GCP CLI"}),
+    ]
+
+    save_config(requested, directory)
+    first_bytes = _cli_file(directory).read_bytes()
+    save_config(requested, directory)
+
+    assert _cli_file(directory).read_bytes() == first_bytes
+
+
+def test_precedence_roundtrip_raw_hash_source_order(tmp_path):
+    """The hashed raw text follows the same source order as loading."""
+    from config import _load_raw_config_text
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    (tmp_path / "custom-dangerous-patterns.yaml").write_text(
+        "# marker-sibling\n", encoding="utf-8"
+    )
+    _write_source(directory, "00-source.yaml", "# marker-00\n")
+    _write_source(directory, "zz-source.yaml", "# marker-zz\n")
+    _write_source(directory, "99-custom.yaml", "# marker-cli\n")
+
+    text = _load_raw_config_text(directory)
+
+    positions = [
+        text.index(marker)
+        for marker in ("marker-sibling", "marker-00", "marker-zz", "marker-cli")
+    ]
+    assert positions == sorted(positions)
+
+
+def test_precedence_roundtrip_load_yaml_excluding_source_order(tmp_path):
+    """The excluding loader sees the sibling, skips the reserved file, keeps order."""
+    from config import _load_yaml_excluding
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    (tmp_path / "custom-dangerous-patterns.yaml").write_text(
+        "patterns:\n" + _source_entry(r"\bsibling\b", "sibling"),
+        encoding="utf-8",
+    )
+    _write_source(
+        directory, "00-source.yaml", "patterns:\n" + _source_entry(r"\buser\b", "user")
+    )
+    _write_source(
+        directory, "99-custom.yaml", "patterns:\n" + _source_entry(r"\bcli\b", "cli")
+    )
+
+    merged = _load_yaml_excluding(directory, "99-custom.yaml")
+
+    assert [e["description"] for e in merged["patterns"]] == ["sibling", "user"]
+
+
+@pytest.mark.parametrize("section", ["patterns", "allow_patterns", "deny_patterns"])
+def test_precedence_roundtrip_sections_keep_source_order(tmp_path, section):
+    """Every section merges in the same order, reserved file last."""
+    from config import inspect_config
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    _write_source(
+        directory, "zz-user.yaml", f"{section}:\n" + _source_entry(r"\becho\b", "user")
+    )
+    _write_source(
+        directory,
+        "99-custom.yaml",
+        f"{section}:\n" + _source_entry(r"\becho\b", "override", enabled=False),
+    )
+
+    entries = inspect_config(directory).config[section]
+
+    assert [e["description"] for e in entries] == ["override"]
+    assert entries[0]["enabled"] is False
