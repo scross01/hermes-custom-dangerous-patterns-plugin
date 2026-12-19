@@ -454,12 +454,12 @@ def test_format_log_entries_labels_plugin_and_match(logs_modules):
 
 
 def test_format_log_entries_empty_message():
-    """No entries yields the not-found placeholder."""
+    """No entries yields the not-found placeholder as Text."""
     from logs import format_log_entries
 
     out = format_log_entries([])
     assert len(out) == 1
-    assert "No plugin-specific log entries" in out[0]
+    assert "No plugin-specific log entries" in out[0].plain
 
 
 # ---------------------------------------------------------------------------

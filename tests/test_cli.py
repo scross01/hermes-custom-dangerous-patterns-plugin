@@ -1163,6 +1163,189 @@ def test_emit(monkeypatch, cli_module):
     assert exc_info.value.code == 42
 
 
+# ---------------------------------------------------------------------------
+# Parser-to-output result contracts (plan 023)
+# ---------------------------------------------------------------------------
+
+
+def _dispatch(cli_module, argv: list[str]) -> int:
+    """Parse *argv* through the real CLI tree and invoke the adapter."""
+    parser = argparse.ArgumentParser()
+    cli_module.register_cli(parser)
+    args = parser.parse_args(argv)
+    with pytest.raises(SystemExit) as exc_info:
+        args.func(args)
+    return exc_info.value.code
+
+
+def _logs_module(cli_module):
+    """Import the logs module the CLI actually dispatches to."""
+    del cli_module  # the hermes_plugins package fixture is the only input
+    import importlib
+
+    return importlib.import_module("hermes_plugins.logs")
+
+
+def _write_plugin_log(log_dir: Path, message: str = "loaded patterns") -> Path:
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / "agent.log"
+    log_file.write_text(
+        f"2026-06-22 10:00:00,000 INFO custom-dangerous-patterns: {message}\n",
+        encoding="utf-8",
+    )
+    return log_file
+
+
+def test_cli_result_contract_logs_missing_directory(
+    cli_module, monkeypatch, tmp_path, capsys
+):
+    """A missing log directory yields a triple and exit 1, not an unpack error."""
+    logs_mod = _logs_module(cli_module)
+    missing = tmp_path / "missing-logs"
+    monkeypatch.setattr(logs_mod, "get_default_log_path", lambda: missing)
+
+    code = _dispatch(cli_module, ["logs"])
+
+    assert code == 1
+    assert "log directory not found" in capsys.readouterr().out.lower()
+
+
+def test_cli_result_contract_logs_empty_directory(
+    cli_module, monkeypatch, tmp_path, capsys
+):
+    """An empty log directory yields a triple and exit 1."""
+    logs_mod = _logs_module(cli_module)
+    empty = tmp_path / "logs"
+    empty.mkdir()
+    monkeypatch.setattr(logs_mod, "get_default_log_path", lambda: empty)
+
+    code = _dispatch(cli_module, ["logs"])
+
+    assert code == 1
+    assert "No *.log files found" in capsys.readouterr().out
+
+
+def test_cli_result_contract_logs_unrelated_file_no_entries(
+    cli_module, monkeypatch, tmp_path, capsys
+):
+    """An unrelated log file dispatches the Text placeholder path cleanly."""
+    logs_mod = _logs_module(cli_module)
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / "agent.log").write_text("unrelated line\n", encoding="utf-8")
+    monkeypatch.setattr(logs_mod, "get_default_log_path", lambda: log_dir)
+
+    code = _dispatch(cli_module, ["logs"])
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "No plugin-specific log entries found." in out
+    assert "Sources:" in out
+
+
+def test_cli_result_contract_logs_filtered_empty(
+    cli_module, monkeypatch, tmp_path, capsys
+):
+    """A level filter that hides every entry still dispatches Text output."""
+    logs_mod = _logs_module(cli_module)
+    log_dir = tmp_path / "logs"
+    _write_plugin_log(log_dir)
+    monkeypatch.setattr(logs_mod, "get_default_log_path", lambda: log_dir)
+
+    code = _dispatch(cli_module, ["logs", "--level", "ERROR"])
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "No plugin-specific log entries found." in out
+
+
+def test_cli_result_contract_logs_normal_text_and_footer(
+    cli_module, monkeypatch, tmp_path, capsys
+):
+    """A normal logs run emits the joined Text payload and the footer."""
+    logs_mod = _logs_module(cli_module)
+    log_dir = tmp_path / "logs"
+    _write_plugin_log(log_dir, message="unique-log-message")
+    monkeypatch.setattr(logs_mod, "get_default_log_path", lambda: log_dir)
+
+    code = _dispatch(cli_module, ["logs"])
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "unique-log-message" in out
+    assert "[Plugin]" in out
+    assert "Sources:" in out
+    assert "agent.log" in out
+
+
+def test_cli_result_contract_logs_follow_early_return(
+    cli_module, monkeypatch, tmp_path, capsys
+):
+    """Follow returns the empty triple without starting an unbounded loop."""
+    logs_mod = _logs_module(cli_module)
+    log_dir = tmp_path / "logs"
+    _write_plugin_log(log_dir)
+    called: list[Path] = []
+
+    def fake_follow(path: Path) -> None:
+        called.append(path)
+
+    monkeypatch.setattr(logs_mod, "get_default_log_path", lambda: log_dir)
+    monkeypatch.setattr(logs_mod, "follow_logs", fake_follow)
+
+    code = _dispatch(cli_module, ["logs", "--follow"])
+
+    assert code == 0
+    assert called == [log_dir]
+    assert capsys.readouterr().out == ""
+
+
+def test_cli_result_contract_list_adapter(cli_module, monkeypatch, tmp_path, capsys):
+    """The list adapter consumes the ordinary two-value result."""
+    fake_path = tmp_path / "config.yaml"
+    fake_path.write_text("")
+    monkeypatch.setattr(
+        sys.modules["hermes_plugins.config"], "resolve_config_path", lambda: fake_path
+    )
+    monkeypatch.setattr(
+        sys.modules["hermes_plugins.config"],
+        "load_config",
+        lambda force=False, integrity_check=True: {
+            "patterns": [{"pattern": r"\becho\b", "description": "Echo"}],
+            "allow_patterns": [],
+            "deny_patterns": [],
+        },
+    )
+
+    code = _dispatch(cli_module, ["list"])
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "BLOCK patterns" in out
+    assert "Echo" in out
+
+
+def test_cli_result_contract_test_adapter(cli_module, capsys):
+    """The test adapter consumes the ordinary two-value result."""
+    code = _dispatch(cli_module, ["test", "echo hello", "--skip-builtins"])
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "PASS" in out.upper()
+
+
+def test_cli_result_contract_validate_adapter(cli_module, tmp_path, capsys):
+    """The validate adapter consumes the ordinary two-value result."""
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text("{}\n", encoding="utf-8")
+
+    code = _dispatch(cli_module, ["validate", str(config_file)])
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "VALID" in out
+
+
 def test_config_update_reminder(cli_module):
     """_config_update_reminder mentions restart."""
     reminder = cli_module._config_update_reminder()

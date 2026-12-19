@@ -10,7 +10,10 @@ from __future__ import annotations
 import re
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from rich.text import Text
 
 
 def _hermes_home() -> Path:
@@ -190,7 +193,7 @@ def follow_logs(log_path: Path | None = None) -> None:
 def format_log_entries(
     entries: list[dict[str, Any]],
     level: str | None = None,
-) -> list[str]:
+) -> list[Text]:
     """Format log entries for display.
 
     Entries from the Hermes standard log are labelled ``[Plugin]``.
@@ -199,12 +202,14 @@ def format_log_entries(
 
     Returns a list of :class:`rich.text.Text` objects ready for printing,
     earliest first.  Using ``Text`` avoids Rich markup misinterpreting
-    square brackets in source filenames (e.g. ``[agent.log]``).
+    square brackets in source filenames (e.g. ``[agent.log]``).  The
+    no-entries placeholder is a ``Text`` too, so the caller can always join
+    the result without mixing strings and ``Text``.
     """
     from rich.text import Text
 
     if not entries:
-        return ["No plugin-specific log entries found."]
+        return [Text("No plugin-specific log entries found.")]
 
     lines = []
     for entry in entries:
