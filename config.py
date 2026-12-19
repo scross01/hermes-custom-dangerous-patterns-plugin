@@ -481,6 +481,46 @@ def _report_optional_field_types(
         )
 
 
+def _resolve_pattern_text(
+    entry: dict[str, Any],
+) -> tuple[str | None, str | None, bool, str | None, BaseException | None]:
+    """Resolve one entry's effective regex exactly as validation does.
+
+    Returns ``(effective, glob_str, explicit, error, detail)``. A non-empty
+    explicit ``pattern`` wins over ``glob``; otherwise a non-empty ``glob`` is
+    converted. ``error`` is None, ``"glob"`` (glob present but unconvertible),
+    ``"glob-empty"`` (conversion produced nothing) or ``"missing"`` (no usable
+    pattern or glob); ``detail`` carries the conversion exception for logging.
+    ``effective`` is unstripped, matching the text validation compiles;
+    identity callers strip it.
+
+    Shared by :func:`_validate_pattern` and :func:`_entry_identity` so
+    precedence and glob conversion cannot drift apart.
+    """
+    pattern = entry.get("pattern")
+    glob_str = entry.get("glob")
+    explicit = isinstance(pattern, str) and bool(pattern.strip())
+
+    if not explicit and isinstance(glob_str, str) and glob_str.strip():
+        try:
+            from .patterns import EXPECTED_REGEX_ERRORS, glob_to_regex
+        except ImportError:
+            from patterns import EXPECTED_REGEX_ERRORS, glob_to_regex  # type: ignore[import-untyped]
+
+        try:
+            generated = glob_to_regex(glob_str.strip())
+        except EXPECTED_REGEX_ERRORS as exc:
+            return None, glob_str, explicit, "glob", exc
+        if not generated:
+            return None, glob_str, explicit, "glob-empty", None
+        return generated, glob_str, explicit, None, None
+
+    if not isinstance(pattern, str) or not pattern.strip():
+        return None, glob_str, explicit, "missing", None
+
+    return pattern, glob_str, explicit, None, None
+
+
 def _validate_pattern(
     entry: Any,
     index: int,
@@ -515,9 +555,9 @@ def _validate_pattern(
         reject("entry-invalid", f"entry must be a mapping, got {type(entry).__name__}")
         return None
 
-    pattern = entry.get("pattern")
-    glob_str = entry.get("glob")
-    explicit_pattern = isinstance(pattern, str) and bool(pattern.strip())
+    pattern, glob_str, explicit_pattern, resolution_error, resolution_detail = (
+        _resolve_pattern_text(entry)
+    )
 
     # Use relative import when loaded as part of hermes_plugins package,
     # fall back to direct import for standalone testing. Imported here (not at
@@ -527,42 +567,32 @@ def _validate_pattern(
     except ImportError:
         from patterns import EXPECTED_REGEX_ERRORS, glob_to_regex  # type: ignore[import-untyped]
 
-    # If glob is a non-empty string but pattern is missing/invalid,
-    # auto-generate pattern from glob.
-    if (
-        (not isinstance(pattern, str) or not pattern.strip())
-        and isinstance(glob_str, str)
-        and glob_str.strip()
-    ):
-        try:
-            generated = glob_to_regex(glob_str.strip())
-        except EXPECTED_REGEX_ERRORS as exc:
-            logger.warning(
-                "custom-dangerous-patterns: %s[%d] glob %r could not be converted "
-                "to a regex: %s — skipping",
-                field,
-                index,
-                glob_str,
-                exc,
-            )
-            reject(
-                "glob-invalid",
-                "glob could not be converted to a regular expression",
-            )
-            return None
-        if generated:
-            pattern = generated
-        else:
-            logger.warning(
-                "custom-dangerous-patterns: %s[%d] glob %r produced empty regex — skipping",
-                field,
-                index,
-                glob_str,
-            )
-            reject("glob-invalid", "glob produced an empty regular expression")
-            return None
+    if resolution_error == "glob":
+        logger.warning(
+            "custom-dangerous-patterns: %s[%d] glob %r could not be converted "
+            "to a regex: %s — skipping",
+            field,
+            index,
+            glob_str,
+            resolution_detail,
+        )
+        reject(
+            "glob-invalid",
+            "glob could not be converted to a regular expression",
+        )
+        return None
 
-    if not isinstance(pattern, str) or not pattern.strip():
+    if resolution_error == "glob-empty":
+        logger.warning(
+            "custom-dangerous-patterns: %s[%d] glob %r produced empty regex — skipping",
+            field,
+            index,
+            glob_str,
+        )
+        reject("glob-invalid", "glob produced an empty regular expression")
+        return None
+
+    if resolution_error == "missing":
         logger.warning(
             "custom-dangerous-patterns: %s[%d] missing required 'pattern' or 'glob' — skipping",
             field,
@@ -570,6 +600,8 @@ def _validate_pattern(
         )
         reject("pattern-missing", "entry has no usable 'pattern' or 'glob'")
         return None
+
+    assert pattern is not None
 
     import re
 
@@ -756,6 +788,51 @@ here, avoiding pattern duplication on reload.
 """
 
 
+def _normalize_cli_source(
+    raw: dict[str, Any],
+    source: Path,
+) -> dict[str, list[dict[str, Any]]]:
+    """Validate existing CLI-written entries before re-serializing them.
+
+    The CLI file is plugin-owned, but it may still hold hand-written entries
+    (for example a glob-only entry from an older release). Entries run through
+    the same validator as every other source so delta overlays compare
+    effective regexes and :func:`_clean_for_serialization` always sees a
+    ``pattern``. Glob metadata is preserved on the normalized entry.
+
+    Raises:
+        OSError: when a section or entry is malformed. Dropping it silently
+            would erase operator content on the next write.
+    """
+    normalized = _empty_config()
+    for section in _KNOWN_SECTIONS:
+        entries = raw.get(section)
+        if entries is None:
+            continue
+        if not isinstance(entries, list):
+            raise OSError(
+                f"refusing to rewrite {source}: section {section!r} is not a list"
+            )
+        for index, entry in enumerate(entries):
+            diagnostics: list[ConfigDiagnostic] = []
+            validated = _validate_pattern(
+                entry,
+                index,
+                section,
+                diagnostics=diagnostics,
+                source=source,
+            )
+            errors = [d for d in diagnostics if d.severity == "error"]
+            if validated is None or errors:
+                code = errors[0].code if errors else "entry-invalid"
+                raise OSError(
+                    f"refusing to rewrite {source}: "
+                    f"{section}[{index}] is malformed ({code})"
+                )
+            normalized[section].append(validated)
+    return normalized
+
+
 def save_config(config_dict: dict[str, Any], path: Path | None = None) -> Path:
     """Serialize the config dict back to YAML and write to disk.
 
@@ -776,7 +853,9 @@ def save_config(config_dict: dict[str, Any], path: Path | None = None) -> Path:
 
     Raises:
         ImportError: If ruamel.yaml is not installed.
-        OSError: If the file cannot be written.
+        OSError: If the existing CLI file cannot be read or normalized, or
+            if the file cannot be written. A malformed ``99-custom.yaml`` is
+            refused rather than silently discarded.
     """
     if path is None:
         path = _resolve_config_path()
@@ -808,74 +887,84 @@ def save_config(config_dict: dict[str, Any], path: Path | None = None) -> Path:
                     for key in ("patterns", "allow_patterns", "deny_patterns"):
                         user_config.setdefault(key, [])
 
-        # Load existing 99-custom.yaml to include in the user baseline
-        # (so patterns previously written via CLI aren't detected as "new"
-        # by delta computation) AND to preserve them in the output.
+        # Load and normalize the existing 99-custom.yaml. It is included in
+        # the user baseline (so patterns previously written via CLI aren't
+        # detected as "new" by delta computation) AND preserved in the output.
+        # Normalizing first means glob-only hand-written entries get the same
+        # effective-regex identity as validated source entries and always have
+        # the ``pattern`` field serialization requires.
         existing_cli: dict[str, Any] = {}
+        existing_cli_normalized: dict[str, list[dict[str, Any]]] = _empty_config()
         if target.is_file():
-            loaded = _load_single_yaml(target)
-            if loaded:
-                existing_cli = loaded
+            try:
+                existing_text = target.read_text(encoding="utf-8")
+            except (OSError, UnicodeError) as exc:
+                raise OSError(f"cannot read {target}: {exc}") from exc
+            if existing_text.strip():
+                from ruamel.yaml import YAML
 
-        # Include 99-custom.yaml entries in the user baseline so the delta
-        # recognizes them as existing (not new). Without this, patterns
-        # previously written to 99-custom.yaml get detected as "new" on
-        # every CLI operation and re-written, accumulating stale entries.
-        if existing_cli:
-            if user_config is None:
-                user_config = dict(existing_cli)
-            else:
-                for key, val in existing_cli.items():
-                    if (
-                        key in user_config
-                        and isinstance(user_config[key], list)
-                        and isinstance(val, list)
-                    ):
-                        user_config[key].extend(val)
-                    else:
-                        user_config[key] = val
-                for key in ("patterns", "allow_patterns", "deny_patterns"):
-                    user_config.setdefault(key, [])
+                try:
+                    loaded = YAML(typ="safe").load(existing_text)
+                except Exception as exc:
+                    raise OSError(
+                        f"refusing to rewrite {target}: "
+                        "existing file is not valid YAML"
+                    ) from exc
+                if loaded is None:
+                    # A comment-only or null document carries no entries.
+                    loaded = {}
+                if not isinstance(loaded, dict):
+                    raise OSError(
+                        f"refusing to rewrite {target}: "
+                        "existing file is not a YAML mapping"
+                    )
+                existing_cli = loaded
+                existing_cli_normalized = _normalize_cli_source(loaded, target)
 
         user_validated = (
             _validate_config(user_config)
             if user_config
-            else {"patterns": [], "allow_patterns": [], "deny_patterns": []}
+            else _empty_config()
         )
-        # Also dedup the user baseline so comparison is correct
-        for section in ("patterns", "allow_patterns", "deny_patterns"):
+        # Existing CLI entries are the last source in merge order, so they win
+        # duplicate identities in the baseline. Dedup after extending keeps
+        # comparison consistent with directory loading.
+        for section in _KNOWN_SECTIONS:
+            user_validated[section].extend(existing_cli_normalized[section])
             user_validated[section] = _dedup_entries(user_validated[section])
         delta = _compute_delta(user_validated, config_dict)
 
-        # Build output: start with existing 99-custom.yaml entries, overlay
-        # delta on top (delta replaces matching entries by pattern key).
-        # This preserves pre-existing entries in 99-custom.yaml that haven't
-        # changed, preventing them from being lost on every rewrite.
+        # Build output: start with the existing 99-custom.yaml mapping, overlay
+        # delta on top (delta replaces matching entries by effective-regex
+        # identity). This preserves pre-existing entries in 99-custom.yaml that
+        # haven't changed, preventing them from being lost on every rewrite.
         output: dict[str, Any] = dict(existing_cli) if existing_cli else {}
-        for key in ("patterns", "allow_patterns", "deny_patterns"):
+        for key in _KNOWN_SECTIONS:
             delta_entries = delta.get(key, [])
-            existing_section = output.get(key, []) if output else []
+            existing_section = existing_cli_normalized.get(key, [])
 
             if not delta_entries and not existing_section:
                 continue
 
             if delta_entries:
                 # Replace matching entries in output with delta entries
-                delta_keys = {_pattern_key(e) for e in delta_entries}
+                delta_keys = {
+                    identity
+                    for entry in delta_entries
+                    if (identity := _pattern_key(entry))
+                }
                 filtered_existing = [
-                    e for e in existing_section
-                    if _pattern_key(e) not in delta_keys
+                    entry
+                    for entry in existing_section
+                    if _pattern_key(entry) not in delta_keys
                 ]
                 combined = (
                     _clean_for_serialization(filtered_existing)
                     + _clean_for_serialization(delta_entries)
                 )
             else:
-                # No delta changes — keep existing entries as-is
-                if existing_section:
-                    combined = _clean_for_serialization(existing_section)
-                else:
-                    continue
+                # No delta changes — re-serialize the normalized entries.
+                combined = _clean_for_serialization(existing_section)
 
             if combined:
                 output[key] = combined
@@ -933,23 +1022,50 @@ def _load_yaml_excluding(directory: Path, exclude_filename: str) -> dict[str, An
     return merged if merged else None
 
 
-def _pattern_key(entry: dict[str, Any]) -> str:
-    """Return the comparison key for a pattern entry (its regex pattern).
+def _entry_identity(entry: Any) -> str | None:
+    """Return the effective-regex identity of a raw entry, or None.
 
-    Falls back to ``glob`` when ``pattern`` is not a non-empty string, so
-    that glob-only entries are not all treated as the same key by
-    :func:`_dedup_entries` during raw YAML loading, and a malformed
-    (mapping/list-valued) pattern can never become an unhashable dict key.
+    Mirrors :func:`_validate_pattern`'s precedence: a non-empty explicit
+    ``pattern`` wins over ``glob``; otherwise a non-empty ``glob`` is
+    converted to its regex. The identity is the exact normalized regex text
+    validation stores -- never raw glob text, a description, or a
+    semantically equivalent spelling -- so a glob-only entry and its
+    regenerated regex compare equal.
+
+    Entries without a usable, compilable identity return None: invalid
+    entries must never enter a lookup map, and a malformed (mapping or
+    list-valued) field can never become an unhashable dict key.
     """
     if not isinstance(entry, dict):
-        return ""
-    pattern = entry.get("pattern")
-    if isinstance(pattern, str) and pattern:
-        return pattern
-    glob = entry.get("glob")
-    if isinstance(glob, str) and glob:
-        return glob
-    return ""
+        return None
+
+    effective, _glob, _explicit, resolution_error, _detail = _resolve_pattern_text(entry)
+    if resolution_error is not None or effective is None:
+        return None
+
+    try:
+        from .patterns import EXPECTED_REGEX_ERRORS
+    except ImportError:
+        from patterns import EXPECTED_REGEX_ERRORS  # type: ignore[import-untyped]
+
+    import re
+
+    try:
+        re.compile(effective, re.IGNORECASE | re.DOTALL)
+    except EXPECTED_REGEX_ERRORS:
+        return None
+    return effective.strip()
+
+
+def _pattern_key(entry: dict[str, Any]) -> str:
+    """Return the effective-regex identity for an entry ("" when invalid).
+
+    Delegates to :func:`_entry_identity`, so glob-only entries are keyed by
+    the regex validation would generate for them instead of their raw glob
+    text. Callers that require a key (deduplication, delta overlays) skip
+    the empty string produced by invalid entries.
+    """
+    return _entry_identity(entry) or ""
 
 
 def _dedup_entries(
@@ -1073,14 +1189,21 @@ def _compute_delta(
         user_entries = user_config.get(section, [])
         merged_entries = merged_config.get(section, [])
 
-        user_by_key = {_pattern_key(e): e for e in user_entries}
-        merged_by_key = {_pattern_key(e): e for e in merged_entries}
+        # Invalid entries have no identity and never enter a lookup map.
+        user_by_key = {
+            key: entry for entry in user_entries if (key := _pattern_key(entry))
+        }
+        merged_by_key = {
+            key: entry for entry in merged_entries if (key := _pattern_key(entry))
+        }
 
         delta_entries: list[dict[str, Any]] = []
 
         # New or modified entries in merged config
         for entry in merged_entries:
             key = _pattern_key(entry)
+            if not key:
+                continue
             if key not in user_by_key:
                 delta_entries.append(entry)
             elif _normalized_for_compare(user_by_key[key]) != _normalized_for_compare(entry):

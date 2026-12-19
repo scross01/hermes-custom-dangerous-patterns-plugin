@@ -787,3 +787,90 @@ def test_validate_report_invalid_overridden_source_entry(cli_module, hermes_home
 
     report = inspect_config(directory)
     assert [entry["enabled"] for entry in report.config["patterns"]] == [False]
+
+
+# ---------------------------------------------------------------------------
+# Normalized rule identity (plan 015)
+# ---------------------------------------------------------------------------
+
+_SERIALIZED_FIELDS = {
+    "description",
+    "enabled",
+    "protected",
+    "group",
+    "glob",
+    "pattern",
+    "examples",
+}
+
+
+@pytest.mark.parametrize("section", ["patterns", "allow_patterns", "deny_patterns"])
+def test_identity_roundtrip_glob_only_toggle_cycle(
+    cli_module, hermes_home, section,
+):
+    """Glob-only source: disable, remove and enable reload as one entry."""
+    from config import inspect_config
+
+    directory = hermes_home / "custom-dangerous-patterns"
+    source = directory / "00-source.yaml"
+    _write_yaml(source, {section: [{"glob": "echo *", "description": "glob echo"}]})
+    source_bytes = source.read_bytes()
+
+    output, exit_code = cli_module.cmd_disable(target="1")
+    assert exit_code == 0, output
+    entries = inspect_config(directory).config[section]
+    assert len(entries) == 1
+    assert entries[0]["enabled"] is False
+    assert entries[0]["glob"] == "echo *"
+
+    output, exit_code = cli_module.cmd_remove(target="1", force=True)
+    assert exit_code == 0, output
+    entries = inspect_config(directory).config[section]
+    assert len(entries) == 1
+    assert entries[0]["enabled"] is False
+
+    output, exit_code = cli_module.cmd_enable(target="1")
+    assert exit_code == 0, output
+    entries = inspect_config(directory).config[section]
+    assert len(entries) == 1
+    assert entries[0].get("enabled", True) is True
+
+    # Directory remove is an enabled:false override; the source is untouched.
+    assert source.read_bytes() == source_bytes
+
+
+@pytest.mark.parametrize("section", ["patterns", "allow_patterns", "deny_patterns"])
+def test_identity_roundtrip_glob_only_cli_entry_survives_repeated_saves(
+    cli_module, hermes_home, section,
+):
+    """Legacy glob-only 99-custom entries persist through unrelated writes."""
+    directory = hermes_home / "custom-dangerous-patterns"
+    _write_yaml(
+        directory / "00-source.yaml",
+        _config([{"pattern": r"\bvultr\b", "description": "Vultr CLI"}]),
+    )
+    cli_file = directory / "99-custom.yaml"
+    _write_yaml(cli_file, {section: [{"glob": "echo *", "description": "legacy glob"}]})
+
+    output, exit_code = cli_module.cmd_disable(target="1")
+    assert exit_code == 0, output
+
+    saved = _read_yaml(cli_file)
+    legacy = [e for e in saved[section] if e.get("description") == "legacy glob"]
+    assert len(legacy) == 1, "legacy glob entry duplicated or lost"
+    assert legacy[0]["glob"] == "echo *"
+    assert legacy[0]["pattern"]  # normalized with the generated regex
+    assert set(legacy[0]) <= _SERIALIZED_FIELDS
+    # The unrelated toggle wrote exactly one delta entry.
+    expected_count = 2 if section == "patterns" else 1
+    assert len(saved[section]) == expected_count
+
+    output, exit_code = cli_module.cmd_enable(target="1")
+    assert exit_code == 0, output
+
+    saved_again = _read_yaml(cli_file)
+    legacy_again = [
+        e for e in saved_again[section] if e.get("description") == "legacy glob"
+    ]
+    assert len(legacy_again) == 1, "repeated save duplicated the entry"
+    assert set(legacy_again[0]) <= _SERIALIZED_FIELDS
