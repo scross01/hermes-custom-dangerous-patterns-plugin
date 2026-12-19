@@ -8,6 +8,7 @@ YAML files on disk — not mocked config loading or path resolution.
 from __future__ import annotations
 
 import importlib.util
+import re
 import sys
 import types
 from collections.abc import Sequence
@@ -80,6 +81,11 @@ def _pattern_descriptions(
 ) -> set[str]:
     """Extract description set from a list of pattern entries."""
     return {e.get("description", "") for e in entries}
+
+
+def _listed_indices(output: str) -> list[int]:
+    """Extract the displayed rule indices from list output, in order."""
+    return [int(m.group(1)) for m in re.finditer(r"^\s*\[(\d+)\]", output, re.MULTILINE)]
 
 
 # ---------------------------------------------------------------------------
@@ -874,3 +880,217 @@ def test_identity_roundtrip_glob_only_cli_entry_survives_repeated_saves(
     ]
     assert len(legacy_again) == 1, "repeated save duplicated the entry"
     assert set(legacy_again[0]) <= _SERIALIZED_FIELDS
+
+
+# ---------------------------------------------------------------------------
+# Global rule indices (plan 016)
+# ---------------------------------------------------------------------------
+
+
+class TestGlobalRuleIndices:
+    """Displayed indices must identify the same entries mutation targets use."""
+
+    @staticmethod
+    def yaml_path(hermes_home: Path) -> Path:
+        return hermes_home / "custom-dangerous-patterns.yaml"
+
+    @staticmethod
+    def dir_path(hermes_home: Path) -> Path:
+        return hermes_home / "custom-dangerous-patterns"
+
+    def _full_config(self) -> dict[str, Any]:
+        return _config(
+            [SIMPLE_BLOCK_PATTERNS[0], dict(SIMPLE_BLOCK_PATTERNS[1], group="cloud")],
+            SIMPLE_ALLOW_PATTERNS,
+            SIMPLE_DENY_PATTERNS,
+        )
+
+    def test_global_index_filtered_list_matches_real_remove(self, cli_module, hermes_home):
+        """The index shown under a filter removes exactly that entry."""
+        path = self.yaml_path(hermes_home)
+        _write_yaml(path, self._full_config())
+
+        listing, _ = cli_module.cmd_list(group="cloud")
+        assert _listed_indices(listing) == [2]
+
+        output, exit_code = cli_module.cmd_remove(target="2", force=True)
+        assert exit_code == 0, output
+
+        data = _read_yaml(path)
+        assert "AWS CLI" not in _pattern_descriptions(data["patterns"])
+        assert "Vultr CLI" in _pattern_descriptions(data["patterns"])
+        assert len(data["allow_patterns"]) == 1
+        assert len(data["deny_patterns"]) == 1
+
+    def test_global_index_filtered_list_matches_real_toggle(self, cli_module, hermes_home):
+        """The index shown under --disabled toggles exactly that entry."""
+        path = self.yaml_path(hermes_home)
+        _write_yaml(
+            path,
+            _config(
+                [SIMPLE_BLOCK_PATTERNS[0], dict(SIMPLE_BLOCK_PATTERNS[1], enabled=False)],
+                [dict(SIMPLE_ALLOW_PATTERNS[0], enabled=False)],
+            ),
+        )
+
+        listing, _ = cli_module.cmd_list(disabled=True)
+        assert _listed_indices(listing) == [2, 3]
+
+        output, exit_code = cli_module.cmd_enable(target="3")
+        assert exit_code == 0, output
+
+        data = _read_yaml(path)
+        assert data["allow_patterns"][0].get("enabled", True) is True
+        # The other disabled entry was not touched.
+        assert data["patterns"][1].get("enabled") is False
+
+    def test_global_index_type_filter_matches_dry_run_remove(self, cli_module, hermes_home):
+        """A type-filtered index selects the same entry in a dry-run remove."""
+        path = self.yaml_path(hermes_home)
+        _write_yaml(path, self._full_config())
+        before = path.read_text(encoding="utf-8")
+
+        listing, _ = cli_module.cmd_list(pattern_type="deny")
+        assert _listed_indices(listing) == [4]
+
+        output, exit_code = cli_module.cmd_remove(target="4", dry_run=True)
+        assert exit_code == 0, output
+        assert "[4]" in output
+        assert "Ruby exec" in output
+        assert path.read_text(encoding="utf-8") == before
+
+    def test_global_index_filtered_list_matches_dry_run_toggle(self, cli_module, hermes_home):
+        """A type-filtered index selects the same entry in a dry-run toggle."""
+        path = self.yaml_path(hermes_home)
+        _write_yaml(path, self._full_config())
+        before = path.read_text(encoding="utf-8")
+
+        listing, _ = cli_module.cmd_list(pattern_type="allow")
+        assert _listed_indices(listing) == [3]
+
+        output, exit_code = cli_module.cmd_disable(target="3", dry_run=True)
+        assert exit_code == 0, output
+        assert "[3]" in output
+        assert "Vultr info" in output
+        assert path.read_text(encoding="utf-8") == before
+
+    def test_global_index_gaps_between_sections(self, cli_module, hermes_home):
+        """An empty middle section leaves a visible gap in the numbering."""
+        path = self.yaml_path(hermes_home)
+        _write_yaml(
+            path,
+            _config(SIMPLE_BLOCK_PATTERNS, [], SIMPLE_DENY_PATTERNS),
+        )
+
+        listing, _ = cli_module.cmd_list()
+        assert _listed_indices(listing) == [1, 2, 3]
+
+    def test_global_index_add_reports_effective_index_file_mode(self, cli_module, hermes_home):
+        """A file-mode addition reports the index a later list actually shows."""
+        path = self.yaml_path(hermes_home)
+        _write_yaml(path, _config(SIMPLE_BLOCK_PATTERNS, SIMPLE_ALLOW_PATTERNS))
+
+        output, exit_code = cli_module.cmd_add(
+            pattern_type="deny", pattern=r"\bdanger\b", description="Danger command",
+        )
+        assert exit_code == 0, output
+        assert "Index: [4]" in output
+
+        listing, _ = cli_module.cmd_list()
+        assert _listed_indices(listing) == [1, 2, 3, 4]
+        assert any(
+            "[4]" in line and "Danger command" in line for line in listing.splitlines()
+        )
+
+    def test_global_index_add_reports_effective_index_dir_mode(self, cli_module, hermes_home):
+        """A directory-mode addition reports the merged effective index."""
+        directory = self.dir_path(hermes_home)
+        _write_yaml(directory / "00-source.yaml", _config(SIMPLE_BLOCK_PATTERNS))
+
+        output, exit_code = cli_module.cmd_add(
+            pattern_type="deny", pattern=r"\bdanger\b", description="Danger command",
+        )
+        assert exit_code == 0, output
+        assert "Index: [3]" in output
+
+        listing, _ = cli_module.cmd_list()
+        assert _listed_indices(listing) == [1, 2, 3]
+
+    def test_global_index_add_target_reports_effective_index(self, cli_module, hermes_home):
+        """--target additions also report the reloaded effective index."""
+        directory = self.dir_path(hermes_home)
+        _write_yaml(directory / "00-source.yaml", _config(SIMPLE_BLOCK_PATTERNS))
+
+        output, exit_code = cli_module.cmd_add(
+            pattern_type="block",
+            pattern=r"\bgcloud\b",
+            description="GCP CLI",
+            target_file="50-extra.yaml",
+        )
+        assert exit_code == 0, output
+        assert "Index: [3]" in output
+
+        listing, _ = cli_module.cmd_list()
+        assert _listed_indices(listing) == [1, 2, 3]
+
+    def test_global_index_add_shadowed_override_reports_unavailable(
+        self, cli_module, hermes_home
+    ):
+        """An addition a later source overrides is reported as shadowed, not indexed."""
+        directory = self.dir_path(hermes_home)
+        _write_yaml(directory / "00-source.yaml", _config([SIMPLE_BLOCK_PATTERNS[0]]))
+
+        # Remove writes an enabled:false override for the same identity to
+        # 99-custom.yaml, which loads last.
+        output, exit_code = cli_module.cmd_remove(target="1", force=True)
+        assert exit_code == 0, output
+        cli_before = (directory / "99-custom.yaml").read_text(encoding="utf-8")
+
+        output, exit_code = cli_module.cmd_add(
+            pattern_type="block",
+            pattern=SIMPLE_BLOCK_PATTERNS[0]["pattern"],
+            description=SIMPLE_BLOCK_PATTERNS[0]["description"],
+            target_file="50-extra.yaml",
+        )
+        assert exit_code == 0, output
+        assert "Index: unavailable" in output
+        assert "shadow" in output.lower()
+        assert "Index: [" not in output
+
+        # The write succeeded, and no second write touched the override.
+        assert len(_read_yaml(directory / "50-extra.yaml")["patterns"]) == 1
+        assert (directory / "99-custom.yaml").read_text(encoding="utf-8") == cli_before
+
+    def test_global_index_add_duplicate_single_file_keeps_distinct_index(
+        self, cli_module, hermes_home
+    ):
+        """Single-file duplicates stay distinct: the addition gets its own index."""
+        path = self.yaml_path(hermes_home)
+        _write_yaml(path, _config([SIMPLE_BLOCK_PATTERNS[0], SIMPLE_BLOCK_PATTERNS[0]]))
+
+        output, exit_code = cli_module.cmd_add(
+            pattern_type="block",
+            pattern=SIMPLE_BLOCK_PATTERNS[0]["pattern"],
+            description=SIMPLE_BLOCK_PATTERNS[0]["description"],
+        )
+        assert exit_code == 0, output
+        assert "Index: [3]" in output
+
+        data = _read_yaml(path)
+        assert len(data["patterns"]) == 3
+
+    def test_global_index_allow_add_refused_without_index(self, cli_module, hermes_home):
+        """Retired allow additions are refused; no index is ever claimed."""
+        path = self.yaml_path(hermes_home)
+        _write_yaml(path, _config(SIMPLE_BLOCK_PATTERNS))
+        before = path.read_text(encoding="utf-8")
+
+        output, exit_code = cli_module.cmd_add(
+            pattern_type="allow",
+            pattern=r"\bvultr\s+info\b",
+            description="Vultr info",
+        )
+        assert exit_code == 1
+        assert "refusing to add an allow pattern" in output.lower()
+        assert "Index:" not in output
+        assert path.read_text(encoding="utf-8") == before

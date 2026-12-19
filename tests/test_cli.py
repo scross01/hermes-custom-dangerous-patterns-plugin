@@ -288,6 +288,110 @@ def test_cmd_list_filter_no_match(monkeypatch, cli_module, tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# Global rule indices (plan 016)
+# ---------------------------------------------------------------------------
+
+
+def _patch_list_config(monkeypatch, tmp_path, config):
+    """Point cmd_list at a disposable path and a fixed validated config."""
+    fake_path = tmp_path / "config.yaml"
+    fake_path.write_text("")
+    monkeypatch.setattr(
+        sys.modules["hermes_plugins.config"],
+        "resolve_config_path",
+        lambda: fake_path,
+    )
+    monkeypatch.setattr(
+        sys.modules["hermes_plugins.config"],
+        "load_config",
+        lambda force=False, integrity_check=True: config,
+    )
+
+
+def _listed_indices(output: str) -> list[int]:
+    """Extract the displayed rule indices from list output, in order."""
+    return [int(m.group(1)) for m in re.finditer(r"^\s*\[(\d+)\]", output, re.MULTILINE)]
+
+
+def _four_entry_config():
+    return {
+        "patterns": [
+            {"pattern": r"\bvultr\b", "description": "Vultr CLI", "enabled": True},
+            {
+                "pattern": r"\baws\b",
+                "description": "AWS CLI",
+                "enabled": False,
+                "group": "cloud",
+            },
+        ],
+        "allow_patterns": [
+            {"pattern": r"\bvultr\s+info\b", "description": "Vultr info", "enabled": True},
+        ],
+        "deny_patterns": [
+            {"pattern": r"\bruby\s+-e\b", "description": "Ruby exec", "enabled": True},
+        ],
+    }
+
+
+def test_global_index_filtered_views_keep_global_numbers(monkeypatch, cli_module, tmp_path):
+    """Every list filter keeps the global number of each visible entry."""
+    _patch_list_config(monkeypatch, tmp_path, _four_entry_config())
+
+    output, _ = cli_module.cmd_list()
+    assert _listed_indices(output) == [1, 2, 3, 4]
+
+    output, _ = cli_module.cmd_list(enabled=True)
+    assert _listed_indices(output) == [1, 3, 4]
+
+    output, _ = cli_module.cmd_list(disabled=True)
+    assert _listed_indices(output) == [2]
+
+    output, _ = cli_module.cmd_list(group="cloud")
+    assert _listed_indices(output) == [2]
+
+    output, _ = cli_module.cmd_list(search="ruby")
+    assert _listed_indices(output) == [4]
+
+    output, _ = cli_module.cmd_list(pattern_type="deny")
+    assert _listed_indices(output) == [4]
+
+    output, _ = cli_module.cmd_list(pattern_type="block", enabled=True)
+    assert _listed_indices(output) == [1]
+
+
+def test_global_index_enumeration_does_not_mutate_config(cli_module):
+    """The shared enumerator is read-only and yields the flat mutation order."""
+    config = _four_entry_config()
+    snapshot = {
+        key: [dict(entry) for entry in entries] for key, entries in config.items()
+    }
+
+    ordered = cli_module._ordered_entries(config)
+
+    assert [(section, idx) for section, idx, _entry in ordered] == [
+        ("patterns", 1),
+        ("patterns", 2),
+        ("allow_patterns", 3),
+        ("deny_patterns", 4),
+    ]
+    assert [entry["description"] for _s, _i, entry in ordered] == [
+        "Vultr CLI",
+        "AWS CLI",
+        "Vultr info",
+        "Ruby exec",
+    ]
+    assert config == snapshot
+    for _section, _idx, entry in ordered:
+        assert "_section" not in entry
+
+
+def test_global_index_enumerator_tolerates_missing_sections(cli_module):
+    """A partial config still enumerates in block/allow/deny order."""
+    ordered = cli_module._ordered_entries(
+        {"deny_patterns": [{"pattern": "x", "description": "X"}]}
+    )
+    assert [(section, idx) for section, idx, _ in ordered] == [("deny_patterns", 1)]
+# ---------------------------------------------------------------------------
 # cmd_test tests
 # ---------------------------------------------------------------------------
 
