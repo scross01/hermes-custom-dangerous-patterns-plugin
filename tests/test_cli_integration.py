@@ -121,6 +121,7 @@ def hermes_home(monkeypatch, tmp_path) -> Path:
     """Point hermes_constants.get_hermes_home() to a tmp_path/.hermes."""
     home = tmp_path / ".hermes"
     home.mkdir()
+    assert home.resolve().is_relative_to(tmp_path.resolve())
     mock = types.ModuleType("hermes_constants")
     mock.get_hermes_home = lambda: home
     monkeypatch.setitem(sys.modules, "hermes_constants", mock)
@@ -560,13 +561,19 @@ class TestDirMode:
             _config([SIMPLE_BLOCK_PATTERNS[1]]),  # only AWS, Vultr removed
         )
 
-        # Now user does another CLI operation (add)
-        cli_module.cmd_add(
-    pattern_type="allow", pattern=r"\bgcloud\s+info\b", description="GCP info",
-)
+        # Now user does another CLI operation: a SUPPORTED block/deny addition.
+        # The old second action was a refused allow add, which wrote nothing --
+        # so "Vultr not re-added" held even if the regression returned. Deny is
+        # supported, and its persistence is asserted below before the absence.
+        output, exit_code = cli_module.cmd_add(
+            pattern_type="deny", pattern=r"\bazure\b", description="Azure CLI",
+        )
+        assert exit_code == 0, output
 
-        # Vultr should NOT have been re-added to 99-custom
         cli = _read_yaml(self.cli_file(hermes_home))
+        deny_descs = _pattern_descriptions(cli.get("deny_patterns", []))
+        assert "Azure CLI" in deny_descs, "the supported second write did not persist"
+        # Vultr should NOT have been re-added to 99-custom
         descs = _pattern_descriptions(cli.get("patterns", []))
         assert "Vultr CLI" not in descs, (
             "Vultr was re-added to 99-custom after being manually removed from source"

@@ -8,10 +8,17 @@ Hermes's control is mutated.
 
 from __future__ import annotations
 
+import argparse
+import importlib
 import logging
+import re
 import sys
 import types
+from pathlib import Path
 from unittest.mock import MagicMock
+
+import pytest
+from ruamel.yaml import YAML
 
 BLOCK_CONFIG = {
     "patterns": [{"pattern": r"\bvultr\b", "description": "Vultr CLI"}],
@@ -561,3 +568,201 @@ def test_extract_tokens():
     assert "ec2" in tokens
     assert "rds" in tokens
     # s3 is only 2 chars, filtered out by >=3 token rule
+
+
+# ---------------------------------------------------------------------------
+# Declared dependency contract (plan 029)
+# ---------------------------------------------------------------------------
+
+PLUGIN_DIR = Path(__file__).resolve().parent.parent
+
+_FIXTURE_LOADER_FILES = (
+    "test_cli.py",
+    "test_patterns.py",
+    "test_examples_ruleset.py",
+    "test_overlap.py",
+)
+
+
+def test_dependency_contract_pyproject_matches_plugin_manifest():
+    """pyproject and plugin.yaml must declare the same runtime bounds.
+
+    Hermes enforces plugin.yaml's python_dependencies at install time; a
+    looser pyproject range lets a dev environment resolve versions the
+    deployed plugin can never run with (Rich 15 was installed exactly that
+    way and masked the mismatch).
+    """
+    import tomllib
+
+    project = tomllib.loads((PLUGIN_DIR / "pyproject.toml").read_text(encoding="utf-8"))
+    manifest = YAML(typ="safe").load(
+        (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
+    )
+    assert sorted(project["project"]["dependencies"]) == sorted(
+        manifest["python_dependencies"]
+    )
+
+
+def test_dependency_contract_fixture_loaders_use_ruamel():
+    """Test fixtures must parse YAML with the declared dependency, not PyYAML.
+
+    PyYAML was imported by several test modules while being absent from every
+    manifest -- it worked only because the developer environment happened to
+    have it installed.
+    """
+    for name in _FIXTURE_LOADER_FILES:
+        source = (Path(__file__).parent / name).read_text(encoding="utf-8")
+        assert not re.search(r"(?m)^\s*import yaml\s*$", source), f"{name} imports PyYAML"
+        assert not re.search(r"(?m)^\s*from yaml import", source), f"{name} imports PyYAML"
+        assert re.search(r'YAML\(typ="safe"\)', source), (
+            f"{name} does not load YAML fixtures with ruamel's safe loader"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Host contracts through the production-shaped package (plan 029)
+# ---------------------------------------------------------------------------
+
+HOST_BLOCK_CONFIG = {
+    "patterns": [{"pattern": r"\becho\s+host-block\b", "description": "Host block"}],
+    "allow_patterns": [],
+    "deny_patterns": [],
+}
+
+HOST_DENY_CONFIG = {
+    "patterns": [],
+    "allow_patterns": [],
+    "deny_patterns": [{"pattern": r"\becho\s+host-deny\b", "description": "Host deny"}],
+}
+
+HOST_EMPTY_CONFIG = {"patterns": [], "allow_patterns": [], "deny_patterns": []}
+
+
+def _cli_parser(plugin_package, through_register: bool = True):
+    """Build the CLI parser the way Hermes does: from the registered setup_fn."""
+    if through_register:
+        plugin_package.register(HOST_EMPTY_CONFIG)
+        registration = plugin_package.context.cli_commands[0]
+    else:
+        cli_mod = importlib.import_module("hermes_plugins.audit_plugin.cli")
+        registration = {"name": "custom-dangerous-patterns", "setup_fn": cli_mod.register_cli}
+    parser = argparse.ArgumentParser(prog="hermes custom-dangerous-patterns")
+    registration["setup_fn"](parser)
+    return parser, registration
+
+
+def test_host_contract_package_relative_imports(plugin_package):
+    """__init__ and its siblings load as hermes_plugins.audit_plugin.*."""
+    assert plugin_package.module.__package__ == "hermes_plugins.audit_plugin"
+    assert plugin_package.config.__name__ == "hermes_plugins.audit_plugin.config"
+    assert plugin_package.patterns.__name__ == "hermes_plugins.audit_plugin.patterns"
+    assert Path(plugin_package.config.__file__).name == "config.py"
+    # register()'s lazy relative imports resolve in this real package shape.
+    plugin_package.register(HOST_EMPTY_CONFIG)
+
+
+def test_host_contract_registers_hook_without_patterns(plugin_package):
+    """provides_hooks matches runtime: the hook registers even with zero rules."""
+    plugin_package.register(HOST_EMPTY_CONFIG)
+    assert [name for name, _fn in plugin_package.context.hooks] == ["pre_tool_call"]
+    assert len(plugin_package.context.cli_commands) == 1
+
+
+def test_host_contract_deny_only_hook_blocks(plugin_package):
+    hook = plugin_package.register(HOST_DENY_CONFIG)
+    result = hook("terminal", {"command": "echo host-deny"})
+    assert result is not None
+    assert result["action"] == "block"
+    assert "rule_key" not in result
+    assert "Host deny" in result["message"]
+
+
+def test_host_contract_deny_wins_over_block(plugin_package):
+    """Deny-first is deliberate: deny is promptless and must win a tie."""
+    config = {
+        "patterns": [{"pattern": r"\becho\b", "description": "Echo block"}],
+        "allow_patterns": [],
+        "deny_patterns": [{"pattern": r"\becho\s+tie\b", "description": "Echo deny"}],
+    }
+    hook = plugin_package.register(config)
+    result = hook("terminal", {"command": "echo tie"})
+    assert result["action"] == "block"
+    assert "Echo deny" in result["message"]
+
+
+def test_host_contract_block_match_returns_approve_with_regex_rule_key(plugin_package):
+    hook = plugin_package.register(HOST_BLOCK_CONFIG)
+    result = hook("terminal", {"command": "echo host-block"})
+    assert result is not None
+    assert result["action"] == "approve"
+    regex = HOST_BLOCK_CONFIG["patterns"][0]["pattern"]
+    assert result["rule_key"] == plugin_package.module._rule_key_for(regex)
+    assert "Host block" in result["message"]
+    assert "echo host-block" in plugin_package.variant_calls, (
+        "the hook did not go through Hermes's command-normalization helper"
+    )
+
+
+def test_host_contract_no_match_returns_none(plugin_package):
+    hook = plugin_package.register(HOST_BLOCK_CONFIG)
+    assert hook("terminal", {"command": "ls -la"}) is None
+    assert hook("read_file", {"path": "/tmp/x"}) is None
+
+
+def test_host_contract_block_match_defers_to_native_gate(plugin_package):
+    """A block match the built-in gate would also flag defers, not double-prompts."""
+    plugin_package.detect_state["result"] = (True, "k", "Recursive delete (test double)")
+    hook = plugin_package.register(HOST_BLOCK_CONFIG)
+    assert hook("terminal", {"command": "echo host-block"}) is None
+    assert plugin_package.log_calls
+    _args, kwargs = plugin_package.log_calls[-1]
+    assert kwargs.get("deferred") is True
+
+
+def test_host_contract_rule9_scan_is_clean(plugin_package):
+    """The rule-9 guard from test_core_surface still finds nothing in the tree."""
+    from tests.test_core_surface import _runtime_findings
+
+    assert _runtime_findings() == []
+
+
+def test_host_contract_rule9_probes_still_detect(plugin_package):
+    """Reuse the rule-9 probes: the scanner must still flag known violations."""
+    from tests.test_core_surface import _VIOLATIONS, _scan
+
+    misses = [label for label, snippet in _VIOLATIONS if not _scan(snippet, label)]
+    assert not misses, f"rule-9 scanner stopped detecting: {misses}"
+
+
+def test_host_contract_cli_setup_fn_builds_parser(plugin_package):
+    parser, registration = _cli_parser(plugin_package)
+    assert registration["name"] == "custom-dangerous-patterns"
+    args = parser.parse_args(["list"])
+    assert args.cdp_command == "list"
+    assert callable(args.func)
+
+
+def test_host_contract_cli_list_dispatch_on_temporary_config(
+    plugin_package, monkeypatch, tmp_path, capsys
+):
+    """Parser -> handler -> config load, against a temporary config file."""
+    config_path = tmp_path / "custom-dangerous-patterns.yaml"
+    config_path.write_text(
+        "patterns:\n  - pattern: '\\becho\\b'\n    description: 'Echo from temp config'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(config_path))
+    parser, _registration = _cli_parser(plugin_package, through_register=False)
+    args = parser.parse_args(["list"])
+    with pytest.raises(SystemExit) as excinfo:
+        args.func(args)
+    assert excinfo.value.code == 0
+    assert "Echo from temp config" in capsys.readouterr().out
+
+
+def test_host_contract_cli_help_dispatch(plugin_package, capsys):
+    parser, _registration = _cli_parser(plugin_package)
+    with pytest.raises(SystemExit) as excinfo:
+        parser.parse_args(["--help"])
+    assert excinfo.value.code == 0
+    assert "custom-dangerous-patterns" in capsys.readouterr().out

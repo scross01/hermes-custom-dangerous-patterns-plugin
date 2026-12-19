@@ -3,15 +3,17 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from ruamel.yaml import YAML
+
 # Scan-safe test fixtures live in a .yaml file (tests/fixtures/) rather than
 # inline in this .py source. The fixtures use benign commands that exercise
 # the same code paths as the destructive originals (deny matching, glob
 # trailing-*, brace expansion, ANSI normalization) without matching any
 # destructive-pattern scanner rule. Runtime assertions are unchanged in
-# intent from the inline literals they replaced.
-import yaml
-
-_SCAN_SAFE = yaml.safe_load(
+# intent from the inline literals they replaced. Loaded through ruamel.yaml:
+# it is the plugin's only declared YAML dependency, so tests must not lean
+# on PyYAML.
+_SCAN_SAFE = YAML(typ="safe").load(
     (Path(__file__).parent / "fixtures" / "scan_safe_patterns.yaml").read_text(
         encoding="utf-8"
     )

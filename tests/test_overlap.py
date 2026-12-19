@@ -339,14 +339,19 @@ def test_normalized_tokens_strip_regex_syntax(init_register):
     )
 
 
+def _load_yaml(path: Path):
+    """Load a YAML fixture through ruamel.yaml, the plugin's declared dependency."""
+    from ruamel.yaml import YAML
+
+    return YAML(typ="safe").load(path.read_text(encoding="utf-8"))
+
+
 def _shipped_example_patterns(p):
     """Every pattern the plugin ships in examples/, glob entries resolved."""
-    import yaml
-
     plugin_dir = Path(__file__).resolve().parent.parent
     out = []
     for f in sorted((plugin_dir / "examples").glob("*.yaml")):
-        data = yaml.safe_load(f.read_text(encoding="utf-8")) or {}
+        data = _load_yaml(f) or {}
         entries = []
         for e in data.get("patterns") or []:
             if not isinstance(e, dict):
@@ -394,16 +399,10 @@ def test_shipped_examples_produce_few_overlap_warnings(init_register, fake_detec
     then be split or reworded, the way plan 041 split the package-manager and
     container rules.
     """
-    import yaml
-
     p = init_register.patterns
     corpus = [
         (e["pattern"], e["description"])
-        for e in yaml.safe_load(
-            (Path(__file__).parent / "fixtures" / "builtin_overlap_corpus.yaml").read_text(
-                encoding="utf-8"
-            )
-        )
+        for e in _load_yaml(Path(__file__).parent / "fixtures" / "builtin_overlap_corpus.yaml")
     ]
 
     total = 0
@@ -428,16 +427,10 @@ def test_overlap_matcher_still_detects_a_genuine_overlap(init_register, fake_det
     correct answer became exactly 0: without it, stubbing
     ``_regexes_suspect_overlap`` to ``return False`` would satisfy the count.
     """
-    import yaml
-
     p = init_register.patterns
     corpus = [
         e["pattern"]
-        for e in yaml.safe_load(
-            (Path(__file__).parent / "fixtures" / "builtin_overlap_corpus.yaml").read_text(
-                encoding="utf-8"
-            )
-        )
+        for e in _load_yaml(Path(__file__).parent / "fixtures" / "builtin_overlap_corpus.yaml")
     ]
     a, b = corpus[0], corpus[1]
     assert p._regexes_suspect_overlap(a, b), (
@@ -458,16 +451,10 @@ def test_overlap_corpus_would_catch_a_regression_to_any_shared_token(
     future edit to the corpus drops that headroom, the guard above would go
     quiet without anyone noticing.
     """
-    import yaml
-
     p = init_register.patterns
     corpus = [
         e["pattern"]
-        for e in yaml.safe_load(
-            (Path(__file__).parent / "fixtures" / "builtin_overlap_corpus.yaml").read_text(
-                encoding="utf-8"
-            )
-        )
+        for e in _load_yaml(Path(__file__).parent / "fixtures" / "builtin_overlap_corpus.yaml")
     ]
 
     def any_shared_token(a: str, b: str) -> bool:
