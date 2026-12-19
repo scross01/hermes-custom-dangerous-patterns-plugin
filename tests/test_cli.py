@@ -1192,3 +1192,287 @@ def test_cmd_test_consults_builtins_once(monkeypatch, cli_module, tmp_path):
     cli_module.cmd_test("rm -rf /")
 
     assert len(calls) == 1, f"built-ins consulted {len(calls)} times"
+
+
+# ---------------------------------------------------------------------------
+# Compiler boundaries (plan 045)
+# ---------------------------------------------------------------------------
+
+# Inert expressions that make Python's real compiler report each expected
+# failure class: an oversized repetition count and bounded deep nesting.
+_OVERSIZED_REPETITION = "a{4294967296}"
+_DEEP_NESTING = "(" * 1000 + "a" + ")" * 1000
+
+
+def _raising(exc: BaseException):
+    """Return a replacement callable that raises ``exc``."""
+
+    def raise_(*_args, **_kwargs):
+        raise exc
+
+    return raise_
+
+
+def _patch_add_config(monkeypatch, config_path):
+    """Point add at a disposable config and record every write attempt."""
+    cfg = sys.modules["hermes_plugins.config"]
+    monkeypatch.setattr(cfg, "resolve_config_path", lambda: config_path)
+    monkeypatch.setattr(
+        cfg,
+        "load_config",
+        lambda **_kwargs: {"patterns": [], "allow_patterns": [], "deny_patterns": []},
+    )
+    writes: list[tuple] = []
+    monkeypatch.setattr(cfg, "save_config", lambda *a, **k: writes.append(("save", a, k)))
+    monkeypatch.setattr(
+        cfg, "append_to_yaml_file", lambda *a, **k: writes.append(("append", a, k))
+    )
+    return cfg, writes
+
+
+def test_compiler_boundary_glob_add_direct_rejects_without_writing(
+    monkeypatch, cli_module, tmp_path
+):
+    """A conversion failure on --glob exits 1 and saves nothing."""
+    _cfg, writes = _patch_add_config(monkeypatch, tmp_path / "config.yaml")
+    patterns_mod = sys.modules["hermes_plugins.patterns"]
+    monkeypatch.setattr(
+        patterns_mod, "glob_to_regex", _raising(RecursionError("bounded"))
+    )
+
+    output, exit_code = cli_module.cmd_add(
+        pattern_type="block", glob_str="echo {a,b}", description="bad glob"
+    )
+    assert exit_code == 1
+    assert "could not be converted" in output
+    assert writes == []
+
+
+def test_compiler_boundary_glob_add_target_rejects_without_writing(
+    monkeypatch, cli_module, tmp_path
+):
+    """A conversion failure with --target does not create the target file."""
+    target_dir = tmp_path / "configs"
+    target_dir.mkdir()
+    _cfg, writes = _patch_add_config(monkeypatch, target_dir)
+    patterns_mod = sys.modules["hermes_plugins.patterns"]
+    monkeypatch.setattr(
+        patterns_mod, "glob_to_regex", _raising(OverflowError("bounded"))
+    )
+
+    output, exit_code = cli_module.cmd_add(
+        pattern_type="block",
+        glob_str="echo {a,b}",
+        description="bad glob",
+        target_file="extra.yaml",
+    )
+    assert exit_code == 1
+    assert "could not be converted" in output
+    assert writes == []
+    assert not (target_dir / "extra.yaml").exists()
+
+
+def test_compiler_boundary_glob_interactive_first_conversion(
+    monkeypatch, cli_module, tmp_path
+):
+    """The first interactive conversion failure exits 1 without saving."""
+    patterns_mod = sys.modules["hermes_plugins.patterns"]
+    monkeypatch.setattr(
+        patterns_mod, "glob_to_regex", _raising(RecursionError("bounded"))
+    )
+    answers = iter(["1", "echo {a,b}"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+
+    output, exit_code = cli_module._add_interactive({}, tmp_path / "config.yaml", False)
+    assert exit_code == 1
+    assert "could not convert" in output
+
+
+def test_compiler_boundary_glob_interactive_retry(
+    monkeypatch, cli_module, tmp_path
+):
+    """A conversion failure on the retry exits 1 without saving."""
+    patterns_mod = sys.modules["hermes_plugins.patterns"]
+    calls = {"count": 0}
+
+    def convert(_glob: str) -> str:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return r"\becho\b"
+        raise OverflowError("bounded")
+
+    monkeypatch.setattr(patterns_mod, "glob_to_regex", convert)
+    answers = iter(["1", "echo hello", "n", "echo {a,b}"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+
+    output, exit_code = cli_module._add_interactive({}, tmp_path / "config.yaml", False)
+    assert exit_code == 1
+    assert "could not convert" in output
+    assert calls["count"] == 2
+
+
+def test_compiler_boundary_glob_interactive_edit(
+    monkeypatch, cli_module, tmp_path
+):
+    """A conversion failure while editing the glob exits 1 without saving."""
+    patterns_mod = sys.modules["hermes_plugins.patterns"]
+    calls = {"count": 0}
+
+    def convert(_glob: str) -> str:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return r"\becho\b"
+        raise RecursionError("bounded")
+
+    monkeypatch.setattr(patterns_mod, "glob_to_regex", convert)
+    answers = iter(["1", "echo hello", "y", "git status", "y", "echo {a,b}"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+
+    output, exit_code = cli_module._add_interactive({}, tmp_path / "config.yaml", False)
+    assert exit_code == 1
+    assert "could not convert" in output
+    assert calls["count"] == 2
+
+
+def test_compiler_boundary_glob_validate_skips_comparison(
+    monkeypatch, cli_module, tmp_path
+):
+    """validate warns and retains the stored pattern when comparison fails."""
+    cfg = sys.modules["hermes_plugins.config"]
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text("patterns: []", encoding="utf-8")
+    monkeypatch.setattr(cfg, "resolve_config_path", lambda: config_path)
+    monkeypatch.setattr(
+        cfg,
+        "_load_yaml",
+        lambda _path: {
+            "patterns": [
+                {
+                    "glob": "echo {a,b}",
+                    "pattern": r"\becho\b",
+                    "description": "explicit wins",
+                }
+            ]
+        },
+    )
+    patterns_mod = sys.modules["hermes_plugins.patterns"]
+    monkeypatch.setattr(
+        patterns_mod, "glob_to_regex", _raising(RecursionError("bounded"))
+    )
+
+    output, exit_code = cli_module.cmd_validate()
+    assert exit_code == 0
+    assert "could not convert glob" in output
+    assert "Result: VALID" in output
+
+
+def test_compiler_boundary_glob_unexpected_error_propagates(
+    monkeypatch, cli_module, tmp_path
+):
+    """A programming error in conversion is not turned into a CLI rejection."""
+    _patch_add_config(monkeypatch, tmp_path / "config.yaml")
+    patterns_mod = sys.modules["hermes_plugins.patterns"]
+    monkeypatch.setattr(
+        patterns_mod, "glob_to_regex", _raising(ValueError("programming error"))
+    )
+
+    with pytest.raises(ValueError):
+        cli_module.cmd_add(
+            pattern_type="block", glob_str="echo hi", description="unexpected"
+        )
+
+
+def test_compiler_boundary_add_noninteractive_rejects_oversized_repetition(
+    monkeypatch, cli_module, tmp_path
+):
+    """A real OverflowError rejects the add and calls no writer."""
+    _cfg, writes = _patch_add_config(monkeypatch, tmp_path / "config.yaml")
+
+    output, exit_code = cli_module._add_noninteractive(
+        {"patterns": []},
+        tmp_path / "config.yaml",
+        "block",
+        _OVERSIZED_REPETITION,
+        "oversized",
+        "",
+        [],
+        True,
+        False,
+        False,
+    )
+    assert exit_code == 1
+    assert "invalid regex" in output
+    assert writes == []
+
+
+def test_compiler_boundary_add_noninteractive_rejects_deep_nesting(
+    monkeypatch, cli_module, tmp_path
+):
+    """A real RecursionError rejects the add and calls no writer."""
+    _cfg, writes = _patch_add_config(monkeypatch, tmp_path / "config.yaml")
+
+    output, exit_code = cli_module._add_noninteractive(
+        {"patterns": []},
+        tmp_path / "config.yaml",
+        "deny",
+        _DEEP_NESTING,
+        "deep",
+        "",
+        [],
+        True,
+        False,
+        False,
+    )
+    assert exit_code == 1
+    assert "invalid regex" in output
+    assert writes == []
+
+
+def test_compiler_boundary_interactive_compile_rejects_oversized_repetition(
+    monkeypatch, cli_module
+):
+    """The interactive example compile contains a real OverflowError."""
+    answers = iter(["1", "", _OVERSIZED_REPETITION, "echo hi"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+
+    output, exit_code = cli_module._add_interactive({}, Path("config.yaml"), False)
+    assert exit_code == 1
+    assert "invalid" in output
+
+
+def test_compiler_boundary_interactive_retest_rejects_deep_nesting(
+    monkeypatch, cli_module, tmp_path
+):
+    """The interactive re-test compile contains a real RecursionError."""
+    _cfg, writes = _patch_add_config(monkeypatch, tmp_path / "config.yaml")
+    patterns_mod = sys.modules["hermes_plugins.patterns"]
+    calls = {"count": 0}
+
+    def convert(_glob: str) -> str:
+        calls["count"] += 1
+        return r"\becho\b" if calls["count"] == 1 else _DEEP_NESTING
+
+    monkeypatch.setattr(patterns_mod, "glob_to_regex", convert)
+    answers = iter(
+        ["1", "echo hello", "y", "git status", "y", "deep glob", "desc", "", "", ""]
+    )
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+
+    _output, exit_code = cli_module._add_interactive(
+        {"patterns": []}, tmp_path / "config.yaml", False
+    )
+    assert exit_code == 1
+    assert writes == []
+
+
+def test_compiler_boundary_builtin_matching_skips_rejected_expression(
+    monkeypatch, cli_module
+):
+    """A built-in expression the compiler rejects is skipped, not fatal."""
+    monkeypatch.setattr(
+        cli_module,
+        "_get_builtin_patterns",
+        lambda: [(_OVERSIZED_REPETITION, "oversized"), (r"\becho\b", "echo")],
+    )
+
+    assert cli_module._check_builtins_for_test("echo hi", False) == ["echo"]

@@ -1044,3 +1044,185 @@ def test_allow_retirement_notice_counts_active_and_total():
     assert "/tmp/my.yaml" in notice
     assert "command_allowlist" in notice
     assert "remove --type allow" in notice
+
+
+# ---------------------------------------------------------------------------
+# Compiler boundaries (plan 045)
+# ---------------------------------------------------------------------------
+
+# Inert expressions that make Python's real compiler report each expected
+# failure class: an oversized repetition count and bounded deep nesting.
+_OVERSIZED_REPETITION = "a{4294967296}"
+_DEEP_NESTING = "(" * 1000 + "a" + ")" * 1000
+
+
+def _raising(exc: BaseException):
+    """Return a replacement callable that raises ``exc``."""
+
+    def raise_(*_args, **_kwargs):
+        raise exc
+
+    return raise_
+
+
+def test_compiler_boundary_glob_config_real_recursion_in_child():
+    """A really recursive brace chain is contained at the config boundary.
+
+    Adjacent brace groups recurse in the converter's suffix processing. This
+    runs a bounded chain in a disposable child with a finite timeout so the
+    real RecursionError is exercised without touching this process's
+    recursion limit.
+    """
+    import os
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parent.parent
+    deep_glob = "{a,b}" * 1500
+    script = (
+        "import sys\n"
+        f"sys.path.insert(0, {str(repo_root)!r})\n"
+        "from config import _validate_pattern\n"
+        "result = _validate_pattern("
+        f"{{'glob': {deep_glob!r}, 'description': 'deep'}}, 0, 'patterns')\n"
+        "assert result is None, result\n"
+        "print('contained')\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-B", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert "contained" in completed.stdout
+    assert "Traceback" not in completed.stderr
+
+
+def test_compiler_boundary_glob_config_rejects_entries_and_keeps_neighbor(monkeypatch):
+    """Repeated conversion failures reject only their entries."""
+    import patterns
+
+    monkeypatch.setattr(
+        patterns, "glob_to_regex", _raising(RecursionError("bounded test failure"))
+    )
+
+    from config import _validate_config
+
+    validated = _validate_config(
+        {
+            "patterns": [
+                {"glob": "{a,b}{a,b}", "description": "bad one"},
+                {"glob": "{a,b}{a,b}", "description": "bad two"},
+                {"pattern": r"\becho\b", "description": "good"},
+            ]
+        }
+    )
+    assert [entry["description"] for entry in validated["patterns"]] == ["good"]
+
+
+def test_compiler_boundary_glob_config_explicit_pattern_wins(monkeypatch):
+    """A stored explicit pattern is used as-is; the glob is not converted."""
+    import patterns
+
+    calls: list[str] = []
+
+    def fail(glob: str):
+        calls.append(glob)
+        raise OverflowError("bounded test failure")
+
+    monkeypatch.setattr(patterns, "glob_to_regex", fail)
+
+    from config import _validate_pattern
+
+    result = _validate_pattern(
+        {"glob": "{a,b}{a,b}", "pattern": r"\becho\b", "description": "explicit"},
+        0,
+        "patterns",
+    )
+    assert result is not None
+    assert result["pattern"] == r"\becho\b"
+    assert result["glob"] == "{a,b}{a,b}"
+    assert calls == []
+
+
+def test_compiler_boundary_glob_config_disabled_entry_is_still_rejected(monkeypatch):
+    """Disabled entries are validated too, so a bad glob still rejects one."""
+    import patterns
+
+    monkeypatch.setattr(
+        patterns, "glob_to_regex", _raising(RecursionError("bounded test failure"))
+    )
+
+    from config import _validate_pattern
+
+    result = _validate_pattern(
+        {"glob": "{a,b}{a,b}", "enabled": False}, 0, "patterns"
+    )
+    assert result is None
+
+
+def test_compiler_boundary_glob_config_unexpected_error_propagates(monkeypatch):
+    """A programming error is not converted into an invalid-input skip."""
+    import patterns
+
+    monkeypatch.setattr(
+        patterns, "glob_to_regex", _raising(ValueError("programming error"))
+    )
+
+    from config import _validate_pattern
+
+    with pytest.raises(ValueError):
+        _validate_pattern({"glob": "echo hi"}, 0, "patterns")
+
+
+def test_compiler_boundary_config_rejects_oversized_repetition():
+    """OverflowError from the real compiler rejects just this entry."""
+    from config import _validate_pattern
+
+    assert _validate_pattern({"pattern": _OVERSIZED_REPETITION}, 0, "patterns") is None
+
+
+def test_compiler_boundary_config_rejects_deep_nesting():
+    """RecursionError from the real compiler rejects just this entry."""
+    from config import _validate_pattern
+
+    assert _validate_pattern({"pattern": _DEEP_NESTING}, 0, "patterns") is None
+
+
+def test_compiler_boundary_config_keeps_valid_neighbor():
+    """A compiler-rejected entry cannot abort its valid sibling."""
+    from config import _validate_config
+
+    validated = _validate_config(
+        {
+            "patterns": [
+                {"pattern": _OVERSIZED_REPETITION, "description": "bad"},
+                {"pattern": r"\becho\b", "description": "good"},
+            ]
+        }
+    )
+    assert [entry["description"] for entry in validated["patterns"]] == ["good"]
+
+
+def test_compiler_boundary_config_disabled_invalid_entry_is_still_rejected():
+    """Disabled entries are validated, and the failure is contained."""
+    from config import _validate_pattern
+
+    result = _validate_pattern(
+        {"pattern": _OVERSIZED_REPETITION, "enabled": False}, 0, "patterns"
+    )
+    assert result is None
+
+
+def test_compiler_boundary_config_unexpected_compile_error_propagates(monkeypatch):
+    """An unexpected compiler exception is not swallowed as invalid input."""
+    import re
+
+    from config import _validate_pattern
+
+    monkeypatch.setattr(re, "compile", _raising(RuntimeError("programming error")))
+
+    with pytest.raises(RuntimeError):
+        _validate_pattern({"pattern": r"\becho\b"}, 0, "patterns")
