@@ -732,3 +732,58 @@ class TestEdgeCases:
         )
         assert exit_code == 1
         assert "invalid" in output.lower()
+
+
+# ---------------------------------------------------------------------------
+# Strict validation report (plan 014)
+# ---------------------------------------------------------------------------
+
+
+def test_validate_report_bad_directory_member_beside_good_file(
+    cli_module, hermes_home
+):
+    """A bad directory member fails validation while the good file survives."""
+    directory = hermes_home / "custom-dangerous-patterns"
+    good = directory / "00-good.yaml"
+    _write_yaml(good, _config([SIMPLE_BLOCK_PATTERNS[0]]))
+    bad = directory / "10-bad.yaml"
+    bad.write_text("patterns: not-a-list\n", encoding="utf-8")
+
+    output, exit_code = cli_module.cmd_validate(path=str(directory))
+
+    assert exit_code == 1
+    assert "section-invalid" in output
+    assert str(bad) in output
+    assert "Survivors: 1 block" in output
+    assert "Result: VALID" not in output
+
+
+def test_validate_report_invalid_overridden_source_entry(cli_module, hermes_home):
+    """An error in an overridden source still fails strict validation."""
+    directory = hermes_home / "custom-dangerous-patterns"
+    bad = directory / "00-bad.yaml"
+    _write_yaml(
+        bad,
+        _config(
+            [{"pattern": r"\becho\b", "description": "overridden", "enabled": 1}]
+        ),
+    )
+    _write_yaml(
+        directory / "99-custom.yaml",
+        _config(
+            [{"pattern": r"\becho\b", "description": "overridden", "enabled": False}]
+        ),
+    )
+
+    output, exit_code = cli_module.cmd_validate(path=str(directory))
+
+    assert exit_code == 1
+    assert "field-invalid" in output
+    assert str(bad) in output
+    assert "Result: VALID" not in output
+
+    # The later source still wins in the tolerant runtime view.
+    from config import inspect_config
+
+    report = inspect_config(directory)
+    assert [entry["enabled"] for entry in report.config["patterns"]] == [False]
