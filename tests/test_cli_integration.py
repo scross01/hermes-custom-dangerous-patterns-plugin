@@ -587,6 +587,90 @@ class TestDirMode:
 
 
 # ---------------------------------------------------------------------------
+# Init destination (047): real directories, reload through the normal resolver
+# ---------------------------------------------------------------------------
+
+
+class TestInitDestination:
+    """cmd_init writes where the resolver points, and nowhere else."""
+
+    @staticmethod
+    def config_module():
+        return sys.modules["hermes_plugins.config"]
+
+    @staticmethod
+    def assert_starter_policy(config: dict[str, Any]) -> None:
+        """The starter policy is present, disabled, and has no allow entries."""
+        assert [e["description"] for e in config["patterns"]] == [
+            "[TEST] Block any echo command"
+        ]
+        assert [e["description"] for e in config["deny_patterns"]] == [
+            "[TEST] Deny echo deny"
+        ]
+        assert config["allow_patterns"] == []
+        for section in ("patterns", "deny_patterns"):
+            assert all(e.get("enabled") is False for e in config[section])
+
+    def test_init_destination_reload_from_default_directory(
+        self, cli_module, hermes_home
+    ):
+        """Success is verifiable by an ordinary fresh load."""
+        output, exit_code = cli_module.cmd_init()
+        assert exit_code == 0, output
+
+        config = self.config_module().load_config(force=True, integrity_check=False)
+        self.assert_starter_policy(config)
+
+    def test_init_destination_custom_directory_reload(
+        self, cli_module, hermes_home, monkeypatch, tmp_path
+    ):
+        """A custom directory override is honored and reloaded exactly."""
+        custom = tmp_path / "team-policy"
+        monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(custom))
+
+        output, exit_code = cli_module.cmd_init()
+        assert exit_code == 0, output
+        assert (custom / "00-test.yaml").is_file()
+        assert not (hermes_home / "custom-dangerous-patterns").exists()
+
+        config = self.config_module().load_config(force=True, integrity_check=False)
+        self.assert_starter_policy(config)
+
+    def test_init_destination_combined_mode_keeps_sibling(
+        self, cli_module, hermes_home
+    ):
+        """Combined mode resolves to the directory; a forced init leaves the sibling."""
+        sibling = hermes_home / "custom-dangerous-patterns.yaml"
+        _write_yaml(sibling, _config([SIMPLE_BLOCK_PATTERNS[0]]))
+        before = sibling.read_text(encoding="utf-8")
+        (hermes_home / "custom-dangerous-patterns").mkdir()
+
+        output, exit_code = cli_module.cmd_init(force=True)
+        assert exit_code == 0, output
+        assert sibling.read_text(encoding="utf-8") == before
+
+        config = self.config_module().load_config(force=True, integrity_check=False)
+        descriptions = _pattern_descriptions(config["patterns"])
+        assert "Vultr CLI" in descriptions
+        assert "[TEST] Block any echo command" in descriptions
+
+    def test_init_destination_existing_file_preserved_with_force(
+        self, cli_module, monkeypatch, tmp_path
+    ):
+        """A file destination is refused even with force; its bytes survive."""
+        config_path = tmp_path / "policy.yaml"
+        config_path.write_text("patterns: []\n", encoding="utf-8")
+        before = config_path.read_bytes()
+        monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(config_path))
+
+        output, exit_code = cli_module.cmd_init(force=True)
+        assert exit_code == 1
+        assert str(config_path) in output
+        assert config_path.read_bytes() == before
+        assert not (tmp_path / "custom-dangerous-patterns").exists()
+
+
+# ---------------------------------------------------------------------------
 # Combined mode: both .yaml and .d/ exist
 # ---------------------------------------------------------------------------
 

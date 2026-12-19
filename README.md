@@ -60,7 +60,8 @@ Easiest — use the interactive bootstrap:
 hermes custom-dangerous-patterns init --with-examples
 ```
 
-This creates `~/.hermes/custom-dangerous-patterns/` (a directory) with:
+This creates the directory returned by the config resolver
+(`~/.hermes/custom-dangerous-patterns/` by default) with:
 - `00-test.yaml` — safe `[TEST]` patterns (all disabled)
 - All bundled example files copied individually (`01-cloud.yaml`, `02-infra.yaml`, `03-tools.yaml`, `04-package-managers.yaml`) — fully-enabled example patterns (only with `--with-examples`)
 
@@ -69,9 +70,12 @@ Without `--with-examples`, creates a minimal config directory with safe test pat
 Or create `~/.hermes/custom-dangerous-patterns/` manually — see [Configuration](#configuration).
 
 > **Note:** Directory mode is the **preferred** configuration setup.
-> The plugin also supports a single `custom-dangerous-patterns.yaml` file
-> or *combined mode* where both the directory and sibling `.yaml` file are
-> loaded and merged together.
+> The plugin also supports loading a single `custom-dangerous-patterns.yaml`
+> file or *combined mode* where both the directory and sibling `.yaml` file
+> are loaded and merged together. `init` itself only creates a directory: it
+> honors a custom directory destination, and refuses to write when the
+> resolved destination is a file, a symlink, or a missing path ending in
+> `.yaml`/`.yml`. `--force` does not override that refusal.
 
 ### Step 3: Restart Hermes
 
@@ -143,6 +147,14 @@ export HERMES_CUSTOM_PATTERNS_PATH=/path/to/config.yaml
 # Or point to a directory:
 export HERMES_CUSTOM_PATTERNS_PATH=/path/to/config-directory/
 ```
+
+`init` always targets a directory. When the resolved destination is an
+existing file, a symlink, or a missing path ending in `.yaml`/`.yml`, it exits
+with status 1 without creating anything and explains how to choose a
+directory. `--force` recreates managed starter/example files in an existing
+directory; it does not convert a file into a directory or delete arbitrary
+configuration. A custom directory name (including one ending in `.yaml`) is
+used exactly as resolved.
 
 ### Block Patterns
 
@@ -783,7 +795,9 @@ export HERMES_CUSTOM_PATTERNS_PATH=/path/to/config.yaml
 export HERMES_CUSTOM_PATTERNS_PATH=/path/to/config-directory/
 ```
 
-See [Directory Config Loading](#directory-config-loading) for details.
+`init` only creates a directory; a file destination is refused without
+writing, even with `--force`. See
+[Directory Config Loading](#directory-config-loading) for details.
 
 ## Requirements
 

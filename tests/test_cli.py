@@ -726,14 +726,35 @@ def test_cmd_test_skip_builtins(monkeypatch, cli_module, tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_cmd_init_creates_config(monkeypatch, cli_module, tmp_path):
-    """cmd_init creates a config directory and returns success."""
-    config_path = tmp_path / "custom-dangerous-patterns.yaml"
+def _patch_init_resolver(monkeypatch, path):
+    """Point cmd_init's lazy resolve_config_path import at *path*."""
     monkeypatch.setattr(
         sys.modules["hermes_plugins.config"],
         "resolve_config_path",
-        lambda: config_path,
+        lambda: path,
     )
+
+
+def _forbid_init_writers(monkeypatch, cli_module):
+    """Fail the test if init reaches any writer after a refusal."""
+    calls: list[tuple[str, tuple]] = []
+
+    def record(kind):
+        def _writer(*args, **kwargs):
+            calls.append((kind, args))
+            raise AssertionError(f"init writer {kind} must not run on refusal")
+
+        return _writer
+
+    monkeypatch.setattr(cli_module, "_write_init_yaml", record("write"))
+    monkeypatch.setattr(cli_module, "_copy_example_files", record("copy"))
+    return calls
+
+
+def test_cmd_init_creates_config(monkeypatch, cli_module, tmp_path):
+    """cmd_init creates the resolved config directory and returns success."""
+    config_path = tmp_path / "custom-dangerous-patterns"
+    _patch_init_resolver(monkeypatch, config_path)
 
     output, exit_code = cli_module.cmd_init()
     assert exit_code == 0
@@ -741,20 +762,16 @@ def test_cmd_init_creates_config(monkeypatch, cli_module, tmp_path):
     assert "Next steps:" in output
     assert "list" in output
     assert "enable --group" in output
-    # Should create the directory, not the file
-    assert (config_path.parent / "custom-dangerous-patterns").is_dir()
+    assert config_path.is_dir()
+    assert (config_path / "00-test.yaml").is_file()
 
 
 def test_cmd_init_existing_config_no_force(monkeypatch, cli_module, tmp_path):
     """cmd_init with existing config dir (no --force) returns error."""
-    config_path = tmp_path / "custom-dangerous-patterns.yaml"
     dir_path = tmp_path / "custom-dangerous-patterns"
     dir_path.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(
-        sys.modules["hermes_plugins.config"],
-        "resolve_config_path",
-        lambda: config_path,
-    )
+    _patch_init_resolver(monkeypatch, dir_path)
+    _forbid_init_writers(monkeypatch, cli_module)
 
     output, exit_code = cli_module.cmd_init()
     assert exit_code == 1
@@ -763,38 +780,200 @@ def test_cmd_init_existing_config_no_force(monkeypatch, cli_module, tmp_path):
 
 
 def test_cmd_init_force_overwrites(monkeypatch, cli_module, tmp_path):
-    """cmd_init --force overwrites existing config dir."""
-    config_path = tmp_path / "custom-dangerous-patterns.yaml"
+    """cmd_init --force recreates managed files without deleting user files."""
     dir_path = tmp_path / "custom-dangerous-patterns"
     dir_path.mkdir(parents=True, exist_ok=True)
     (dir_path / "old.yaml").write_text("patterns: []")
-    monkeypatch.setattr(
-        sys.modules["hermes_plugins.config"],
-        "resolve_config_path",
-        lambda: config_path,
-    )
+    _patch_init_resolver(monkeypatch, dir_path)
 
     output, exit_code = cli_module.cmd_init(force=True)
     assert exit_code == 0
     assert "Created:" in output
-    # Should create the directory with 00-test.yaml
     assert (dir_path / "00-test.yaml").is_file()
+    # --force recreates managed files; it does not erase arbitrary policy.
+    assert (dir_path / "old.yaml").is_file()
 
 
 def test_cmd_init_with_examples(monkeypatch, cli_module, tmp_path):
     """cmd_init --with-examples creates config directory with example patterns."""
-    config_path = tmp_path / "custom-dangerous-patterns.yaml"
-    monkeypatch.setattr(
-        sys.modules["hermes_plugins.config"],
-        "resolve_config_path",
-        lambda: config_path,
-    )
+    dir_path = tmp_path / "custom-dangerous-patterns"
+    _patch_init_resolver(monkeypatch, dir_path)
 
     output, exit_code = cli_module.cmd_init(with_examples=True)
     assert exit_code == 0
     assert "Created:" in output
-    dir_path = tmp_path / "custom-dangerous-patterns"
     assert (dir_path / "00-test.yaml").is_file()
+
+
+# --- 047: init destination contracts -----------------------------------------
+
+
+def test_init_destination_missing_default_directory(monkeypatch, cli_module, tmp_path):
+    """A missing default directory is created in place."""
+    dir_path = tmp_path / ".hermes" / "custom-dangerous-patterns"
+    _patch_init_resolver(monkeypatch, dir_path)
+
+    _, exit_code = cli_module.cmd_init()
+    assert exit_code == 0
+    assert (dir_path / "00-test.yaml").is_file()
+
+
+def test_init_destination_custom_directory(monkeypatch, cli_module, tmp_path):
+    """A custom directory destination is honored exactly, with no sibling."""
+    dir_path = tmp_path / "team-policy"
+    _patch_init_resolver(monkeypatch, dir_path)
+
+    _, exit_code = cli_module.cmd_init()
+    assert exit_code == 0
+    assert (dir_path / "00-test.yaml").is_file()
+    assert not (tmp_path / "custom-dangerous-patterns").exists()
+
+
+def test_init_destination_missing_yaml_path_refused(
+    monkeypatch, cli_module, tmp_path
+):
+    """A missing YAML-shaped destination is refused before mkdir."""
+    config_path = tmp_path / "policy.yaml"
+    _patch_init_resolver(monkeypatch, config_path)
+    _forbid_init_writers(monkeypatch, cli_module)
+
+    output, exit_code = cli_module.cmd_init()
+    assert exit_code == 1
+    assert str(config_path) in output
+    assert "directory" in output.lower()
+    assert not config_path.exists()
+    assert not (tmp_path / "custom-dangerous-patterns").exists()
+
+
+def test_init_destination_existing_file_refused(
+    monkeypatch, cli_module, tmp_path
+):
+    """An existing file destination is refused with its bytes untouched."""
+    config_path = tmp_path / "policy.yaml"
+    config_path.write_text("patterns: []\n", encoding="utf-8")
+    before = config_path.read_bytes()
+    _patch_init_resolver(monkeypatch, config_path)
+    _forbid_init_writers(monkeypatch, cli_module)
+
+    output, exit_code = cli_module.cmd_init()
+    assert exit_code == 1
+    assert str(config_path) in output
+    assert config_path.read_bytes() == before
+    assert not (tmp_path / "custom-dangerous-patterns").exists()
+
+
+def test_init_destination_existing_file_refused_even_with_force(
+    monkeypatch, cli_module, tmp_path
+):
+    """--force does not bypass the file-destination refusal."""
+    config_path = tmp_path / "policy.yaml"
+    config_path.write_text("patterns: []\n", encoding="utf-8")
+    before = config_path.read_bytes()
+    _patch_init_resolver(monkeypatch, config_path)
+    _forbid_init_writers(monkeypatch, cli_module)
+
+    _, exit_code = cli_module.cmd_init(force=True)
+    assert exit_code == 1
+    assert config_path.read_bytes() == before
+    assert not (tmp_path / "custom-dangerous-patterns").exists()
+
+
+def test_init_destination_directory_with_yaml_name(
+    monkeypatch, cli_module, tmp_path
+):
+    """An existing directory wins over suffix-based inference."""
+    dir_path = tmp_path / "policy.yaml"
+    dir_path.mkdir()
+    _patch_init_resolver(monkeypatch, dir_path)
+
+    _, exit_code = cli_module.cmd_init(force=True)
+    assert exit_code == 0
+    assert (dir_path / "00-test.yaml").is_file()
+
+
+def test_init_destination_symlink_refused(monkeypatch, cli_module, tmp_path):
+    """A symlink destination is refused and its target is untouched."""
+    target = tmp_path / "real-policy"
+    target.mkdir()
+    link = tmp_path / "policy"
+    link.symlink_to(target, target_is_directory=True)
+    _patch_init_resolver(monkeypatch, link)
+    _forbid_init_writers(monkeypatch, cli_module)
+
+    output, exit_code = cli_module.cmd_init()
+    assert exit_code == 1
+    assert "symbolic link" in output
+    assert not (target / "00-test.yaml").exists()
+    assert link.is_symlink()
+
+
+def test_init_destination_combined_mode_keeps_sibling(
+    monkeypatch, cli_module, tmp_path
+):
+    """Combined mode resolves to the directory; the sibling file is untouched."""
+    hermes = tmp_path / ".hermes"
+    hermes.mkdir()
+    sibling = hermes / "custom-dangerous-patterns.yaml"
+    sibling.write_text("patterns: []\n", encoding="utf-8")
+    before = sibling.read_bytes()
+    dir_path = hermes / "custom-dangerous-patterns"
+    dir_path.mkdir()
+    _patch_init_resolver(monkeypatch, dir_path)
+
+    _, exit_code = cli_module.cmd_init(force=True)
+    assert exit_code == 0
+    assert (dir_path / "00-test.yaml").is_file()
+    assert sibling.read_bytes() == before
+
+
+def test_init_destination_writer_failure_not_success(
+    monkeypatch, cli_module, tmp_path
+):
+    """A writer failure returns status 1 and never announces success."""
+    dir_path = tmp_path / "policy"
+    _patch_init_resolver(monkeypatch, dir_path)
+
+    def boom(*args, **kwargs):
+        raise OSError("disk full (simulated)")
+
+    monkeypatch.setattr(cli_module, "_write_init_yaml", boom)
+
+    output, exit_code = cli_module.cmd_init()
+    assert exit_code == 1
+    assert "Created:" not in output
+    assert "disk full (simulated)" in output
+
+
+def test_init_destination_mkdir_failure_reports_error(
+    monkeypatch, cli_module, tmp_path
+):
+    """A destination below a regular file reports failure instead of raising."""
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory\n", encoding="utf-8")
+    dir_path = blocker / "policy"
+    _patch_init_resolver(monkeypatch, dir_path)
+
+    output, exit_code = cli_module.cmd_init()
+    assert exit_code == 1
+    assert "Created:" not in output
+    assert str(dir_path) in output
+
+
+def test_init_destination_parser_dispatch(
+    monkeypatch, cli_module, tmp_path, capsys
+):
+    """The parser adapter reports the refusal status and final output."""
+    config_path = tmp_path / "policy.yaml"
+    config_path.write_text("patterns: []\n", encoding="utf-8")
+    _patch_init_resolver(monkeypatch, config_path)
+    args = argparse.Namespace(with_examples=False, force=False)
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli_module._handle_init(args)
+
+    assert excinfo.value.code == 1
+    captured = capsys.readouterr()
+    assert str(config_path) in captured.out + captured.err
 
 
 # ---------------------------------------------------------------------------
