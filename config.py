@@ -280,19 +280,71 @@ def _load_single_yaml(path: Path) -> dict[str, Any] | None:
     return raw
 
 
+def _sibling_config_file(path: Path) -> Path:
+    """Return the combined-mode sibling ``.yaml`` file for a config path."""
+    return path.parent / (path.stem + ".yaml")
+
+
+def _config_source_files(
+    path: Path,
+    exclude_filename: str | None = None,
+) -> list[Path]:
+    """Enumerate configuration sources in effective precedence order.
+
+    A single file is its own only source. A directory contributes the
+    combined-mode sibling ``<stem>.yaml`` first, then every other ``*.yaml``
+    file sorted by name, and finally the reserved CLI override file
+    (``99-custom.yaml``) last: the reserved file must win even when another
+    member sorts after it lexically. *exclude_filename* drops that basename
+    from the result (used to inspect the user baseline without CLI deltas).
+
+    Missing paths yield no sources; enumeration is never recursive.
+    """
+    path = Path(path)
+    if path.is_file():
+        return [] if path.name == exclude_filename else [path]
+    if not path.is_dir():
+        return []
+
+    sources: list[Path] = []
+    sibling = _sibling_config_file(path)
+    if sibling.is_file() and sibling.name != exclude_filename:
+        sources.append(sibling)
+
+    reserved = path / _CLI_WRITE_FILENAME
+    for candidate in sorted(path.glob("*.yaml")):
+        if not candidate.is_file():
+            continue
+        if candidate == reserved or candidate.name == exclude_filename:
+            continue
+        sources.append(candidate)
+    if reserved.is_file() and reserved.name != exclude_filename:
+        sources.append(reserved)
+    return sources
+
+
 def inspect_config(path: Path | None = None) -> ConfigInspection:
     """Inspect every configuration source for *path* without writing anything.
 
-    Directory mode merges the sibling ``.yaml`` file first, then the
-    directory's ``*.yaml`` files in alphabetical order, exactly like the
-    historical loader. Each source is validated before any identity lookup:
-    malformed sections and entries are skipped with a diagnostic instead of
-    aborting the whole load, and valid neighbors keep their source order.
+    Directory mode uses :func:`_config_source_files`: the combined-mode
+    sibling ``.yaml`` file first, then the directory's remaining ``*.yaml``
+    files sorted by name, with the reserved CLI override file last. Each
+    source is validated before any identity lookup: malformed sections and
+    entries are skipped with a diagnostic instead of aborting the whole
+    load, and valid neighbors keep their source order.
 
     ``raw`` keeps the loader's compatibility shape (None when nothing could
     be loaded), while ``config`` always contains the validated survivors and
     ``complete`` says whether every source was read and accepted.
     """
+    return _inspect_config(path)
+
+
+def _inspect_config(
+    path: Path | None = None,
+    exclude_filename: str | None = None,
+) -> ConfigInspection:
+    """Implement :func:`inspect_config`, optionally excluding one source name."""
     if path is None:
         path = _resolve_config_path()
     path = Path(path)
@@ -303,12 +355,9 @@ def inspect_config(path: Path | None = None) -> ConfigInspection:
         directory_mode = True
         # Combined mode: the sibling .yaml file is the baseline and directory
         # files merge on top (later files win through dedup).
-        sibling_file = path.parent / (path.stem + ".yaml")
-        yaml_files = sorted(path.glob("*.yaml"))
-        sources: list[Path] = []
-        if sibling_file.is_file():
-            sources.append(sibling_file)
-        sources.extend(yaml_files)
+        sibling_file = _sibling_config_file(path)
+        sources = _config_source_files(path, exclude_filename)
+        yaml_files = [source for source in sources if source.parent == path]
         if not sources:
             logger.debug(
                 "custom-dangerous-patterns: no *.yaml files in directory %s",
@@ -317,7 +366,7 @@ def inspect_config(path: Path | None = None) -> ConfigInspection:
             return ConfigInspection(_empty_config(), None, diagnostics, True)
     elif path.is_file():
         directory_mode = False
-        sources = [path]
+        sources = _config_source_files(path, exclude_filename)
     else:
         logger.debug("custom-dangerous-patterns: config not found at %s", path)
         _add_diagnostic(
@@ -405,7 +454,7 @@ def inspect_config(path: Path | None = None) -> ConfigInspection:
         raw_out: dict[str, Any] | None = merged
         if merged:
             source_desc = f"{len(yaml_files)} files in {path}"
-            if sibling_file.is_file():
+            if sibling_file in sources:
                 source_desc += f" + {sibling_file.name}"
             logger.info(
                 "custom-dangerous-patterns: loaded config from %s",
@@ -780,11 +829,12 @@ def _validate_config(
 _CLI_WRITE_FILENAME = "99-custom.yaml"
 """Filename used in directory mode for all CLI write operations.
 
-Sorts last alphabetically so it has highest merge precedence. When
-config is a directory, CLI commands (add, remove, enable, disable)
-write only the delta (changed entries) to this file — user-created
-files are never touched and the full merged config is never written
-here, avoiding pattern duplication on reload.
+Enumerated last (see :func:`_config_source_files`) so it has the highest
+merge precedence regardless of other filenames. When config is a
+directory, CLI commands (add, remove, enable, disable) write only the
+delta (changed entries) to this file — user-created files are never
+touched and the full merged config is never written here, avoiding
+pattern duplication on reload.
 """
 
 
@@ -833,6 +883,49 @@ def _normalize_cli_source(
     return normalized
 
 
+def _read_cli_source(
+    target: Path,
+) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]:
+    """Read and normalize the reserved CLI override document.
+
+    Returns the raw mapping (unknown metadata keys survive a rewrite) and the
+    validated per-section entries used for identity comparisons.
+
+    Raises:
+        OSError: when the file cannot be read or is not a usable mapping.
+            Dropping malformed content silently would erase operator data on
+            the next write.
+    """
+    existing_cli: dict[str, Any] = {}
+    existing_cli_normalized: dict[str, list[dict[str, Any]]] = _empty_config()
+    if not target.is_file():
+        return existing_cli, existing_cli_normalized
+
+    try:
+        existing_text = target.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise OSError(f"cannot read {target}: {exc}") from exc
+    if not existing_text.strip():
+        return existing_cli, existing_cli_normalized
+
+    from ruamel.yaml import YAML
+
+    try:
+        loaded = YAML(typ="safe").load(existing_text)
+    except Exception as exc:
+        raise OSError(
+            f"refusing to rewrite {target}: existing file is not valid YAML"
+        ) from exc
+    if loaded is None:
+        # A comment-only or null document carries no entries.
+        loaded = {}
+    if not isinstance(loaded, dict):
+        raise OSError(
+            f"refusing to rewrite {target}: existing file is not a YAML mapping"
+        )
+    return loaded, _normalize_cli_source(loaded, target)
+
+
 def save_config(config_dict: dict[str, Any], path: Path | None = None) -> Path:
     """Serialize the config dict back to YAML and write to disk.
 
@@ -853,9 +946,10 @@ def save_config(config_dict: dict[str, Any], path: Path | None = None) -> Path:
 
     Raises:
         ImportError: If ruamel.yaml is not installed.
-        OSError: If the existing CLI file cannot be read or normalized, or
-            if the file cannot be written. A malformed ``99-custom.yaml`` is
-            refused rather than silently discarded.
+        OSError: If a configuration source cannot be inspected completely,
+            if the existing CLI file cannot be read or normalized, or if the
+            file cannot be written. A malformed source or ``99-custom.yaml``
+            is refused rather than silently discarded.
     """
     if path is None:
         path = _resolve_config_path()
@@ -864,75 +958,28 @@ def save_config(config_dict: dict[str, Any], path: Path | None = None) -> Path:
     if path.is_dir():
         target = path / _CLI_WRITE_FILENAME
 
-        # Load user baseline: directory files (excluding 99-custom.yaml)
-        user_config = _load_yaml_excluding(path, _CLI_WRITE_FILENAME)
+        # Read and normalize the reserved CLI document first: it is the last
+        # source of the effective baseline and the document the delta is
+        # overlaid on.
+        existing_cli, existing_cli_normalized = _read_cli_source(target)
 
-        # Combined mode: also include the sibling .yaml file in the baseline
-        sibling_file = path.parent / (path.stem + ".yaml")
-        if sibling_file.is_file():
-            sibling = _load_single_yaml(sibling_file)
-            if sibling:
-                if user_config is None:
-                    user_config = dict(sibling)
-                else:
-                    for key, val in sibling.items():
-                        if (
-                            key in user_config
-                            and isinstance(user_config[key], list)
-                            and isinstance(val, list)
-                        ):
-                            user_config[key].extend(val)
-                        else:
-                            user_config[key] = val
-                    for key in ("patterns", "allow_patterns", "deny_patterns"):
-                        user_config.setdefault(key, [])
-
-        # Load and normalize the existing 99-custom.yaml. It is included in
-        # the user baseline (so patterns previously written via CLI aren't
-        # detected as "new" by delta computation) AND preserved in the output.
-        # Normalizing first means glob-only hand-written entries get the same
-        # effective-regex identity as validated source entries and always have
-        # the ``pattern`` field serialization requires.
-        existing_cli: dict[str, Any] = {}
-        existing_cli_normalized: dict[str, list[dict[str, Any]]] = _empty_config()
-        if target.is_file():
-            try:
-                existing_text = target.read_text(encoding="utf-8")
-            except (OSError, UnicodeError) as exc:
-                raise OSError(f"cannot read {target}: {exc}") from exc
-            if existing_text.strip():
-                from ruamel.yaml import YAML
-
-                try:
-                    loaded = YAML(typ="safe").load(existing_text)
-                except Exception as exc:
-                    raise OSError(
-                        f"refusing to rewrite {target}: "
-                        "existing file is not valid YAML"
-                    ) from exc
-                if loaded is None:
-                    # A comment-only or null document carries no entries.
-                    loaded = {}
-                if not isinstance(loaded, dict):
-                    raise OSError(
-                        f"refusing to rewrite {target}: "
-                        "existing file is not a YAML mapping"
-                    )
-                existing_cli = loaded
-                existing_cli_normalized = _normalize_cli_source(loaded, target)
-
-        user_validated = (
-            _validate_config(user_config)
-            if user_config
-            else _empty_config()
-        )
-        # Existing CLI entries are the last source in merge order, so they win
-        # duplicate identities in the baseline. Dedup after extending keeps
-        # comparison consistent with directory loading.
+        # The baseline is the effective configuration exactly as loading sees
+        # it, with the reserved CLI file already accounted for above. Reusing
+        # the loader's pipeline keeps unchanged source winners from being
+        # frozen into the CLI file as unnecessary overrides. An incomplete
+        # inspection means some source content was rejected: refuse instead of
+        # erasing it from the rewritten baseline.
+        inspection = _inspect_config(path, exclude_filename=_CLI_WRITE_FILENAME)
+        if not inspection.complete:
+            raise OSError(
+                f"refusing to rewrite {target}: configuration inspection is "
+                "incomplete"
+            )
+        baseline = inspection.config
         for section in _KNOWN_SECTIONS:
-            user_validated[section].extend(existing_cli_normalized[section])
-            user_validated[section] = _dedup_entries(user_validated[section])
-        delta = _compute_delta(user_validated, config_dict)
+            baseline[section].extend(existing_cli_normalized[section])
+            baseline[section] = _dedup_entries(baseline[section])
+        delta = _compute_delta(baseline, config_dict)
 
         # Build output: start with the existing 99-custom.yaml mapping, overlay
         # delta on top (delta replaces matching entries by effective-regex
@@ -995,19 +1042,17 @@ def save_config(config_dict: dict[str, Any], path: Path | None = None) -> Path:
 
 
 def _load_yaml_excluding(directory: Path, exclude_filename: str) -> dict[str, Any] | None:
-    """Load all *.yaml files in a directory except the excluded one.
+    """Load every config source for *directory* except the excluded one.
 
-    Merges using the same extend/override semantics as _load_yaml.
-    Used by save_config to compute the baseline of user-created files.
+    Uses the same source order as loading (:func:`_config_source_files`) and
+    the same extend/override merge semantics as :func:`_load_yaml`.
     """
-    yaml_files = sorted(
-        [f for f in directory.glob("*.yaml") if f.name != exclude_filename]
-    )
-    if not yaml_files:
+    sources = _config_source_files(directory, exclude_filename)
+    if not sources:
         return None
 
     merged: dict[str, Any] = {}
-    for yf in yaml_files:
+    for yf in sources:
         single = _load_single_yaml(yf)
         if single:
             for key, val in single.items():
@@ -1566,19 +1611,11 @@ def _check_config_integrity(
 
 
 def _load_raw_config_text(config_path: Path) -> str:
-    if config_path.is_file():
-        return config_path.read_text(encoding="utf-8")
-
-    if config_path.is_dir():
-        parts: list[str] = []
-        sibling = config_path.parent / (config_path.stem + ".yaml")
-        if sibling.is_file():
-            parts.append(sibling.read_text(encoding="utf-8"))
-        for yf in sorted(config_path.glob("*.yaml")):
-            parts.append(yf.read_text(encoding="utf-8"))
-        return "\n".join(parts)
-
-    return ""
+    """Return the raw text of every source in effective precedence order."""
+    sources = _config_source_files(config_path)
+    if not sources:
+        return ""
+    return "\n".join(source.read_text(encoding="utf-8") for source in sources)
 
 
 def allow_pattern_retirement_notice(config: dict[str, Any], config_path: Path) -> str | None:
