@@ -1,5 +1,21 @@
 # Change Log
 
+## Unreleased
+
+**Breaking.** The config directory is now the only supported configuration
+model. A legacy `~/.hermes/custom-dangerous-patterns.yaml` (or a YAML-shaped
+`HERMES_CUSTOM_PATTERNS_PATH`) is migrated on first run into `00-legacy.yaml`
+inside the directory; the original is kept as a `.migrated` backup. Single-file
+writes and combined mode are removed. Duplicate entries with the same pattern
+identity collapse under directory deduplication. If migration cannot complete,
+the legacy file remains readable as a fallback and CLI writes go to
+`99-custom.yaml` without modifying it.
+
+- Configuration writes are atomic, preserve comments and unknown metadata in
+  `99-custom.yaml`, and report persistence failures instead of claiming success.
+- `remove` no longer rewrites source files: it writes a disabled delta, and a
+  failed write returns an error instead of a false success.
+
 ## 0.5.2
 
 - Show the matched command in the approval message so chat approval cards display what is being approved instead of only the pattern description. #6

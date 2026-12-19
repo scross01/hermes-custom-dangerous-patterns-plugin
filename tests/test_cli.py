@@ -907,10 +907,10 @@ def test_init_destination_symlink_refused(monkeypatch, cli_module, tmp_path):
     assert link.is_symlink()
 
 
-def test_init_destination_combined_mode_keeps_sibling(
+def test_legacy_migration_init_refuses_unmigrated_sibling(
     monkeypatch, cli_module, tmp_path
 ):
-    """Combined mode resolves to the directory; the sibling file is untouched."""
+    """An un-migrated sibling is refused before init changes combined policy."""
     hermes = tmp_path / ".hermes"
     hermes.mkdir()
     sibling = hermes / "custom-dangerous-patterns.yaml"
@@ -919,10 +919,12 @@ def test_init_destination_combined_mode_keeps_sibling(
     dir_path = hermes / "custom-dangerous-patterns"
     dir_path.mkdir()
     _patch_init_resolver(monkeypatch, dir_path)
+    _forbid_init_writers(monkeypatch, cli_module)
 
-    _, exit_code = cli_module.cmd_init(force=True)
-    assert exit_code == 0
-    assert (dir_path / "00-test.yaml").is_file()
+    output, exit_code = cli_module.cmd_init(force=True)
+    assert exit_code == 1
+    assert str(sibling) in output
+    assert not (dir_path / "00-test.yaml").exists()
     assert sibling.read_bytes() == before
 
 
@@ -2261,6 +2263,24 @@ def test_atomic_persistence_init_failure_preserves_existing(
     assert "Created:" not in output
     assert "replace failed (simulated)" in output
     assert target.read_text(encoding="utf-8") == "old\n"
+
+
+def test_legacy_migration_remove_fallback_refuses_and_preserves(
+    monkeypatch, cli_module, tmp_path
+):
+    legacy = tmp_path / "cfg"
+    legacy.write_text(
+        "patterns:\n  - pattern: '\\becho\\b'\n    description: Echo\n",
+        encoding="utf-8",
+    )
+    before = legacy.read_bytes()
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(legacy))
+
+    output, exit_code = cli_module.cmd_remove(target="1", force=True)
+
+    assert exit_code == 1
+    assert "Failed to remove pattern" in output
+    assert legacy.read_bytes() == before
 
 
 def test_atomic_persistence_init_writers_use_primitive(

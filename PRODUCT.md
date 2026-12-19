@@ -20,7 +20,7 @@ The product mechanism a neighboring approach could not truthfully copy: it **esc
 
 ## Operating Context
 
-- Config lives at `~/.hermes/custom-dangerous-patterns/` (directory, preferred) or `~/.hermes/custom-dangerous-patterns.yaml` (single file); env override `HERMES_CUSTOM_PATTERNS_PATH`.
+- Config lives at `~/.hermes/custom-dangerous-patterns/` (the only supported model); env override `HERMES_CUSTOM_PATTERNS_PATH`. A legacy single file is migrated on first run and kept as a read-only fallback if migration fails.
 - Directory mode merges all `*.yaml` files alphabetically; write commands delta to `99-custom.yaml` without touching user files.
 - CLI surface: `hermes custom-dangerous-patterns <verb>` (list, test, init, enable, disable, validate, info, logs, add, remove).
 - Patterns are matched against Hermes's `_command_detection_variants` (not raw text), so obfuscation (`rm \-rf`, `${IFS}`, line continuations) is caught.

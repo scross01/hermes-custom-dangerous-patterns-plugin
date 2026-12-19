@@ -1,10 +1,13 @@
 """Configuration loading for custom-dangerous-patterns plugin.
 
-Loads ~/.hermes/custom-dangerous-patterns.yaml, validates the schema,
-and returns a structured config dict. Caches the result per-process so
-repeated reads during pattern injection are free.
+Loads the policy directory ~/.hermes/custom-dangerous-patterns/, validates
+the schema, and returns a structured config dict. Caches the result
+per-process so repeated reads during pattern injection are free.
 
-Config path can be overridden via HERMES_CUSTOM_PATTERNS_PATH env var.
+A legacy single YAML file is migrated into the directory on first resolution
+(see _migrate_legacy_source); if migration fails it remains a read-only
+fallback. The config path can be overridden via the
+HERMES_CUSTOM_PATTERNS_PATH env var.
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ import logging
 import os
 import stat
 import tempfile
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -30,8 +34,15 @@ _DEFAULT_CONFIG_FILENAME = "custom-dangerous-patterns.yaml"
 _HASH_FILENAME = ".custom-patterns-hash"
 _ENV_OVERRIDE = "HERMES_CUSTOM_PATTERNS_PATH"
 
+# Reserved migration output. Enumerated first so migrated entries keep the
+# baseline precedence the legacy sibling had in combined mode.
+_MIGRATED_FILENAME = "00-legacy.yaml"
+_MIGRATION_MARKER_PREFIX = "# custom-dangerous-patterns: migrated from "
+
 # Module-level cache — loaded once per process, never stale within a run.
 _config_cache: dict[str, Any] | None = None
+# One-shot resolution result: migration is attempted at most once per process.
+_migration_result: Path | None = None
 
 _KNOWN_SECTIONS = ("patterns", "allow_patterns", "deny_patterns")
 
@@ -81,22 +92,23 @@ class ConfigInspection:
 # ---------------------------------------------------------------------------
 
 
-def _resolve_config_path() -> Path:
-    """Return the path to the user's custom patterns config file.
+def _resolve_config_path_plain() -> Path:
+    """Return the config path before legacy migration.
 
-    Resolution order:
-      1. HERMES_CUSTOM_PATTERNS_PATH env var
-      2. ~/.hermes/custom-dangerous-patterns.yaml (single file)
-      3. ~/.hermes/custom-dangerous-patterns/ (directory of YAML files)
-
-    When both the single file and the directory exist (combined mode),
-    the directory is returned so that CLI write operations (add, remove,
-    enable, disable) go to ``99-custom.yaml`` inside the directory.
-    Loading merges both locations — see :func:`_load_yaml`.
+    An env override that names a file is returned as-is so migration can
+    normalize it. A missing YAML-shaped path already means its suffixless
+    directory.
     """
     env_path = os.environ.get(_ENV_OVERRIDE, "").strip()
     if env_path:
-        return Path(env_path).expanduser()
+        candidate = Path(env_path).expanduser()
+        if candidate.is_dir():
+            return candidate
+        if candidate.is_file() or candidate.is_symlink():
+            return candidate
+        if candidate.suffix.lower() in (".yaml", ".yml"):
+            return candidate.with_suffix("")
+        return candidate
 
     try:
         from hermes_constants import get_hermes_home
@@ -105,19 +117,240 @@ def _resolve_config_path() -> Path:
         hermes_home = Path.home() / ".hermes"
 
     single_file = hermes_home / _DEFAULT_CONFIG_FILENAME
-    dir_path = hermes_home / "custom-dangerous-patterns"
-
-    # Combined mode: both exist — prefer dir for writes; loading merges both
-    if single_file.is_file() and dir_path.is_dir():
-        return dir_path
-
-    if single_file.is_file():
+    if single_file.is_file() or single_file.is_symlink():
         return single_file
+    return hermes_home / "custom-dangerous-patterns"
 
-    if dir_path.is_dir():
-        return dir_path
 
-    return dir_path  # return default even if missing (will log warning)
+def _migration_marker(source: Path) -> str:
+    """Return the ownership marker for a migrated file."""
+    return f"{_MIGRATION_MARKER_PREFIX}{source}\n"
+
+
+def _with_migration_marker(source_text: str, source: Path) -> str:
+    """Prepend the marker after any leading YAML directives."""
+    lines = source_text.splitlines(keepends=True)
+    insert_at = 0
+    while insert_at < len(lines) and lines[insert_at].startswith("%"):
+        insert_at += 1
+    return (
+        "".join(lines[:insert_at])
+        + _migration_marker(source)
+        + "".join(lines[insert_at:])
+    )
+
+
+def legacy_config_source(path: Path) -> Path | None:
+    """Return the un-migrated single-file source for *path*, if any.
+
+    For a directory this is the combined-mode sibling; for a file it is the
+    file itself. ``init`` uses this to refuse before creating a directory
+    that would change combined policy.
+    """
+    path = Path(path)
+    if path.is_dir():
+        sibling = _sibling_config_file(path)
+        if sibling != path and (sibling.is_file() or sibling.is_symlink()):
+            return sibling
+        return None
+    if path.is_file() or path.is_symlink():
+        return path
+    return None
+
+
+def _policy_signature(policy: dict[str, Any]) -> dict[str, list[str]]:
+    """Return a comparable multiset signature for each known section."""
+    return {
+        section: sorted(
+            json.dumps(_normalized_for_compare(entry), sort_keys=True, default=str)
+            for entry in policy.get(section, [])
+        )
+        for section in _KNOWN_SECTIONS
+    }
+
+
+def _entry_signatures(policy: dict[str, Any]) -> list[tuple[str, str]]:
+    """Return one ``(section, normalized entry)`` signature per entry."""
+    return [
+        (
+            section,
+            json.dumps(
+                _normalized_for_compare(entry), sort_keys=True, default=str
+            ),
+        )
+        for section in _KNOWN_SECTIONS
+        for entry in policy.get(section, [])
+    ]
+
+
+def _log_collapsed_duplicates(policy: dict[str, Any]) -> None:
+    """Report identities that directory dedup will collapse after migration."""
+    collapsed = 0
+    for section in _KNOWN_SECTIONS:
+        identities = [_pattern_key(entry) for entry in policy.get(section, [])]
+        collapsed += len(identities) - len(set(identities))
+    if collapsed:
+        logger.warning(
+            "custom-dangerous-patterns: migration collapses %d duplicate "
+            "pattern(s); directory loading keeps the last occurrence",
+            collapsed,
+        )
+
+
+def _migration_target_state(target: Path, source: Path) -> str:
+    """Classify the reserved migration target as absent or already complete."""
+    if not target.exists():
+        return "absent"
+    if target.is_symlink() or not target.is_file():
+        raise OSError(f"refusing to migrate into {target}: not a regular file")
+
+    text = target.read_text(encoding="utf-8")
+    # The marker follows any leading YAML directive lines, so check the head
+    # rather than requiring it at byte zero.
+    head = "".join(text.splitlines(keepends=True)[:3])
+    if _migration_marker(source) not in head:
+        raise OSError(
+            f"refusing to migrate into {target}: it already exists and was "
+            "not written by this migration"
+        )
+
+    source_inspection = _inspect_config(source)
+    target_inspection = _inspect_config(target)
+    if not source_inspection.complete or not target_inspection.complete:
+        raise OSError(
+            f"refusing to migrate into {target}: cannot verify its contents"
+        )
+
+    available = Counter(_entry_signatures(target_inspection.config))
+    required = Counter(_entry_signatures(source_inspection.config))
+    if any(available[key] < count for key, count in required.items()):
+        raise OSError(
+            f"refusing to migrate into {target}: it is missing entries from "
+            f"{source}; review it manually"
+        )
+    return "complete"
+
+
+def _rename_legacy_source(source: Path) -> None:
+    """Move *source* to the first free non-YAML backup name."""
+    backup = source.with_name(source.name + ".migrated")
+    counter = 1
+    while backup.exists() or backup.is_symlink():
+        backup = source.with_name(f"{source.name}.migrated.{counter}")
+        counter += 1
+    source.rename(backup)
+    logger.info(
+        "custom-dangerous-patterns: migrated %s to backup %s", source, backup
+    )
+
+
+def _migrate_legacy_source(candidate: Path) -> Path:
+    """Migrate the legacy single file for *candidate* into its directory.
+
+    Returns the effective directory on success or when there is nothing to
+    migrate. Raises OSError when migration is impossible; the caller keeps a
+    read-only fallback so policy is never silently lost.
+    """
+    source = legacy_config_source(candidate)
+    if source is None:
+        return candidate
+
+    if source.is_symlink():
+        raise OSError(f"refusing to migrate symlink {source}")
+    if not source.is_file():
+        raise OSError(f"refusing to migrate non-file {source}")
+    if source.suffix.lower() not in (".yaml", ".yml"):
+        raise OSError(
+            f"cannot migrate {source}: only .yaml/.yml single-file configs "
+            "are supported; point HERMES_CUSTOM_PATTERNS_PATH at a directory"
+        )
+
+    target_dir = source.with_suffix("")
+    if target_dir.exists() and not target_dir.is_dir():
+        raise OSError(f"cannot migrate {source}: {target_dir} is not a directory")
+    if target_dir.is_symlink():
+        raise OSError(f"refusing to migrate into symlink directory {target_dir}")
+
+    source_text = source.read_bytes().decode("utf-8")
+    if not source_text.strip():
+        target_dir.mkdir(parents=True, exist_ok=True)
+        _rename_legacy_source(source)
+        return target_dir
+
+    source_inspection = _inspect_config(source)
+    if not source_inspection.complete:
+        raise OSError(
+            f"refusing to migrate {source}: it contains configuration errors"
+        )
+
+    created_dir = not target_dir.exists()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / _MIGRATED_FILENAME
+    try:
+        state = _migration_target_state(target, source)
+        # This image still contains the sibling, so it is the policy the
+        # operator had before migration.
+        before = _inspect_config(target_dir)
+        if state == "absent":
+            _atomic_write_text(target, _with_migration_marker(source_text, source))
+        # exclude_filename is the existing 021 mechanism. A directory file
+        # sharing the legacy basename would also be excluded; that collision
+        # is not a supported layout.
+        after = _inspect_config(target_dir, exclude_filename=source.name)
+        if _policy_signature(before.config) != _policy_signature(after.config):
+            if state == "absent":
+                target.unlink(missing_ok=True)
+            raise OSError(
+                "migrated policy would differ from the current effective "
+                "policy; source kept in place"
+            )
+    except BaseException:
+        if created_dir:
+            try:
+                target_dir.rmdir()
+            except OSError:
+                pass
+        raise
+
+    _log_collapsed_duplicates(source_inspection.config)
+    _rename_legacy_source(source)
+    return target_dir
+
+
+def _resolve_config_path() -> Path:
+    """Return the effective config directory, migrating a legacy file once.
+
+    Resolution order:
+      1. HERMES_CUSTOM_PATTERNS_PATH (normalized to a directory)
+      2. ~/.hermes/custom-dangerous-patterns/ (directory)
+      3. ~/.hermes/custom-dangerous-patterns.yaml (legacy source, migrated)
+
+    Migration is attempted at most once per process. If it fails, the legacy
+    source stays readable as a documented fallback and the failure is logged;
+    resolution never raises out of startup.
+    """
+    global _migration_result
+    if _migration_result is not None:
+        return _migration_result
+
+    candidate = _resolve_config_path_plain()
+    try:
+        result = _migrate_legacy_source(candidate)
+    except Exception as exc:
+        logger.critical(
+            "custom-dangerous-patterns: could not migrate legacy config %s: %s. "
+            "Continuing with a read-only legacy fallback.",
+            candidate,
+            exc,
+        )
+        if candidate.suffix.lower() in (".yaml", ".yml") and not candidate.is_dir():
+            target = candidate.with_suffix("")
+            result = target if target.is_dir() else candidate
+        else:
+            result = candidate
+
+    _migration_result = result
+    return result
 
 
 def resolve_config_path() -> Path:
@@ -131,12 +364,15 @@ def resolve_config_path() -> Path:
 def get_config_path_display() -> str:
     """Return a human-readable description of the config path.
 
-    Includes whether the config is a single file or directory.
+    The supported model is a directory. A regular file is shown as the
+    read-only legacy fallback used while migration cannot complete.
     """
     path = _resolve_config_path()
     if path.is_dir():
         yaml_files = sorted(path.glob("*.yaml"))
         return f"{path} ({len(yaml_files)} files)"
+    if path.is_file():
+        return f"{path} (legacy single-file fallback; migration did not complete)"
     return str(path)
 
 
@@ -294,9 +530,11 @@ def _config_source_files(
 ) -> list[Path]:
     """Enumerate configuration sources in effective precedence order.
 
-    A single file is its own only source. A directory contributes the
-    combined-mode sibling ``<stem>.yaml`` first, then every other ``*.yaml``
-    file sorted by name, and finally the reserved CLI override file
+    A single file is its own only source; that branch is the read-only
+    fallback while legacy migration cannot complete. A directory contributes
+    the still-present legacy sibling ``<stem>.yaml`` first (same fallback),
+    then the reserved migration file ``00-legacy.yaml``, then every other
+    ``*.yaml`` file sorted by name, and finally the reserved CLI override file
     (``99-custom.yaml``) last: the reserved file must win even when another
     member sorts after it lexically. *exclude_filename* drops that basename
     from the result (used to inspect the user baseline without CLI deltas).
@@ -314,11 +552,15 @@ def _config_source_files(
     if sibling.is_file() and sibling.name != exclude_filename:
         sources.append(sibling)
 
+    migrated = path / _MIGRATED_FILENAME
+    if migrated.is_file() and migrated.name != exclude_filename:
+        sources.append(migrated)
+
     reserved = path / _CLI_WRITE_FILENAME
     for candidate in sorted(path.glob("*.yaml")):
         if not candidate.is_file():
             continue
-        if candidate == reserved or candidate.name == exclude_filename:
+        if candidate in (reserved, migrated) or candidate.name == exclude_filename:
             continue
         sources.append(candidate)
     if reserved.is_file() and reserved.name != exclude_filename:
@@ -1007,12 +1249,12 @@ def _overlay_cli_delta(
 def save_config(config_dict: dict[str, Any], path: Path | None = None) -> Path:
     """Serialize the config dict back to YAML and write to disk.
 
-    Uses ruamel.yaml for comment-preserving round-trips. For single-file
-    configs, writes atomically (temp file + rename). For directory configs,
-    computes the delta between user files and the merged config, writing
-    only the changed entries to a dedicated ``99-custom.yaml`` file that
-    sorts last in the merge order — user-created files are never touched
-    and pattern duplication on reload is avoided.
+    Uses ruamel.yaml for comment-preserving round-trips. Only a config
+    directory is writable: a legacy single file raises OSError until it is
+    migrated. Directory writes compute the delta between user files and the
+    merged config, writing only the changed entries to a dedicated
+    ``99-custom.yaml`` file that sorts last in the merge order — user-created
+    files are never touched and pattern duplication on reload is avoided.
 
     Args:
         config_dict: The validated config dict with 'patterns',
@@ -1081,15 +1323,11 @@ def save_config(config_dict: dict[str, Any], path: Path | None = None) -> Path:
         )
         return target
 
-    # Single file mode: write everything
-    output = {}
-    for key in ("patterns", "allow_patterns", "deny_patterns"):
-        entries = config_dict.get(key, [])
-        if entries:
-            output[key] = _clean_for_serialization(entries)
-
-    _write_yaml(output, path)
-    return path
+    raise OSError(
+        f"refusing to write {path}: the config is a legacy single file. "
+        "Merge it into a config directory first; directory writes go to "
+        f"{_CLI_WRITE_FILENAME}."
+    )
 
 
 def _load_yaml_excluding(directory: Path, exclude_filename: str) -> dict[str, Any] | None:
@@ -1476,13 +1714,13 @@ def append_to_yaml_file(
 
 
 def remove_entry_from_file(entry: dict[str, Any], config_path: Path) -> bool:
-    """Delete exactly one pattern entry from the files it lives in.
+    """Delete exactly one pattern entry from a config directory.
 
-    Scans every YAML file in the config directory (and the sibling
-    ``.yaml`` file in combined mode, or the single file), matching by
-    canonical effective-regex identity so a glob-only entry matches its
-    regenerated regex. The selected document is rewritten atomically with
-    ruamel.yaml round-trip loading, preserving comments and formatting.
+    Scans every YAML file in the directory, matching by canonical
+    effective-regex identity so a glob-only entry matches its regenerated
+    regex. The selected document is rewritten atomically with ruamel.yaml
+    round-trip loading, preserving comments and formatting. A legacy
+    single-file path is refused: directory delta writes own mutation.
 
     Returns True only after a successful write, and False only when no
     matching entry exists. Ambiguous identity, a protected duplicate that
@@ -1498,18 +1736,11 @@ def remove_entry_from_file(entry: dict[str, Any], config_path: Path) -> bool:
     section_key = entry.get("_section", "patterns")
     requested_protected = bool(entry.get("protected"))
 
-    # Collect YAML files to scan (directory mode + combined mode sibling)
-    files_to_scan: list[Path] = []
-    if config_path.is_dir():
-        files_to_scan.extend(sorted(config_path.glob("*.yaml")))
-        # Combined mode: also scan the sibling .yaml file
-        sibling = config_path.parent / (config_path.stem + ".yaml")
-        if sibling.is_file():
-            files_to_scan.append(sibling)
-    elif config_path.is_file():
-        files_to_scan = [config_path]
-    else:
-        return False
+    if not config_path.is_dir():
+        raise OSError(
+            f"refusing to remove from {config_path}: not a config directory"
+        )
+    files_to_scan = sorted(config_path.glob("*.yaml"))
 
     yaml = YAML()
     yaml.indent(mapping=2, sequence=4, offset=2)
@@ -1790,7 +2021,11 @@ def _protected_label(record: tuple[str, str, str]) -> str:
     return f"{section}:{description}"
 
 
-def _log_protected_results(missing: list[str], modified: list[str]) -> None:
+def _log_protected_results(
+    missing: list[str],
+    modified: list[str],
+    config_path: Path | None = None,
+) -> None:
     if missing:
         logger.critical(
             "custom-dangerous-patterns: PROTECTED PATTERN MISSING: %s. "
@@ -1804,8 +2039,9 @@ def _log_protected_results(missing: list[str], modified: list[str]) -> None:
         logger.critical(
             "custom-dangerous-patterns: PROTECTED PATTERN MODIFIED: %s. "
             "These patterns were previously marked as protected and their regex "
-            "has changed. Review the changes in ~/.hermes/custom-dangerous-patterns.yaml.",
+            "has changed. Review the changes in %s.",
             ", ".join(modified),
+            config_path if config_path is not None else "the configuration",
         )
 
 
@@ -1876,6 +2112,7 @@ def _pair_modified_protected(
 def _check_protected_patterns(
     validated_config: dict[str, Any],
     previous_hash_data: dict[str, Any],
+    config_path: Path | None = None,
 ) -> bool:
     """Verify protected patterns are present and unmodified.
 
@@ -1940,6 +2177,7 @@ def _check_protected_patterns(
         _log_protected_results(
             [_protected_label(record) for record in missing],
             [_protected_label(record) for record in modified],
+            config_path,
         )
         return True
 
@@ -1959,7 +2197,7 @@ def _check_protected_patterns(
         elif legacy_current[desc] != expected_hash:
             modified.append(desc)
 
-    _log_protected_results(missing, modified)
+    _log_protected_results(missing, modified, config_path)
     logger.warning(
         "custom-dangerous-patterns: migrating legacy protected metadata: "
         "legacy records lack section identity, so collision-free coverage "
@@ -1998,7 +2236,9 @@ def _report_incomplete_integrity(
             config_path,
         )
         if stored_protected:
-            _check_protected_patterns(_empty_config(), previous_hash_data)
+            _check_protected_patterns(
+                _empty_config(), previous_hash_data, config_path
+            )
         return
 
     if inspection.raw is None:
@@ -2075,7 +2315,7 @@ def _check_config_integrity(
 
     # Check protected patterns. Unverifiable state keeps the old metadata:
     # reseeding here would erase the only evidence an operator has.
-    if not _check_protected_patterns(validated_config, previous):
+    if not _check_protected_patterns(validated_config, previous, config_path):
         return
 
     # Save updated hash data
