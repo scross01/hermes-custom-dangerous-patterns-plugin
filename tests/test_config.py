@@ -1753,3 +1753,372 @@ def test_validate_report_warnings_do_not_make_inspection_incomplete(tmp_path):
         "mismatch",
     ]
 
+
+
+# ---------------------------------------------------------------------------
+# Normalized rule identity (plan 015)
+# ---------------------------------------------------------------------------
+
+
+def _validated_entry(raw: dict, section: str = "patterns") -> dict:
+    """Return *raw* through the production validator (asserting acceptance)."""
+    from config import _validate_pattern
+
+    entry = _validate_pattern(raw, 0, section)
+    assert entry is not None, raw
+    return entry
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {"pattern": r"\becho\b"},
+        {"glob": "echo *"},
+        {"pattern": r"\becho\b", "glob": "echo *"},
+        {"pattern": "  " + r"\becho\b" + "  "},
+    ],
+    ids=["explicit", "glob-only", "explicit-wins-over-glob", "surrounding-space"],
+)
+def test_identity_roundtrip_key_matches_validation(raw):
+    """The canonical key is exactly the regex validation stores."""
+    from config import _pattern_key
+
+    validated = _validated_entry(raw)
+    assert _pattern_key(raw) == validated["pattern"]
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "not-a-mapping",
+        {"description": "no pattern or glob"},
+        {"pattern": ["unhashable"]},
+        {"pattern": "[invalid"},
+    ],
+    ids=["non-mapping", "missing", "collection-valued", "uncompilable"],
+)
+def test_identity_roundtrip_invalid_entry_has_no_key(raw):
+    """Invalid entries never produce a lookup key."""
+    from config import _pattern_key
+
+    assert _pattern_key(raw) == ""
+
+
+@pytest.mark.parametrize("glob_first", [True, False], ids=["glob-first", "regex-first"])
+def test_identity_roundtrip_glob_and_equivalent_regex_collapse(glob_first):
+    """A glob entry and its regenerated regex are one identity; last wins."""
+    from config import _dedup_entries
+    from patterns import glob_to_regex
+
+    glob_entry = {"glob": "echo *", "description": "glob form"}
+    regex_entry = {
+        "pattern": glob_to_regex("echo *"),
+        "description": "regex form",
+        "enabled": False,
+    }
+    entries = [glob_entry, regex_entry] if glob_first else [regex_entry, glob_entry]
+
+    result = _dedup_entries(entries)
+
+    assert len(result) == 1
+    # The winning entry keeps its own metadata, including glob when present.
+    assert result[0] is entries[-1]
+
+
+def test_identity_roundtrip_identical_text_glob_versus_regex_stays_distinct():
+    """The same raw text as glob and as regex keeps two identities."""
+    from config import _dedup_entries
+
+    entries = [
+        {"glob": "echo *", "description": "as glob"},
+        {"pattern": "echo *", "description": "as regex"},
+    ]
+
+    result = _dedup_entries(entries)
+
+    assert [e["description"] for e in result] == ["as glob", "as regex"]
+
+
+def test_identity_roundtrip_invalid_duplicate_keeps_predecessor():
+    """An unkeyable later entry is skipped with a diagnostic, not a crash."""
+    from config import _dedup_entries
+
+    entries = [
+        {"pattern": r"\becho\b", "description": "good"},
+        {"pattern": ["bad"], "description": "bad"},
+    ]
+    diagnostics = []
+
+    result = _dedup_entries(entries, diagnostics=diagnostics, section="patterns")
+
+    assert [e["description"] for e in result] == ["good"]
+    assert [d.code for d in diagnostics] == ["identity-invalid"]
+
+
+def test_identity_roundtrip_earlier_duplicate_diagnostic_survives(tmp_path):
+    """A rejected entry's diagnostic survives a later valid duplicate."""
+    from config import inspect_config
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    _write_source(
+        directory,
+        "00-malformed.yaml",
+        "patterns:\n"
+        "  - pattern: '\\becho\\b'\n"
+        "    description: 'first'\n"
+        "    enabled: not-a-boolean\n",
+    )
+    _write_source(
+        directory,
+        "10-good.yaml",
+        "patterns:\n"
+        "  - pattern: '\\becho\\b'\n"
+        "    description: 'second'\n",
+    )
+
+    report = inspect_config(directory)
+
+    assert [e["description"] for e in report.config["patterns"]] == ["second"]
+    assert [(d.severity, d.code) for d in report.diagnostics] == [
+        ("error", "field-invalid")
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "patterns: not-a-list\n",
+        "patterns:\n  - description: no identity\n",
+        "patterns:\n  - pattern: '[invalid'\n",
+        "patterns: [unclosed\n",
+        "just a scalar\n",
+    ],
+    ids=[
+        "section-not-list",
+        "entry-without-identity",
+        "invalid-regex",
+        "invalid-yaml",
+        "non-mapping-root",
+    ],
+)
+def test_identity_roundtrip_save_refuses_malformed_cli_source(tmp_path, text):
+    """A malformed 99-custom.yaml is never silently rewritten."""
+    from config import save_config
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    directory.mkdir()
+    cli_file = directory / "99-custom.yaml"
+    cli_file.write_text(text, encoding="utf-8")
+    before = cli_file.read_bytes()
+
+    with pytest.raises(OSError):
+        save_config(_empty_policy(), directory)
+
+    assert cli_file.read_bytes() == before
+
+
+@pytest.mark.parametrize("section", ["patterns", "allow_patterns", "deny_patterns"])
+def test_identity_roundtrip_save_normalizes_glob_only_cli_entry(tmp_path, section):
+    """A legacy glob-only CLI entry is normalized once and stays stable."""
+    from config import _load_single_yaml, save_config
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    directory.mkdir()
+    cli_file = directory / "99-custom.yaml"
+    cli_file.write_text(
+        f"{section}:\n"
+        "  - glob: 'echo *'\n"
+        "    description: 'legacy glob'\n",
+        encoding="utf-8",
+    )
+    entry = _validated_entry({"glob": "echo *", "description": "legacy glob"}, section)
+    config = _empty_policy()
+    config[section] = [entry]
+
+    save_config(config, directory)
+    first_bytes = cli_file.read_bytes()
+    saved = _load_single_yaml(cli_file)
+
+    assert len(saved[section]) == 1
+    assert saved[section][0]["pattern"] == entry["pattern"]
+    assert saved[section][0]["glob"] == "echo *"
+    assert saved[section][0]["description"] == "legacy glob"
+
+    save_config(config, directory)
+    assert cli_file.read_bytes() == first_bytes
+
+
+def test_identity_roundtrip_sections_stay_independent(tmp_path):
+    """The same regex in two sections is two entries, never one."""
+    from config import _load_single_yaml, save_config
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    directory.mkdir()
+    cli_file = directory / "99-custom.yaml"
+    cli_file.write_text(
+        "patterns:\n"
+        "  - pattern: '\\becho\\b'\n"
+        "    description: 'block echo'\n"
+        "deny_patterns:\n"
+        "  - pattern: '\\becho\\b'\n"
+        "    description: 'deny echo'\n",
+        encoding="utf-8",
+    )
+    config = _empty_policy()
+    config["patterns"] = [
+        _validated_entry({"pattern": r"\becho\b", "description": "block echo"})
+    ]
+    config["deny_patterns"] = [
+        _validated_entry(
+            {"pattern": r"\becho\b", "description": "deny echo"}, "deny_patterns"
+        )
+    ]
+
+    save_config(config, directory)
+    saved = _load_single_yaml(cli_file)
+
+    assert [e["description"] for e in saved["patterns"]] == ["block echo"]
+    assert [e["description"] for e in saved["deny_patterns"]] == ["deny echo"]
+
+    # Equal identities across sections stay separate through a reload too.
+    from config import inspect_config
+
+    report = inspect_config(directory)
+    assert [e["description"] for e in report.config["patterns"]] == ["block echo"]
+    assert [e["description"] for e in report.config["deny_patterns"]] == ["deny echo"]
+
+
+def test_identity_roundtrip_description_change_replaces_same_key(tmp_path):
+    """A description-only edit updates the entry instead of adding one."""
+    from config import _load_single_yaml, save_config
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    directory.mkdir()
+    cli_file = directory / "99-custom.yaml"
+    cli_file.write_text(
+        "patterns:\n"
+        "  - pattern: '\\becho\\b'\n"
+        "    description: 'old label'\n",
+        encoding="utf-8",
+    )
+    config = _empty_policy()
+    config["patterns"] = [
+        _validated_entry({"pattern": r"\becho\b", "description": "new label"})
+    ]
+
+    save_config(config, directory)
+    saved = _load_single_yaml(cli_file)
+
+    assert len(saved["patterns"]) == 1
+    assert saved["patterns"][0]["description"] == "new label"
+
+
+def test_identity_roundtrip_dedup_keeps_first_seen_order():
+    """Last-wins replacement must not move an entry to the end."""
+    from config import _dedup_entries
+
+    entries = [
+        {"pattern": r"\bfirst\b", "description": "first v1"},
+        {"pattern": r"\bsecond\b", "description": "second"},
+        {"pattern": r"\bfirst\b", "description": "first v2"},
+    ]
+
+    result = _dedup_entries(entries)
+
+    assert [e["description"] for e in result] == ["first v2", "second"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["", "\n", "# comment only\n", "---\n", "null\n"],
+    ids=["empty", "blank", "comment-only", "document-marker", "null"],
+)
+def test_identity_roundtrip_save_tolerates_empty_cli_document(tmp_path, text):
+    """A comment-only or null 99-custom.yaml carries no entries to preserve."""
+    from config import _load_single_yaml, save_config
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    directory.mkdir()
+    cli_file = directory / "99-custom.yaml"
+    cli_file.write_text(text, encoding="utf-8")
+    entry = _validated_entry({"pattern": r"\becho\b", "description": "echo"})
+
+    save_config({"patterns": [entry], "allow_patterns": [], "deny_patterns": []}, directory)
+
+    saved = _load_single_yaml(cli_file)
+    assert [e["description"] for e in saved["patterns"]] == ["echo"]
+
+
+# Frozen compiler outputs from before plan 054, recorded independently of the
+# current glob_to_regex: never recompute these literals with the function under
+# test or a compiler change becomes invisible.
+_PRE_054_GLOB_REGEXES = {
+    "az *": r"\baz(?!/)(?:\s+\S+)?",
+    "az **": r"\baz(?!/)(?:\s+.*)?",
+}
+
+
+@pytest.mark.parametrize("glob_str", sorted(_PRE_054_GLOB_REGEXES))
+def test_identity_roundtrip_pre_054_stored_pair_overrides_glob_only_source(
+    tmp_path, glob_str,
+):
+    """A stored pre-054 pattern+glob pair still suppresses its source rule.
+
+    Plan 054 will change the regex regenerated for affected globs. The stored
+    pair keeps the frozen pattern as its identity (explicit precedence), while
+    a glob-only source regenerates the new one. If that happens this test
+    fails on purpose: a previously disabled rule would become active, so
+    release stops until the migration is reviewed. Migration decision: stored
+    patterns stay authoritative and approvals are never transferred
+    automatically; affected identities require manual review (plans 054, 010,
+    028).
+    """
+    from config import inspect_config
+
+    frozen = _PRE_054_GLOB_REGEXES[glob_str]
+    directory = tmp_path / "custom-dangerous-patterns"
+    _write_source(
+        directory,
+        "00-source.yaml",
+        f"patterns:\n  - glob: '{glob_str}'\n    description: 'source rule'\n",
+    )
+    _write_source(
+        directory,
+        "99-custom.yaml",
+        "patterns:\n"
+        f"  - pattern: '{frozen}'\n"
+        f"    glob: '{glob_str}'\n"
+        "    description: 'disabled overlay'\n"
+        "    enabled: false\n",
+    )
+
+    report = inspect_config(directory)
+
+    assert report.complete is True
+    assert len(report.config["patterns"]) == 1, (
+        "regenerated glob identity no longer matches the stored pre-054 "
+        "pattern: the disabled overlay stopped suppressing the source rule; "
+        "record a migration decision before release"
+    )
+    assert report.config["patterns"][0]["description"] == "disabled overlay"
+    assert report.config["patterns"][0]["enabled"] is False
+
+
+def test_identity_roundtrip_protected_collision_observation():
+    """Observation for 057: a later duplicate can shadow a protected entry.
+
+    This records current behavior only. Which duplicate-edit policy is right
+    is 057's product decision; this test deliberately does not choose one.
+    """
+    from config import _dedup_entries
+
+    entries = [
+        {"pattern": r"\becho\b", "description": "protected", "protected": True},
+        {"pattern": r"\becho\b", "description": "later duplicate", "enabled": False},
+    ]
+
+    result = _dedup_entries(entries)
+
+    assert len(result) == 1  # one effective-regex identity...
+    assert result[0]["description"] == "later duplicate"
+    assert result[0].get("protected") is not True  # ...protection is not carried
