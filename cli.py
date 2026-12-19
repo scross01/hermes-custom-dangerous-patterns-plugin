@@ -20,7 +20,10 @@ import re
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from rich.text import Text
 
 # ---------------------------------------------------------------------------
 # Command handlers — each returns (output: str, exit_code: int)
@@ -34,7 +37,7 @@ def cmd_list(
     disabled: bool = False,
     enabled: bool = False,
     builtins: bool = False,
-) -> tuple[str, str, int]:
+) -> tuple[str, int]:
     """List all user-defined patterns with their type, status, and description."""
     from .config import load_config, resolve_config_path
 
@@ -152,7 +155,7 @@ def cmd_test(
     command: str,
     verbose: bool = False,
     skip_builtins: bool = False,
-) -> tuple[str, str, int]:
+) -> tuple[str, int]:
     """Test a command against all pattern types and show the result.
 
     Simulates the exact evaluation order used at runtime:
@@ -415,7 +418,7 @@ def _check_builtins_for_test(
 def cmd_init(
     with_examples: bool = False,
     force: bool = False,
-) -> tuple[str, str, int]:
+) -> tuple[str, int]:
     """Create a starter config directory and guide the user.
 
     Creates ~/.hermes/custom-dangerous-patterns/ (a directory) with
@@ -588,7 +591,7 @@ def cmd_enable(
     pattern_type: str | None = None,
     group: str | None = None,
     dry_run: bool = False,
-) -> tuple[str, str, int]:
+) -> tuple[str, int]:
     """Enable patterns by index, description, or group.
 
     With no arguments, launches interactive selection.
@@ -603,7 +606,7 @@ def cmd_disable(
     pattern_type: str | None = None,
     group: str | None = None,
     dry_run: bool = False,
-) -> tuple[str, str, int]:
+) -> tuple[str, int]:
     """Disable patterns by index, description, or group.
 
     With no arguments, launches interactive selection.
@@ -619,7 +622,7 @@ def _toggle_patterns(
     pattern_type: str | None,
     group: str | None,
     dry_run: bool,
-) -> tuple[str, str, int]:
+) -> tuple[str, int]:
     """Shared implementation for enable/disable commands.
 
     When no target, group, or type is specified, launches interactive
@@ -765,7 +768,7 @@ def _toggle_interactive(
     all_entries: list[dict[str, Any]],
     enable: bool,
     dry_run: bool,
-) -> tuple[str, str, int]:
+) -> tuple[str, int]:
     """Interactive enable/disable with numbered selection."""
     from rich.text import Text
 
@@ -1196,7 +1199,7 @@ def cmd_logs(
     limit: int = 100,
     since: str | None = None,
     follow: bool = False,
-) -> tuple[str, str, int]:
+) -> tuple[str | Text, str, int]:
     """Show plugin-specific log entries from the Hermes log and match log.
 
     Reads from both Hermes's standard Python log (filtered for
@@ -1213,6 +1216,7 @@ def cmd_logs(
         return (
             f"[error]✗[/error] Hermes log directory not found at [path]{log_path}[/path]\n"
             f"Logs are only available when Hermes has been run at least once.\n",
+            "",
             1,
         )
 
@@ -1224,6 +1228,7 @@ def cmd_logs(
         return (
             f"[error]✗[/error] No *.log files found in [path]{log_path}[/path]\n"
             f"Logs are only available when Hermes has been run at least once.\n",
+            "",
             1,
         )
 
@@ -1259,7 +1264,7 @@ def cmd_add(
     dry_run: bool = False,
     glob_str: str | None = None,
     target_file: str | None = None,
-) -> tuple[str, str, int]:
+) -> tuple[str, int]:
     """Add a custom pattern via interactive prompts or CLI flags.
 
     With no arguments, launches interactive entry automatically.
@@ -1359,7 +1364,7 @@ def _add_interactive(
     config_path: Path,
     dry_run: bool,
     target_file: str | None = None,
-) -> tuple[str, str, int]:
+) -> tuple[str, int]:
     """Guided interactive pattern entry with glob-to-regex support.
 
     Flow:
@@ -1661,7 +1666,7 @@ def _add_noninteractive(
     dry_run: bool,
     glob_str: str | None = None,
     target_file: str | None = None,
-) -> tuple[str, str, int]:
+) -> tuple[str, int]:
     """Add a pattern via CLI flags."""
     from .config import append_to_yaml_file, save_config
     from .patterns import EXPECTED_REGEX_ERRORS
@@ -1767,7 +1772,7 @@ def cmd_remove(
     pattern_type: str | None = None,
     dry_run: bool = False,
     force: bool = False,
-) -> tuple[str, str, int]:
+) -> tuple[str, int]:
     """Remove a pattern interactively or by index/description.
 
     With no target, launches interactive selection automatically.
@@ -1806,7 +1811,7 @@ def _remove_interactive(
     config_path: Path,
     all_entries: list[dict[str, Any]],
     dry_run: bool,
-) -> tuple[str, str, int]:
+) -> tuple[str, int]:
     """Interactive pattern removal with numbered selection."""
     from rich.text import Text
 
@@ -1931,7 +1936,7 @@ def _remove_by_target(
     pattern_type: str | None,
     dry_run: bool,
     force: bool = False,
-) -> tuple[str, str, int]:
+) -> tuple[str, int]:
     """Non-interactive pattern removal by index or description match.
 
     Shows the matched pattern and requests confirmation before removing,
