@@ -695,8 +695,21 @@ def _toggle_patterns(
     else:
         return _toggle_interactive(config, config_path, all_entries, enable, dry_run)
 
-    # Check for protected patterns
-    protected = [e for e in matched if e.get("protected")]
+    # Partition once: the same change set drives protection, preview and
+    # application, so a dry run can never predict changes the real command
+    # would refuse or skip.
+    already = [e for e in matched if e.get("enabled", True) == new_state]
+    to_change = [e for e in matched if e.get("enabled", True) != new_state]
+
+    if not to_change:
+        names = ", ".join(
+            f'[{get_index(e, all_entries)}] [bold]"{e["description"]}"[/bold]' for e in already
+        )
+        return (f"[dim]Pattern(s) already {action}: {names}[/dim]\n", 0)
+
+    # Check protected entries within the change set only: an already-disabled
+    # protected entry must not block disabling other changeable group members.
+    protected = [e for e in to_change if e.get("protected")]
     if protected and not enable:
         names = ", ".join(f'[bold]"{e["description"]}"[/bold]' for e in protected)
         return (
@@ -705,21 +718,13 @@ def _toggle_patterns(
             1,
         )
 
-    # Check if already in desired state
-    already = [e for e in matched if e.get("enabled", True) == new_state]
-    if already and not dry_run:
-        names = ", ".join(
-            f'[{get_index(e, all_entries)}] [bold]"{e["description"]}"[/bold]' for e in already
-        )
-        return (f"[dim]Pattern(s) already {action}: {names}[/dim]\n", 0)
-
     if dry_run:
         from .display import pattern_entry
 
         lines = [
             f"[bold]Would {('enable' if enable else 'disable')} the following patterns:[/bold]"
         ]
-        for e in matched:
+        for e in to_change:
             lines.append(
                 pattern_entry(
                     get_index(e, all_entries),
@@ -728,11 +733,13 @@ def _toggle_patterns(
                     e.get("group", ""),
                 )
             )
+        if already:
+            lines.append(f"[dim]Already {action}: {len(already)} pattern(s)[/dim]")
         return ("\n".join(lines) + "\n", 0)
 
-    # Apply the toggle
+    # Apply the toggle to exactly the previewed change set
     changed = []
-    for entry in matched:
+    for entry in to_change:
         if enable:
             # Remove enabled key so it defaults to True (omitted from YAML output)
             entry.pop("enabled", None)
@@ -740,15 +747,14 @@ def _toggle_patterns(
             entry["enabled"] = False
         changed.append(entry)
 
-    # Clean up _section marker before saving
-    for entry in all_entries:
-        entry.pop("_section", None)
-
+    _cleanup_sections(all_entries)
     save_config(config, config_path)
 
     lines = [f"[bold]{action.capitalize()} {len(changed)} pattern(s):[/bold]"]
     for e in changed:
         lines.append(f"  [{get_index(e, all_entries)}] {e['description']}")
+    if already:
+        lines.append(f"[dim]Already {action}: {len(already)} pattern(s)[/dim]")
     lines.append(_config_update_reminder())
     return ("\n".join(lines) + "\n", 0)
 

@@ -1094,3 +1094,302 @@ class TestGlobalRuleIndices:
         assert "refusing to add an allow pattern" in output.lower()
         assert "Index:" not in output
         assert path.read_text(encoding="utf-8") == before
+
+
+# ---------------------------------------------------------------------------
+# Group toggles (plan 022)
+# ---------------------------------------------------------------------------
+
+
+class TestGroupToggles:
+    """Group toggles change exactly the members whose state changes."""
+
+    @staticmethod
+    def yaml_path(hermes_home: Path) -> Path:
+        return hermes_home / "custom-dangerous-patterns.yaml"
+
+    @staticmethod
+    def dir_path(hermes_home: Path) -> Path:
+        return hermes_home / "custom-dangerous-patterns"
+
+    @staticmethod
+    def _group_config() -> dict[str, Any]:
+        return _config(
+            [
+                {"pattern": r"\bone\b", "description": "One", "group": "ops"},
+                {
+                    "pattern": r"\btwo\b",
+                    "description": "Two",
+                    "group": "ops",
+                    "enabled": False,
+                },
+                {"pattern": r"\bthree\b", "description": "Three", "group": "other"},
+            ]
+        )
+
+    def test_group_toggle_enable_changes_only_disabled_members(self, cli_module, hermes_home):
+        path = self.yaml_path(hermes_home)
+        _write_yaml(path, self._group_config())
+
+        output, exit_code = cli_module.cmd_enable(group="ops")
+        assert exit_code == 0, output
+        assert "Enabled 1 pattern(s)" in output
+        assert "Already enabled: 1 pattern(s)" in output
+
+        data = _read_yaml(path)
+        by_desc = {e["description"]: e for e in data["patterns"]}
+        assert by_desc["One"].get("enabled", True) is True
+        assert by_desc["Two"].get("enabled", True) is True
+        assert by_desc["Three"].get("enabled", True) is True
+
+    def test_group_toggle_disable_changes_only_enabled_members(self, cli_module, hermes_home):
+        path = self.yaml_path(hermes_home)
+        _write_yaml(path, self._group_config())
+
+        output, exit_code = cli_module.cmd_disable(group="ops")
+        assert exit_code == 0, output
+        assert "Disabled 1 pattern(s)" in output
+        assert "Already disabled: 1 pattern(s)" in output
+
+        data = _read_yaml(path)
+        by_desc = {e["description"]: e for e in data["patterns"]}
+        assert by_desc["One"].get("enabled") is False
+        assert by_desc["Two"].get("enabled") is False
+        # Outside the group: untouched and still enabled.
+        assert by_desc["Three"].get("enabled", True) is True
+
+    def test_group_toggle_all_already_enabled_is_noop_without_write(
+        self, cli_module, hermes_home
+    ):
+        path = self.yaml_path(hermes_home)
+        _write_yaml(
+            path,
+            _config([{"pattern": r"\bone\b", "description": "One", "group": "ops"}]),
+        )
+        before = path.read_text(encoding="utf-8")
+
+        output, exit_code = cli_module.cmd_enable(group="ops")
+        assert exit_code == 0
+        assert "already enabled" in output.lower()
+        assert path.read_text(encoding="utf-8") == before
+
+    def test_group_toggle_all_already_disabled_is_noop_without_write(
+        self, cli_module, hermes_home
+    ):
+        path = self.yaml_path(hermes_home)
+        _write_yaml(
+            path,
+            _config(
+                [
+                    {
+                        "pattern": r"\bone\b",
+                        "description": "One",
+                        "group": "ops",
+                        "enabled": False,
+                    }
+                ]
+            ),
+        )
+        before = path.read_text(encoding="utf-8")
+
+        output, exit_code = cli_module.cmd_disable(group="ops")
+        assert exit_code == 0
+        assert "already disabled" in output.lower()
+        assert path.read_text(encoding="utf-8") == before
+
+    def test_group_toggle_dry_run_matches_real_change_set(self, cli_module, hermes_home):
+        path = self.yaml_path(hermes_home)
+        _write_yaml(path, self._group_config())
+        before = path.read_text(encoding="utf-8")
+
+        preview, exit_code = cli_module.cmd_disable(group="ops", dry_run=True)
+        assert exit_code == 0, preview
+        assert path.read_text(encoding="utf-8") == before
+        # Exactly the changing row, with its current status glyph and group.
+        assert _listed_indices(preview) == [1]
+        preview_row = next(line for line in preview.splitlines() if "[1]" in line)
+        assert "✓" in preview_row
+        assert "group: ops" in preview_row
+        assert "[2]" not in preview
+
+        output, exit_code = cli_module.cmd_disable(group="ops")
+        assert exit_code == 0, output
+        assert _listed_indices(preview) == _listed_indices(output) == [1]
+
+    def test_group_toggle_all_changeable_changes_every_member(self, cli_module, hermes_home):
+        path = self.yaml_path(hermes_home)
+        _write_yaml(
+            path,
+            _config(
+                [
+                    {
+                        "pattern": r"\bone\b",
+                        "description": "One",
+                        "group": "ops",
+                        "enabled": False,
+                    },
+                    {
+                        "pattern": r"\btwo\b",
+                        "description": "Two",
+                        "group": "ops",
+                        "enabled": False,
+                    },
+                ]
+            ),
+        )
+
+        output, exit_code = cli_module.cmd_enable(group="ops")
+        assert exit_code == 0, output
+        assert "Enabled 2 pattern(s)" in output
+        assert "Already enabled" not in output
+        assert all(e.get("enabled", True) for e in _read_yaml(path)["patterns"])
+
+    def test_group_toggle_protected_changing_member_rejects_atomically(
+        self, cli_module, hermes_home
+    ):
+        path = self.yaml_path(hermes_home)
+        _write_yaml(
+            path,
+            _config(
+                [
+                    {
+                        "pattern": r"\bone\b",
+                        "description": "One",
+                        "group": "ops",
+                        "protected": True,
+                    },
+                    {"pattern": r"\btwo\b", "description": "Two", "group": "ops"},
+                ]
+            ),
+        )
+        before = path.read_text(encoding="utf-8")
+
+        output, exit_code = cli_module.cmd_disable(group="ops")
+        assert exit_code == 1
+        assert "protected" in output.lower()
+        assert path.read_text(encoding="utf-8") == before
+
+    def test_group_toggle_protected_changing_member_rejects_dry_run(
+        self, cli_module, hermes_home
+    ):
+        path = self.yaml_path(hermes_home)
+        _write_yaml(
+            path,
+            _config(
+                [
+                    {
+                        "pattern": r"\bone\b",
+                        "description": "One",
+                        "group": "ops",
+                        "protected": True,
+                    },
+                    {"pattern": r"\btwo\b", "description": "Two", "group": "ops"},
+                ]
+            ),
+        )
+        before = path.read_text(encoding="utf-8")
+
+        output, exit_code = cli_module.cmd_disable(group="ops", dry_run=True)
+        assert exit_code == 1
+        assert "protected" in output.lower()
+        assert "Would disable" not in output
+        assert path.read_text(encoding="utf-8") == before
+
+    def test_group_toggle_protected_already_state_member_permits_others(
+        self, cli_module, hermes_home
+    ):
+        path = self.yaml_path(hermes_home)
+        _write_yaml(
+            path,
+            _config(
+                [
+                    {
+                        "pattern": r"\bone\b",
+                        "description": "One",
+                        "group": "ops",
+                        "protected": True,
+                        "enabled": False,
+                    },
+                    {"pattern": r"\btwo\b", "description": "Two", "group": "ops"},
+                ]
+            ),
+        )
+
+        output, exit_code = cli_module.cmd_disable(group="ops")
+        assert exit_code == 0, output
+        assert "Disabled 1 pattern(s)" in output
+
+        by_desc = {e["description"]: e for e in _read_yaml(path)["patterns"]}
+        assert by_desc["One"].get("enabled") is False
+        assert by_desc["Two"].get("enabled") is False
+
+    def test_group_toggle_cross_section_changes_only_intended(self, cli_module, hermes_home):
+        path = self.yaml_path(hermes_home)
+        _write_yaml(
+            path,
+            _config(
+                [
+                    {"pattern": r"\bone\b", "description": "One", "group": "ops"},
+                    {"pattern": r"\bkeep\b", "description": "Keep", "group": "other"},
+                ],
+                deny=[
+                    {
+                        "pattern": r"\btwo\b",
+                        "description": "Two",
+                        "group": "ops",
+                        "enabled": False,
+                    }
+                ],
+            ),
+        )
+
+        output, exit_code = cli_module.cmd_enable(group="ops")
+        assert exit_code == 0, output
+        # Block One is already enabled; only deny Two changes, at global index 3.
+        assert _listed_indices(output) == [3]
+
+        data = _read_yaml(path)
+        by_desc = {
+            e["description"]: e
+            for section in ("patterns", "deny_patterns")
+            for e in data.get(section, [])
+        }
+        assert by_desc["One"].get("enabled", True) is True
+        assert by_desc["Two"].get("enabled", True) is True
+        assert by_desc["Keep"].get("enabled", True) is True
+
+    def test_group_toggle_repeated_invocation_is_idempotent(self, cli_module, hermes_home):
+        path = self.yaml_path(hermes_home)
+        _write_yaml(path, self._group_config())
+
+        cli_module.cmd_disable(group="ops")
+        after_first = path.read_text(encoding="utf-8")
+
+        output, exit_code = cli_module.cmd_disable(group="ops")
+        assert exit_code == 0
+        assert "already disabled" in output.lower()
+        assert path.read_text(encoding="utf-8") == after_first
+
+    def test_group_toggle_empty_group_reports_nothing_found(self, cli_module, hermes_home):
+        _write_yaml(self.yaml_path(hermes_home), self._group_config())
+
+        output, exit_code = cli_module.cmd_enable(group="missing")
+        assert exit_code == 1
+        assert "No patterns found in group" in output
+
+    def test_group_toggle_directory_mode_writes_only_changed_delta(
+        self, cli_module, hermes_home
+    ):
+        directory = self.dir_path(hermes_home)
+        source = directory / "00-source.yaml"
+        _write_yaml(source, self._group_config())
+        before = source.read_text(encoding="utf-8")
+
+        output, exit_code = cli_module.cmd_disable(group="ops")
+        assert exit_code == 0, output
+
+        assert source.read_text(encoding="utf-8") == before
+        delta = _read_yaml(directory / "99-custom.yaml")
+        assert len(delta["patterns"]) == 1
+        assert delta["patterns"][0]["description"] == "One"
+        assert delta["patterns"][0]["enabled"] is False
