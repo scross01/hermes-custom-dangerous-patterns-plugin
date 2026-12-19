@@ -1470,17 +1470,84 @@ def _compute_config_hash(raw_yaml_text: str) -> str:
 
 
 def _load_hash_data(hash_path: Path) -> dict[str, Any]:
-    """Load the previous integrity hash file. Returns empty dict if missing."""
+    """Load and validate the previous integrity metadata.
+
+    Returns an empty mapping when the file is missing or its root is not a
+    JSON object. Each optional field is validated independently: a malformed
+    field is dropped with a sanitized warning while valid fields are kept.
+    Digests only have to be strings -- legacy baselines with short hashes stay
+    readable -- and unknown keys are ignored.
+    """
     if not hash_path.is_file():
         return {}
     try:
-        return json.loads(hash_path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+        decoded = json.loads(hash_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError, UnicodeError):
         logger.warning(
             "custom-dangerous-patterns: cannot read hash file at %s",
             hash_path,
         )
         return {}
+
+    if not isinstance(decoded, dict):
+        logger.warning(
+            "custom-dangerous-patterns: hash file at %s is not a JSON object",
+            hash_path,
+        )
+        return {}
+
+    data: dict[str, Any] = {}
+
+    config_hash = decoded.get("config_hash")
+    if config_hash is not None:
+        if isinstance(config_hash, str):
+            data["config_hash"] = config_hash
+        else:
+            logger.warning(
+                "custom-dangerous-patterns: ignoring malformed 'config_hash' "
+                "in hash file at %s",
+                hash_path,
+            )
+
+    pattern_counts = decoded.get("pattern_counts")
+    if pattern_counts is not None:
+        valid_counts: dict[str, int] = {}
+        counts_ok = isinstance(pattern_counts, dict)
+        if counts_ok:
+            for section, count in pattern_counts.items():
+                if (
+                    section in _KNOWN_SECTIONS
+                    and isinstance(count, int)
+                    and not isinstance(count, bool)
+                    and count >= 0
+                ):
+                    valid_counts[section] = count
+                else:
+                    counts_ok = False
+        if counts_ok:
+            data["pattern_counts"] = valid_counts
+        else:
+            logger.warning(
+                "custom-dangerous-patterns: ignoring malformed "
+                "'pattern_counts' in hash file at %s",
+                hash_path,
+            )
+
+    protected = decoded.get("protected")
+    if protected is not None:
+        if isinstance(protected, dict) and all(
+            isinstance(key, str) and isinstance(value, str)
+            for key, value in protected.items()
+        ):
+            data["protected"] = protected
+        else:
+            logger.warning(
+                "custom-dangerous-patterns: ignoring malformed 'protected' "
+                "in hash file at %s",
+                hash_path,
+            )
+
+    return data
 
 
 def _save_hash_data(hash_path: Path, data: dict[str, Any]) -> None:
@@ -1500,6 +1567,29 @@ def _save_hash_data(hash_path: Path, data: dict[str, Any]) -> None:
         )
 
 
+def _protected_snapshot(validated_config: dict[str, Any]) -> dict[str, str]:
+    """Return active protected entries keyed by section-local identity.
+
+    The value is the SHA-256 of the effective regex. Malformed sections or
+    entries are skipped: this snapshot is diagnostic data, never a load gate.
+    """
+    snapshot: dict[str, str] = {}
+    for section in _KNOWN_SECTIONS:
+        entries = validated_config.get(section, [])
+        if not isinstance(entries, list):
+            continue
+        for index, entry in enumerate(entries):
+            if not isinstance(entry, dict):
+                continue
+            pattern = entry.get("pattern")
+            if not isinstance(pattern, str):
+                continue
+            if entry.get("protected") and entry.get("enabled", True):
+                key = f"{index}:{entry.get('description', '')}"
+                snapshot[key] = hashlib.sha256(pattern.encode("utf-8")).hexdigest()
+    return snapshot
+
+
 def _check_protected_patterns(
     validated_config: dict[str, Any],
     previous_hash_data: dict[str, Any],
@@ -1507,27 +1597,31 @@ def _check_protected_patterns(
     """Verify protected patterns are present and unmodified.
 
     Protected patterns must exist in the config and their regex must
-    match the stored hash from the previous session.
+    match the stored hash from the previous session. Malformed metadata or
+    entries are ignored instead of raising: this helper is a detective
+    check, never a load gate.
     """
     stored_protected = previous_hash_data.get("protected", {})
+    if not isinstance(stored_protected, dict):
+        logger.warning(
+            "custom-dangerous-patterns: ignoring malformed protected metadata"
+        )
+        return
     if not stored_protected:
         return  # No previously recorded protected patterns
 
     # Collect current protected patterns with index-prefixed keys
-    current = {}
-    for section in ("patterns", "allow_patterns", "deny_patterns"):
-        entries = validated_config.get(section, [])
-        for index, entry in enumerate(entries):
-            if entry.get("protected") and entry.get("enabled", True):
-                key = f"{index}:{entry['description']}"
-                current[key] = hashlib.sha256(
-                    entry["pattern"].encode("utf-8")
-                ).hexdigest()
+    current = _protected_snapshot(validated_config)
 
     # Check for missing protected patterns
     missing = []
     modified = []
     for desc, expected_hash in stored_protected.items():
+        if not isinstance(desc, str) or not isinstance(expected_hash, str):
+            logger.warning(
+                "custom-dangerous-patterns: ignoring malformed protected record"
+            )
+            continue
         if desc not in current:
             missing.append(desc)
         elif current[desc] != expected_hash:
@@ -1551,19 +1645,90 @@ def _check_protected_patterns(
         )
 
 
+def _report_incomplete_integrity(
+    config_path: Path,
+    inspection: ConfigInspection,
+    previous_hash_data: dict[str, Any],
+) -> None:
+    """Warn honestly when the policy could not be inspected completely.
+
+    An incomplete read is never proof that protected entries were removed:
+    it only means their state could not be verified. A confirmed absent path
+    is the exception -- every previously protected entry is genuinely gone --
+    but even then the previous baseline is kept for a later recovery.
+    """
+    stored_protected = previous_hash_data.get("protected")
+    if not isinstance(stored_protected, dict):
+        stored_protected = {}
+
+    if not previous_hash_data:
+        # First run: the inspection's own diagnostics already told the story
+        # and there is no baseline to keep or verify.
+        return
+
+    if not config_path.exists():
+        logger.warning(
+            "custom-dangerous-patterns: CONFIG UNAVAILABLE at %s: no "
+            "configuration source exists. The previous integrity baseline "
+            "was kept.",
+            config_path,
+        )
+        if stored_protected:
+            _check_protected_patterns(_empty_config(), previous_hash_data)
+        return
+
+    if inspection.raw is None:
+        logger.warning(
+            "custom-dangerous-patterns: CONFIG UNAVAILABLE at %s: no "
+            "configuration source could be read. The previous integrity "
+            "baseline was kept.",
+            config_path,
+        )
+    else:
+        logger.warning(
+            "custom-dangerous-patterns: CONFIG INCOMPLETE at %s: some "
+            "configuration sources were rejected. The previous integrity "
+            "baseline was kept.",
+            config_path,
+        )
+
+    if stored_protected:
+        logger.critical(
+            "custom-dangerous-patterns: PROTECTED PATTERN STATE UNVERIFIABLE: "
+            "%d previously protected pattern(s) could not be checked because "
+            "the configuration could not be read completely. This is not "
+            "proof that they were removed; valid remaining entries still "
+            "load at runtime.",
+            len(stored_protected),
+        )
+
+
 def _check_config_integrity(
     config_path: Path,
-    raw_yaml_text: str,
+    inspection: ConfigInspection,
     validated_config: dict[str, Any],
     integrity_check: bool,
 ) -> None:
-    """Run integrity checks: hash comparison and protected pattern verification."""
+    """Run integrity checks: hash comparison and protected pattern verification.
+
+    Only a complete inspection may update the stored baseline. Incomplete
+    reads keep the previous metadata and report what could not be verified.
+    """
     if not integrity_check:
         return
 
     hash_path = _resolve_hash_path(config_path)
     previous = _load_hash_data(hash_path)
-    current_hash = _compute_config_hash(raw_yaml_text)
+
+    if not inspection.complete:
+        _report_incomplete_integrity(config_path, inspection, previous)
+        return
+
+    if inspection.raw is None and not previous:
+        # First run with no policy: stay quiet and write no metadata.
+        return
+
+    current_hash = _compute_config_hash(_load_raw_config_text(config_path))
 
     # Check config hash delta
     previous_hash = previous.get("config_hash")
@@ -1587,16 +1752,6 @@ def _check_config_integrity(
     # Check protected patterns
     _check_protected_patterns(validated_config, previous)
 
-    # Collect protected pattern hashes to store
-    protected_hashes = {}
-    for section in ("patterns", "allow_patterns", "deny_patterns"):
-        entries = validated_config.get(section, [])
-        for index, entry in enumerate(entries):
-            if entry.get("protected") and entry.get("enabled", True):
-                protected_hashes[f"{index}:{entry['description']}"] = hashlib.sha256(
-                    entry["pattern"].encode("utf-8")
-                ).hexdigest()
-
     # Save updated hash data
     new_data = {
         "config_hash": current_hash,
@@ -1605,7 +1760,7 @@ def _check_config_integrity(
             "allow_patterns": len(validated_config.get("allow_patterns", [])),
             "deny_patterns": len(validated_config.get("deny_patterns", [])),
         },
-        "protected": protected_hashes,
+        "protected": _protected_snapshot(validated_config),
     }
     _save_hash_data(hash_path, new_data)
 
@@ -1676,15 +1831,12 @@ def load_config(force: bool = False, integrity_check: bool = True) -> dict[str, 
     inspection = inspect_config(path)
     result = inspection.config
 
-    # Preserve the historical integrity trigger: only run when the loader
-    # produced raw data (a missing or unparseable source never wrote a
-    # baseline). Diagnostics collected by the inspection are already logged
-    # as they were found; none are discarded here.
-    if inspection.raw is not None and integrity_check:
+    # Integrity is detective, not preventive: an incomplete read still keeps
+    # its valid survivors, but only a complete inspection may update the
+    # stored baseline (see _check_config_integrity).
+    if integrity_check:
         try:
-            raw_text = _load_raw_config_text(path)
-            if raw_text:
-                _check_config_integrity(path, raw_text, result, integrity_check)
+            _check_config_integrity(path, inspection, result, integrity_check)
         except OSError:
             logger.warning(
                 "custom-dangerous-patterns: unable to read config for "
