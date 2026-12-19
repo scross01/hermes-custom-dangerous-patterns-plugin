@@ -2728,7 +2728,7 @@ def test_integrity_boundary_recovery_after_failed_read(
     monkeypatch, tmp_path, caplog
 ):
     """A later complete read restores normal baseline updates."""
-    from config import _load_hash_data
+    from config import _load_hash_data, _parse_protected_record
 
     config_path = tmp_path / "custom-dangerous-patterns.yaml"
     config_path.write_text("{{{{ not yaml", encoding="utf-8")
@@ -2748,7 +2748,10 @@ def test_integrity_boundary_recovery_after_failed_read(
 
     assert not any("UNVERIFIABLE" in r.message for r in caplog.records)
     metadata = _load_hash_data(hash_path)
-    assert list(metadata["protected"]) == ["0:Protected rule"]
+    assert metadata["protected_format"] == 2
+    assert [
+        _parse_protected_record(key)[:2] for key in metadata["protected"]
+    ] == [("patterns", "Protected rule")]
 
 
 def test_integrity_boundary_repeated_failed_reads_keep_warning(
@@ -2788,3 +2791,561 @@ def test_integrity_boundary_disabled_skips_all_hash_io(
     config_module.load_config(force=True, integrity_check=False)
 
     assert calls == []
+
+
+# ---------------------------------------------------------------------------
+# Protected pattern identity and migration (plan 010)
+# ---------------------------------------------------------------------------
+
+
+def _protected_entry(
+    pattern: str,
+    description: str,
+    *,
+    enabled: bool = True,
+    protected: bool = True,
+) -> dict:
+    entry: dict = {
+        "pattern": pattern,
+        "description": description,
+        "protected": protected,
+    }
+    if not enabled:
+        entry["enabled"] = False
+    return entry
+
+
+def _write_policy(
+    path: Path,
+    *,
+    patterns: list[dict] | None = None,
+    allow: list[dict] | None = None,
+    deny: list[dict] | None = None,
+) -> None:
+    """Write a three-section policy as JSON (a YAML subset)."""
+    path.write_text(
+        json.dumps(
+            {
+                "patterns": patterns or [],
+                "allow_patterns": allow or [],
+                "deny_patterns": deny or [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def _metadata(tmp_path: Path) -> dict:
+    from config import _load_hash_data
+
+    return _load_hash_data(tmp_path / ".custom-patterns-hash")
+
+
+def _protected_alarms(caplog) -> list[str]:
+    return [
+        record.message
+        for record in caplog.records
+        if "PROTECTED PATTERN MISSING" in record.message
+        or "PROTECTED PATTERN MODIFIED" in record.message
+    ]
+
+
+def _seed_v2(monkeypatch, tmp_path: Path, config_path: Path, **sections) -> None:
+    _write_policy(config_path, **sections)
+    _load_with_override(monkeypatch, config_path)
+    assert _metadata(tmp_path)["protected_format"] == 2
+
+
+def test_protected_identity_reorder_and_insertion_stable(
+    monkeypatch, tmp_path, caplog
+):
+    """After a v2 seed, reordering and unrelated insertion cause no alarms."""
+    config_path = tmp_path / "custom-dangerous-patterns.yaml"
+    _seed_v2(
+        monkeypatch,
+        tmp_path,
+        config_path,
+        patterns=[
+            _protected_entry(r"\balpha\b", "alpha"),
+            _protected_entry(r"\bbeta\b", "beta"),
+        ],
+    )
+
+    _write_policy(
+        config_path,
+        patterns=[
+            _protected_entry(r"\bgamma\b", "gamma"),
+            _protected_entry(r"\bbeta\b", "beta"),
+            _protected_entry(r"\balpha\b", "alpha"),
+        ],
+    )
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        _load_with_override(monkeypatch, config_path)
+
+    assert _protected_alarms(caplog) == []
+
+
+def test_protected_identity_cross_section_equal_description_independent(
+    monkeypatch, tmp_path, caplog
+):
+    """Equal descriptions in different sections never overwrite each other."""
+    config_path = tmp_path / "custom-dangerous-patterns.yaml"
+    _seed_v2(
+        monkeypatch,
+        tmp_path,
+        config_path,
+        patterns=[_protected_entry(r"\balpha\b", "same")],
+        deny=[_protected_entry(r"\bbeta\b", "same")],
+    )
+    assert len(_metadata(tmp_path)["protected"]) == 2
+
+    _write_policy(
+        config_path,
+        patterns=[_protected_entry(r"\balpha\b", "same")],
+        deny=[],
+    )
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        _load_with_override(monkeypatch, config_path)
+
+    alarms = _protected_alarms(caplog)
+    assert len(alarms) == 1
+    assert "deny_patterns:same" in alarms[0]
+    assert "patterns:same" not in alarms[0].replace("deny_patterns:same", "")
+
+
+def test_protected_identity_duplicate_descriptions_stay_distinct(
+    monkeypatch, tmp_path, caplog
+):
+    """Two rules with one description but different regexes are two records."""
+    config_path = tmp_path / "custom-dangerous-patterns.yaml"
+    _seed_v2(
+        monkeypatch,
+        tmp_path,
+        config_path,
+        patterns=[
+            _protected_entry(r"\balpha\b", "dup"),
+            _protected_entry(r"\bbeta\b", "dup"),
+        ],
+    )
+    assert len(_metadata(tmp_path)["protected"]) == 2
+
+    _write_policy(
+        config_path, patterns=[_protected_entry(r"\balpha\b", "dup")]
+    )
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        _load_with_override(monkeypatch, config_path)
+
+    alarms = _protected_alarms(caplog)
+    assert len(alarms) == 1
+    assert "PROTECTED PATTERN MISSING" in alarms[0]
+    assert "PROTECTED PATTERN MODIFIED" not in alarms[0]
+
+
+def test_protected_identity_unchanged_glob_key_stable(
+    monkeypatch, tmp_path, caplog
+):
+    """An unchanged glob-derived identity survives a reload without alarms."""
+    config_path = tmp_path / "custom-dangerous-patterns.yaml"
+    _seed_v2(
+        monkeypatch,
+        tmp_path,
+        config_path,
+        patterns=[{"glob": "az *", "description": "az", "protected": True}],
+    )
+
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        _load_with_override(monkeypatch, config_path)
+
+    assert _protected_alarms(caplog) == []
+
+
+def test_protected_identity_regenerated_glob_reports_modified(
+    monkeypatch, tmp_path, caplog
+):
+    """A changed generated regex is a MODIFIED protected rule, not a pass."""
+    import hashlib
+
+    config_path = tmp_path / "custom-dangerous-patterns.yaml"
+    _write_policy(
+        config_path,
+        patterns=[{"glob": "az *", "description": "az", "protected": True}],
+    )
+    old_digest = hashlib.sha256(br"\bold-az-regex\b").hexdigest()
+    key = json.dumps(
+        ["patterns", "az", old_digest],
+        ensure_ascii=True,
+        separators=(",", ":"),
+    )
+    (tmp_path / ".custom-patterns-hash").write_text(
+        json.dumps(
+            {
+                "config_hash": "legacy",
+                "protected_format": 2,
+                "protected": {key: old_digest},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with caplog.at_level("WARNING"):
+        _load_with_override(monkeypatch, config_path)
+
+    alarms = _protected_alarms(caplog)
+    assert len(alarms) == 1
+    assert "PROTECTED PATTERN MODIFIED" in alarms[0]
+
+
+def test_protected_identity_explicit_pattern_ignores_glob_changes(
+    monkeypatch, tmp_path, caplog
+):
+    """A historical explicit pattern stays authoritative beside a glob."""
+    config_path = tmp_path / "custom-dangerous-patterns.yaml"
+    historical = r"\baz(?!/)(?:\s+\S+)?"
+    _seed_v2(
+        monkeypatch,
+        tmp_path,
+        config_path,
+        patterns=[
+            {
+                "pattern": historical,
+                "glob": "az *",
+                "description": "az",
+                "protected": True,
+            }
+        ],
+    )
+
+    _write_policy(
+        config_path,
+        patterns=[
+            {
+                "pattern": historical,
+                "glob": "az **",
+                "description": "az",
+                "protected": True,
+            }
+        ],
+    )
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        _load_with_override(monkeypatch, config_path)
+
+    assert _protected_alarms(caplog) == []
+
+
+def test_protected_identity_colon_quote_unicode_labels(
+    monkeypatch, tmp_path, caplog
+):
+    """Descriptions with separators, quotes and unicode round-trip exactly."""
+    from config import _parse_protected_record
+
+    labels = ["colon:label", 'quote"label', "unicode-é-⚡"]
+    config_path = tmp_path / "custom-dangerous-patterns.yaml"
+    _seed_v2(
+        monkeypatch,
+        tmp_path,
+        config_path,
+        patterns=[
+            _protected_entry(f"\\bword{index}\\b", label)
+            for index, label in enumerate(labels)
+        ],
+    )
+
+    stored = _metadata(tmp_path)["protected"]
+    assert len(stored) == len(labels)
+    decoded = {_parse_protected_record(key)[1] for key in stored}
+    assert decoded == set(labels)
+
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        _load_with_override(monkeypatch, config_path)
+    assert _protected_alarms(caplog) == []
+
+
+def test_protected_identity_regex_only_edit_is_modified(
+    monkeypatch, tmp_path, caplog
+):
+    """A unique same-description rule with a changed regex is MODIFIED."""
+    config_path = tmp_path / "custom-dangerous-patterns.yaml"
+    _seed_v2(
+        monkeypatch,
+        tmp_path,
+        config_path,
+        patterns=[_protected_entry(r"\balpha\b", "alpha rule")],
+    )
+
+    _write_policy(
+        config_path, patterns=[_protected_entry(r"\balpha2\b", "alpha rule")]
+    )
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        _load_with_override(monkeypatch, config_path)
+
+    alarms = _protected_alarms(caplog)
+    assert len(alarms) == 1
+    assert "PROTECTED PATTERN MODIFIED" in alarms[0]
+    assert "alpha rule" in alarms[0]
+
+
+def test_protected_identity_description_only_edit_is_modified(
+    monkeypatch, tmp_path, caplog
+):
+    """A unique same-regex rule with a changed description is MODIFIED."""
+    config_path = tmp_path / "custom-dangerous-patterns.yaml"
+    _seed_v2(
+        monkeypatch,
+        tmp_path,
+        config_path,
+        patterns=[_protected_entry(r"\balpha\b", "old label")],
+    )
+
+    _write_policy(
+        config_path, patterns=[_protected_entry(r"\balpha\b", "new label")]
+    )
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        _load_with_override(monkeypatch, config_path)
+
+    alarms = _protected_alarms(caplog)
+    assert len(alarms) == 1
+    assert "PROTECTED PATTERN MODIFIED" in alarms[0]
+    assert "old label" in alarms[0]
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        _protected_entry(r"\balpha\b", "alpha", enabled=False),
+        _protected_entry(r"\balpha\b", "alpha", protected=False),
+        None,
+    ],
+    ids=["disabled", "unprotected", "removed"],
+)
+def test_protected_identity_disable_unprotect_remove_is_missing(
+    monkeypatch, tmp_path, caplog, entry
+):
+    """Only active protected entries count; everything else is MISSING."""
+    config_path = tmp_path / "custom-dangerous-patterns.yaml"
+    _seed_v2(
+        monkeypatch,
+        tmp_path,
+        config_path,
+        patterns=[_protected_entry(r"\balpha\b", "alpha")],
+    )
+
+    _write_policy(config_path, patterns=[] if entry is None else [entry])
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        _load_with_override(monkeypatch, config_path)
+
+    alarms = _protected_alarms(caplog)
+    assert len(alarms) == 1
+    assert "PROTECTED PATTERN MISSING" in alarms[0]
+    assert "PROTECTED PATTERN MODIFIED" not in alarms[0]
+
+
+def test_protected_identity_ambiguous_change_is_missing(
+    monkeypatch, tmp_path, caplog
+):
+    """Two old rules and one new rule can never be guessed into a pair."""
+    config_path = tmp_path / "custom-dangerous-patterns.yaml"
+    _seed_v2(
+        monkeypatch,
+        tmp_path,
+        config_path,
+        patterns=[
+            _protected_entry(r"\balpha\b", "dup"),
+            _protected_entry(r"\bbeta\b", "dup"),
+        ],
+    )
+
+    _write_policy(config_path, patterns=[_protected_entry(r"\bgamma\b", "dup")])
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        _load_with_override(monkeypatch, config_path)
+
+    alarms = _protected_alarms(caplog)
+    assert len(alarms) == 1
+    assert "PROTECTED PATTERN MISSING" in alarms[0]
+    assert "PROTECTED PATTERN MODIFIED" not in alarms[0]
+
+
+def test_protected_identity_legacy_unchanged_migrates(
+    monkeypatch, tmp_path, caplog
+):
+    """Legacy metadata is evaluated once, then migrated to v2."""
+    import hashlib
+
+    config_path = tmp_path / "custom-dangerous-patterns.yaml"
+    _write_policy(
+        config_path, patterns=[_protected_entry(r"\balpha\b", "alpha")]
+    )
+    _seed_hash(
+        config_path,
+        protected={
+            "0:alpha": hashlib.sha256(br"\balpha\b").hexdigest(),
+        },
+    )
+
+    with caplog.at_level("WARNING"):
+        _load_with_override(monkeypatch, config_path)
+
+    assert _protected_alarms(caplog) == []
+    messages = [record.message for record in caplog.records]
+    assert any("migrating legacy protected metadata" in m for m in messages)
+    assert _metadata(tmp_path)["protected_format"] == 2
+
+
+def test_protected_identity_legacy_changed_reports_modified(
+    monkeypatch, tmp_path, caplog
+):
+    """Legacy signal is kept: a changed regex still reports MODIFIED."""
+    import hashlib
+
+    config_path = tmp_path / "custom-dangerous-patterns.yaml"
+    _write_policy(
+        config_path, patterns=[_protected_entry(r"\balpha\b", "alpha")]
+    )
+    _seed_hash(
+        config_path,
+        protected={"0:alpha": hashlib.sha256(br"\bOLD\b").hexdigest()},
+    )
+
+    with caplog.at_level("WARNING"):
+        _load_with_override(monkeypatch, config_path)
+
+    alarms = _protected_alarms(caplog)
+    assert len(alarms) == 1
+    assert "PROTECTED PATTERN MODIFIED" in alarms[0]
+    messages = [record.message for record in caplog.records]
+    assert any("migrating legacy protected metadata" in m for m in messages)
+
+
+def test_protected_identity_incomplete_migration_keeps_legacy_bytes(
+    monkeypatch, tmp_path, caplog
+):
+    """An incomplete read never rewrites legacy metadata."""
+    config_path = tmp_path / "custom-dangerous-patterns.yaml"
+    config_path.write_text("{{{{ not yaml", encoding="utf-8")
+    hash_path = _seed_hash(config_path, protected={"0:alpha": "deadbeef"})
+    baseline = hash_path.read_bytes()
+
+    with caplog.at_level("WARNING"):
+        _load_with_override(monkeypatch, config_path)
+
+    assert any("UNVERIFIABLE" in r.message for r in caplog.records)
+    assert hash_path.read_bytes() == baseline
+
+
+def test_protected_identity_future_format_keeps_metadata(
+    monkeypatch, tmp_path, caplog
+):
+    """An unknown future format is reported, never overwritten."""
+    config_path = tmp_path / "custom-dangerous-patterns.yaml"
+    _write_policy(config_path, patterns=[_protected_entry(r"\balpha\b", "alpha")])
+    hash_path = tmp_path / ".custom-patterns-hash"
+    hash_path.write_text(
+        json.dumps(
+            {
+                "config_hash": "future",
+                "protected_format": 3,
+                "protected": {"opaque": "data"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    baseline = hash_path.read_bytes()
+
+    with caplog.at_level("WARNING"):
+        _load_with_override(monkeypatch, config_path)
+
+    assert any(
+        "UNVERIFIABLE" in r.message and "format 3" in r.message
+        for r in caplog.records
+    )
+    assert hash_path.read_bytes() == baseline
+
+
+@pytest.mark.parametrize(
+    "key, value",
+    [
+        ("{not-json", "a" * 64),
+        (json.dumps(["patterns", "label"]), "a" * 64),
+        (json.dumps(["patterns", 1, "a" * 64]), "a" * 64),
+        (json.dumps(["mystery", "label", "a" * 64]), "a" * 64),
+        (json.dumps(["patterns", "label", "a" * 64]), "b" * 64),
+        (json.dumps(["patterns", "label", "not-a-digest"]), "not-a-digest"),
+    ],
+    ids=[
+        "invalid-json",
+        "wrong-length",
+        "wrong-type",
+        "unknown-section",
+        "digest-mismatch",
+        "non-hex-digest",
+    ],
+)
+def test_protected_identity_malformed_v2_record_keeps_metadata(
+    monkeypatch, tmp_path, caplog, key, value
+):
+    """Malformed v2 records are unverifiable and preserve the baseline."""
+    config_path = tmp_path / "custom-dangerous-patterns.yaml"
+    _write_policy(config_path, patterns=[_protected_entry(r"\balpha\b", "alpha")])
+    hash_path = tmp_path / ".custom-patterns-hash"
+    hash_path.write_text(
+        json.dumps(
+            {
+                "config_hash": "legacy",
+                "protected_format": 2,
+                "protected": {key: value},
+            }
+        ),
+        encoding="utf-8",
+    )
+    baseline = hash_path.read_bytes()
+
+    with caplog.at_level("WARNING"):
+        _load_with_override(monkeypatch, config_path)
+
+    assert any("UNVERIFIABLE" in r.message for r in caplog.records)
+    assert hash_path.read_bytes() == baseline
+
+
+def test_protected_identity_identical_duplicates_collapse():
+    """Equal rules collapse in one section and stay separate across sections."""
+    from config import _protected_snapshot
+
+    entry = _protected_entry(r"\balpha\b", "alpha")
+    snapshot = _protected_snapshot(
+        {
+            "patterns": [entry, dict(entry)],
+            "allow_patterns": [],
+            "deny_patterns": [dict(entry)],
+        }
+    )
+
+    assert len(snapshot) == 2
+
+
+def test_protected_identity_repeated_load_is_byte_stable(
+    monkeypatch, tmp_path, caplog
+):
+    """A second complete load rewrites the same baseline bytes."""
+    config_path = tmp_path / "custom-dangerous-patterns.yaml"
+    _seed_v2(
+        monkeypatch,
+        tmp_path,
+        config_path,
+        patterns=[_protected_entry(r"\balpha\b", "alpha")],
+    )
+    hash_path = tmp_path / ".custom-patterns-hash"
+    first = hash_path.read_bytes()
+
+    with caplog.at_level("WARNING"):
+        _load_with_override(monkeypatch, config_path)
+
+    assert hash_path.read_bytes() == first

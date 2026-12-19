@@ -1509,6 +1509,19 @@ def _load_hash_data(hash_path: Path) -> dict[str, Any]:
                 hash_path,
             )
 
+    protected_format = decoded.get("protected_format")
+    if protected_format is not None:
+        if isinstance(protected_format, int) and not isinstance(
+            protected_format, bool
+        ):
+            data["protected_format"] = protected_format
+        else:
+            logger.warning(
+                "custom-dangerous-patterns: ignoring malformed "
+                "'protected_format' in hash file at %s",
+                hash_path,
+            )
+
     pattern_counts = decoded.get("pattern_counts")
     if pattern_counts is not None:
         valid_counts: dict[str, int] = {}
@@ -1567,11 +1580,52 @@ def _save_hash_data(hash_path: Path, data: dict[str, Any]) -> None:
         )
 
 
-def _protected_snapshot(validated_config: dict[str, Any]) -> dict[str, str]:
-    """Return active protected entries keyed by section-local identity.
+def _protected_digest(pattern: str) -> str:
+    """Return the SHA-256 hex digest of a protected regex."""
+    return hashlib.sha256(pattern.encode("utf-8")).hexdigest()
 
-    The value is the SHA-256 of the effective regex. Malformed sections or
-    entries are skipped: this snapshot is diagnostic data, never a load gate.
+
+def _protected_snapshot(validated_config: dict[str, Any]) -> dict[str, str]:
+    """Return active protected entries keyed by section-aware identity.
+
+    The key is ``json.dumps([section, description, regex_sha256])`` with
+    compact separators and ASCII escaping, so colons, quotes and unicode in a
+    description cannot collide. The value is the same regex digest. Identical
+    duplicate rules within one section collapse (they are one effective
+    protection); equal rules in different sections stay distinct.
+    """
+    snapshot: dict[str, str] = {}
+    for section in _KNOWN_SECTIONS:
+        entries = validated_config.get(section, [])
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            pattern = entry.get("pattern")
+            if not isinstance(pattern, str):
+                continue
+            if not (entry.get("protected") and entry.get("enabled", True)):
+                continue
+            digest = _protected_digest(pattern)
+            description = entry.get("description", "")
+            if not isinstance(description, str):
+                description = str(description)
+            key = json.dumps(
+                [section, description, digest],
+                ensure_ascii=True,
+                separators=(",", ":"),
+            )
+            snapshot[key] = digest
+    return snapshot
+
+
+def _legacy_protected_snapshot(validated_config: dict[str, Any]) -> dict[str, str]:
+    """Return the pre-v2 index-prefixed protected snapshot.
+
+    Kept only to evaluate legacy metadata once before migrating it. Indices
+    restart in every section, which is exactly the collision the old format
+    could not detect.
     """
     snapshot: dict[str, str] = {}
     for section in _KNOWN_SECTIONS:
@@ -1585,48 +1639,40 @@ def _protected_snapshot(validated_config: dict[str, Any]) -> dict[str, str]:
             if not isinstance(pattern, str):
                 continue
             if entry.get("protected") and entry.get("enabled", True):
-                key = f"{index}:{entry.get('description', '')}"
-                snapshot[key] = hashlib.sha256(pattern.encode("utf-8")).hexdigest()
+                snapshot[f"{index}:{entry.get('description', '')}"] = (
+                    _protected_digest(pattern)
+                )
     return snapshot
 
 
-def _check_protected_patterns(
-    validated_config: dict[str, Any],
-    previous_hash_data: dict[str, Any],
-) -> None:
-    """Verify protected patterns are present and unmodified.
+def _parse_protected_record(key: str) -> tuple[str, str, str] | None:
+    """Decode one v2 protected key into ``(section, description, digest)``."""
+    import re
 
-    Protected patterns must exist in the config and their regex must
-    match the stored hash from the previous session. Malformed metadata or
-    entries are ignored instead of raising: this helper is a detective
-    check, never a load gate.
-    """
-    stored_protected = previous_hash_data.get("protected", {})
-    if not isinstance(stored_protected, dict):
-        logger.warning(
-            "custom-dangerous-patterns: ignoring malformed protected metadata"
-        )
-        return
-    if not stored_protected:
-        return  # No previously recorded protected patterns
+    try:
+        decoded = json.loads(key)
+    except (TypeError, ValueError):
+        return None
+    if (
+        not isinstance(decoded, list)
+        or len(decoded) != 3
+        or not all(isinstance(part, str) for part in decoded)
+    ):
+        return None
+    section, description, digest = decoded
+    if section not in _KNOWN_SECTIONS:
+        return None
+    if re.fullmatch(r"[0-9a-fA-F]{64}", digest) is None:
+        return None
+    return section, description, digest
 
-    # Collect current protected patterns with index-prefixed keys
-    current = _protected_snapshot(validated_config)
 
-    # Check for missing protected patterns
-    missing = []
-    modified = []
-    for desc, expected_hash in stored_protected.items():
-        if not isinstance(desc, str) or not isinstance(expected_hash, str):
-            logger.warning(
-                "custom-dangerous-patterns: ignoring malformed protected record"
-            )
-            continue
-        if desc not in current:
-            missing.append(desc)
-        elif current[desc] != expected_hash:
-            modified.append(desc)
+def _protected_label(record: tuple[str, str, str]) -> str:
+    section, description, _digest = record
+    return f"{section}:{description}"
 
+
+def _log_protected_results(missing: list[str], modified: list[str]) -> None:
     if missing:
         logger.critical(
             "custom-dangerous-patterns: PROTECTED PATTERN MISSING: %s. "
@@ -1643,6 +1689,166 @@ def _check_protected_patterns(
             "has changed. Review the changes in ~/.hermes/custom-dangerous-patterns.yaml.",
             ", ".join(modified),
         )
+
+
+def _pair_modified_protected(
+    old_records: dict[str, tuple[str, str, str]],
+    new_records: dict[str, tuple[str, str, str]],
+) -> tuple[list[tuple[str, str, str]], list[tuple[str, str, str]]]:
+    """Classify unmatched v2 records as missing or modified.
+
+    A pair is MODIFIED only when it is unique one-to-one within its
+    ``(section, description)`` group and its regex changed, or within its
+    ``(section, regex)`` group and its description changed. Ambiguous
+    candidates are never guessed: the old record stays MISSING.
+    """
+
+    def index(
+        records: dict[str, tuple[str, str, str]], field: int
+    ) -> dict[tuple[str, str], list[str]]:
+        grouped: dict[tuple[str, str], list[str]] = {}
+        for key, record in records.items():
+            grouped.setdefault((record[0], record[field]), []).append(key)
+        return grouped
+
+    def unique_pairs(
+        old_index: dict[tuple[str, str], list[str]],
+        new_index: dict[tuple[str, str], list[str]],
+        changed,
+    ) -> set[tuple[str, str]]:
+        pairs: set[tuple[str, str]] = set()
+        for coord, old_keys in old_index.items():
+            new_keys = new_index.get(coord, [])
+            if len(old_keys) != 1 or len(new_keys) != 1:
+                continue
+            old_key, new_key = old_keys[0], new_keys[0]
+            if changed(old_records[old_key], new_records[new_key]):
+                pairs.add((old_key, new_key))
+        return pairs
+
+    candidates = unique_pairs(
+        index(old_records, 1),
+        index(new_records, 1),
+        lambda old, new: old[2] != new[2],
+    ) | unique_pairs(
+        index(old_records, 2),
+        index(new_records, 2),
+        lambda old, new: old[1] != new[1],
+    )
+
+    old_uses: dict[str, int] = {}
+    new_uses: dict[str, int] = {}
+    for old_key, new_key in candidates:
+        old_uses[old_key] = old_uses.get(old_key, 0) + 1
+        new_uses[new_key] = new_uses.get(new_key, 0) + 1
+    pairs = {
+        (old_key, new_key)
+        for old_key, new_key in candidates
+        if old_uses[old_key] == 1 and new_uses[new_key] == 1
+    }
+
+    paired_old = {old_key for old_key, _ in pairs}
+    missing = [
+        record for key, record in old_records.items() if key not in paired_old
+    ]
+    modified = [old_records[old_key] for old_key, _ in sorted(pairs)]
+    return missing, modified
+
+
+def _check_protected_patterns(
+    validated_config: dict[str, Any],
+    previous_hash_data: dict[str, Any],
+) -> bool:
+    """Verify protected patterns are present and unmodified.
+
+    Returns False when the stored protection state cannot be verified
+    (malformed or unsupported metadata): callers must then keep the existing
+    metadata instead of reseeding it. Returns True otherwise, including when
+    nothing is stored yet. Never raises: this is a detective check, never a
+    load gate.
+    """
+    stored_protected = previous_hash_data.get("protected", {})
+    if not isinstance(stored_protected, dict):
+        logger.warning(
+            "custom-dangerous-patterns: ignoring malformed protected metadata"
+        )
+        return False
+
+    protected_format = previous_hash_data.get("protected_format")
+    if protected_format is not None and protected_format != 2:
+        logger.warning(
+            "custom-dangerous-patterns: PROTECTED PATTERN STATE UNVERIFIABLE: "
+            "unsupported protected metadata format %r; keeping the existing "
+            "baseline.",
+            protected_format,
+        )
+        return False
+
+    if not stored_protected:
+        return True  # No previously recorded protected patterns
+
+    if protected_format == 2:
+        stored_records: dict[str, tuple[str, str, str]] = {}
+        malformed = 0
+        for key, expected_digest in stored_protected.items():
+            record = _parse_protected_record(key)
+            if record is None or record[2] != expected_digest:
+                malformed += 1
+                continue
+            stored_records[key] = record
+        if malformed:
+            logger.warning(
+                "custom-dangerous-patterns: PROTECTED PATTERN STATE "
+                "UNVERIFIABLE: %d malformed protected record(s) in the stored "
+                "baseline; keeping it.",
+                malformed,
+            )
+            return False
+
+        current_records: dict[str, tuple[str, str, str]] = {}
+        for key in _protected_snapshot(validated_config):
+            record = _parse_protected_record(key)
+            if record is not None:
+                current_records[key] = record
+
+        matched = {key for key in stored_records if key in current_records}
+        old_rest = {
+            key: record for key, record in stored_records.items() if key not in matched
+        }
+        new_rest = {
+            key: record for key, record in current_records.items() if key not in matched
+        }
+        missing, modified = _pair_modified_protected(old_rest, new_rest)
+        _log_protected_results(
+            [_protected_label(record) for record in missing],
+            [_protected_label(record) for record in modified],
+        )
+        return True
+
+    # Legacy metadata: no section identity. Evaluate the old index algorithm
+    # once to keep its available signal, then migrate on this complete load.
+    legacy_current = _legacy_protected_snapshot(validated_config)
+    missing = []
+    modified = []
+    for desc, expected_hash in stored_protected.items():
+        if not isinstance(desc, str) or not isinstance(expected_hash, str):
+            logger.warning(
+                "custom-dangerous-patterns: ignoring malformed protected record"
+            )
+            continue
+        if desc not in legacy_current:
+            missing.append(desc)
+        elif legacy_current[desc] != expected_hash:
+            modified.append(desc)
+
+    _log_protected_results(missing, modified)
+    logger.warning(
+        "custom-dangerous-patterns: migrating legacy protected metadata: "
+        "legacy records lack section identity, so collision-free coverage "
+        "cannot be proven. Writing a section-aware snapshot after this "
+        "complete load."
+    )
+    return True
 
 
 def _report_incomplete_integrity(
@@ -1749,8 +1955,10 @@ def _check_config_integrity(
             config_path,
         )
 
-    # Check protected patterns
-    _check_protected_patterns(validated_config, previous)
+    # Check protected patterns. Unverifiable state keeps the old metadata:
+    # reseeding here would erase the only evidence an operator has.
+    if not _check_protected_patterns(validated_config, previous):
+        return
 
     # Save updated hash data
     new_data = {
@@ -1760,6 +1968,7 @@ def _check_config_integrity(
             "allow_patterns": len(validated_config.get("allow_patterns", [])),
             "deny_patterns": len(validated_config.get("deny_patterns", [])),
         },
+        "protected_format": 2,
         "protected": _protected_snapshot(validated_config),
     }
     _save_hash_data(hash_path, new_data)
