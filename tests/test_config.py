@@ -3331,6 +3331,374 @@ def test_protected_identity_identical_duplicates_collapse():
     assert len(snapshot) == 2
 
 
+# ---------------------------------------------------------------------------
+# Atomic persistence (plan 011)
+# ---------------------------------------------------------------------------
+
+
+def _tmp_artifacts(directory: Path) -> list[Path]:
+    return [p for p in directory.iterdir() if p.name.endswith(".tmp")]
+
+
+def test_atomic_persistence_preserves_existing_mode(tmp_path):
+    import stat
+
+    from config import _write_yaml
+
+    target = tmp_path / "config.yaml"
+    target.write_text("patterns: []\n", encoding="utf-8")
+    target.chmod(0o640)
+
+    _write_yaml({"patterns": [{"pattern": r"\becho\b", "description": "Echo"}]}, target)
+
+    assert "echo" in target.read_text(encoding="utf-8")
+    assert stat.S_IMODE(target.stat().st_mode) == 0o640
+    assert _tmp_artifacts(tmp_path) == []
+
+
+def test_atomic_persistence_new_file_is_owner_only(tmp_path):
+    import stat
+
+    from config import _write_yaml
+
+    target = tmp_path / "config.yaml"
+    _write_yaml({"patterns": []}, target)
+
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+
+def test_atomic_persistence_encoding_failure_keeps_bytes(tmp_path):
+    from config import _atomic_write_text
+
+    target = tmp_path / "config.yaml"
+    target.write_text("original\n", encoding="utf-8")
+
+    with pytest.raises(OSError) as excinfo:
+        _atomic_write_text(target, "\ud800")
+
+    assert isinstance(excinfo.value.__cause__, UnicodeError)
+    assert target.read_text(encoding="utf-8") == "original\n"
+    assert _tmp_artifacts(tmp_path) == []
+
+
+def test_atomic_persistence_replace_failure_keeps_bytes(tmp_path, monkeypatch):
+    import os
+    import stat
+
+    from config import _atomic_write_text
+
+    target = tmp_path / "config.yaml"
+    target.write_text("original\n", encoding="utf-8")
+    target.chmod(0o640)
+    before = target.read_bytes()
+
+    def fail_replace(src, dst):
+        raise OSError("replace failed (simulated)")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+
+    with pytest.raises(OSError, match="replace failed"):
+        _atomic_write_text(target, "replacement\n")
+
+    assert target.read_bytes() == before
+    assert stat.S_IMODE(target.stat().st_mode) == 0o640
+    assert _tmp_artifacts(tmp_path) == []
+
+
+def test_atomic_persistence_open_failure_cleans_tmp(tmp_path, monkeypatch):
+    import os
+
+    from config import _atomic_write_text
+
+    target = tmp_path / "config.yaml"
+    target.write_text("original\n", encoding="utf-8")
+
+    def fail_fdopen(fd, *args, **kwargs):
+        raise OSError("open failed (simulated)")
+
+    monkeypatch.setattr(os, "fdopen", fail_fdopen)
+
+    with pytest.raises(OSError, match="open failed"):
+        _atomic_write_text(target, "replacement\n")
+
+    assert target.read_text(encoding="utf-8") == "original\n"
+    assert _tmp_artifacts(tmp_path) == []
+
+
+def test_atomic_persistence_temp_file_is_never_yaml(tmp_path, monkeypatch):
+    import os
+
+    from config import _atomic_write_text
+
+    seen: list[str] = []
+    real_replace = os.replace
+
+    def spy(src, dst):
+        seen.extend(p.name for p in tmp_path.iterdir())
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", spy)
+    _atomic_write_text(tmp_path / "config.yaml", "patterns: []\n")
+
+    assert seen
+    assert all(not name.endswith((".yaml", ".yml")) for name in seen)
+    assert any(name.endswith(".tmp") for name in seen)
+
+
+def test_atomic_persistence_refuses_symlink(tmp_path):
+    from config import _atomic_write_text
+
+    victim = tmp_path / "victim.yaml"
+    victim.write_text("original\n", encoding="utf-8")
+    link = tmp_path / "config.yaml"
+    link.symlink_to(victim)
+
+    with pytest.raises(OSError, match="symlink"):
+        _atomic_write_text(link, "replacement\n")
+
+    assert victim.read_text(encoding="utf-8") == "original\n"
+    assert link.is_symlink()
+    assert _tmp_artifacts(tmp_path) == []
+
+
+def test_atomic_persistence_refuses_non_regular_destination(tmp_path):
+    from config import _atomic_write_text
+
+    target = tmp_path / "config.yaml"
+    target.mkdir()
+
+    with pytest.raises(OSError, match="non-regular"):
+        _atomic_write_text(target, "replacement\n")
+
+
+def test_atomic_persistence_append_preserves_comments_and_metadata(tmp_path):
+    from config import append_to_yaml_file
+
+    target = tmp_path / "99-custom.yaml"
+    target.write_text(
+        "# keep this comment\n"
+        "operator_note: keep-me\n"
+        "patterns:\n"
+        "  - pattern: '\\bvultr\\b'  # inline note\n"
+        "    description: Vultr\n",
+        encoding="utf-8",
+    )
+
+    append_to_yaml_file({"pattern": r"\baws\b", "description": "AWS"}, target)
+
+    text = target.read_text(encoding="utf-8")
+    assert "# keep this comment" in text
+    assert "operator_note: keep-me" in text
+    assert "# inline note" in text
+    assert "aws" in text
+    assert _tmp_artifacts(tmp_path) == []
+
+
+def test_atomic_persistence_append_refuses_malformed_document(tmp_path):
+    from config import append_to_yaml_file
+
+    target = tmp_path / "99-custom.yaml"
+    target.write_text("patterns: [unclosed\n", encoding="utf-8")
+    before = target.read_bytes()
+
+    with pytest.raises(OSError):
+        append_to_yaml_file({"pattern": r"\baws\b", "description": "AWS"}, target)
+
+    assert target.read_bytes() == before
+
+
+def test_atomic_persistence_remove_returns_true_after_write(tmp_path):
+    from config import remove_entry_from_file
+
+    target = tmp_path / "config.yaml"
+    target.write_text(
+        "# keep\npatterns:\n  - pattern: '\\becho\\b'\n    description: Echo\n",
+        encoding="utf-8",
+    )
+
+    assert remove_entry_from_file({"pattern": r"\becho\b"}, target) is True
+
+    text = target.read_text(encoding="utf-8")
+    assert "# keep" in text
+    assert "Echo" not in text
+    assert _tmp_artifacts(tmp_path) == []
+
+
+def test_atomic_persistence_remove_returns_false_when_absent(tmp_path):
+    from config import remove_entry_from_file
+
+    target = tmp_path / "config.yaml"
+    target.write_text(
+        "patterns:\n  - pattern: '\\becho\\b'\n    description: Echo\n",
+        encoding="utf-8",
+    )
+
+    assert remove_entry_from_file({"pattern": r"\bnope\b"}, target) is False
+
+
+def test_atomic_persistence_remove_write_failure_keeps_bytes(tmp_path, monkeypatch):
+    import config
+
+    target = tmp_path / "config.yaml"
+    target.write_text(
+        "patterns:\n  - pattern: '\\becho\\b'\n    description: Echo\n",
+        encoding="utf-8",
+    )
+    before = target.read_bytes()
+
+    def fail(*args, **kwargs):
+        raise OSError("write failed (simulated)")
+
+    monkeypatch.setattr(config, "_atomic_write_text", fail)
+
+    with pytest.raises(OSError, match="write failed"):
+        config.remove_entry_from_file({"pattern": r"\becho\b"}, target)
+
+    assert target.read_bytes() == before
+
+
+def test_atomic_persistence_remove_refuses_malformed_document(tmp_path):
+    from config import remove_entry_from_file
+
+    target = tmp_path / "config.yaml"
+    target.write_text("patterns: [unclosed\n", encoding="utf-8")
+    before = target.read_bytes()
+
+    with pytest.raises(OSError):
+        remove_entry_from_file({"pattern": r"\becho\b"}, target)
+
+    assert target.read_bytes() == before
+
+
+def test_atomic_persistence_remove_refuses_ambiguous_identity(tmp_path):
+    from config import remove_entry_from_file
+
+    target = tmp_path / "config.yaml"
+    target.write_text(
+        "patterns:\n"
+        "  - pattern: '\\becho\\b'\n"
+        "    description: First\n"
+        "  - pattern: '\\becho\\b'\n"
+        "    description: Second\n",
+        encoding="utf-8",
+    )
+    before = target.read_bytes()
+
+    with pytest.raises(OSError, match="ambiguous"):
+        remove_entry_from_file({"pattern": r"\becho\b"}, target)
+
+    assert target.read_bytes() == before
+
+
+def test_atomic_persistence_remove_refuses_unselected_protected(tmp_path):
+    from config import remove_entry_from_file
+
+    target = tmp_path / "config.yaml"
+    target.write_text(
+        "patterns:\n"
+        "  - pattern: '\\becho\\b'\n"
+        "    description: Protected echo\n"
+        "    protected: true\n",
+        encoding="utf-8",
+    )
+    before = target.read_bytes()
+
+    with pytest.raises(OSError, match="protected"):
+        remove_entry_from_file({"pattern": r"\becho\b"}, target)
+
+    assert target.read_bytes() == before
+
+
+def test_atomic_persistence_directory_save_preserves_sources_and_metadata(
+    tmp_path, caplog
+):
+    from config import inspect_config, save_config
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    directory.mkdir()
+    source = directory / "10-source.yaml"
+    source.write_text(
+        "# source comment\n"
+        "patterns:\n"
+        "  - pattern: '\\bvultr\\b'\n"
+        "    description: Vultr\n",
+        encoding="utf-8",
+    )
+    source_before = source.read_bytes()
+
+    cli_file = directory / "99-custom.yaml"
+    cli_file.write_text(
+        "# cli comment\n"
+        "operator_version: 7\n"
+        "patterns:\n"
+        "  - pattern: '\\baws\\b'  # aws note\n"
+        "    description: AWS\n"
+        "    owner: team-a\n",
+        encoding="utf-8",
+    )
+
+    config = inspect_config(directory).config
+    assert config is not None
+    for entry in config["patterns"]:
+        if entry["description"] == "Vultr":
+            entry["enabled"] = False
+
+    with caplog.at_level("INFO"):
+        save_config(config, directory)
+
+    assert source.read_bytes() == source_before
+    text = cli_file.read_text(encoding="utf-8")
+    assert "# cli comment" in text
+    assert "operator_version: 7" in text
+    assert "# aws note" in text
+    assert "owner: team-a" in text
+
+    reloaded = inspect_config(directory)
+    assert reloaded.complete
+    by_description = {e["description"]: e for e in reloaded.config["patterns"]}
+    assert by_description["AWS"]["enabled"] is True
+    assert by_description["Vultr"]["enabled"] is False
+    assert any(
+        "saved 2 changed entries" in record.getMessage() for record in caplog.records
+    )
+
+
+def test_atomic_persistence_directory_save_without_delta_keeps_bytes(tmp_path):
+    from config import inspect_config, save_config
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    directory.mkdir()
+    (directory / "10-source.yaml").write_text(
+        "patterns:\n  - pattern: '\\bvultr\\b'\n    description: Vultr\n",
+        encoding="utf-8",
+    )
+    cli_file = directory / "99-custom.yaml"
+    cli_file.write_text(
+        "# untouched\npatterns:\n  - pattern: '\\baws\\b'\n    description: AWS\n",
+        encoding="utf-8",
+    )
+    before = cli_file.read_bytes()
+
+    save_config(inspect_config(directory).config, directory)
+
+    assert cli_file.read_bytes() == before
+
+
+def test_atomic_persistence_directory_save_refuses_malformed_cli(tmp_path):
+    from config import _empty_config, save_config
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    directory.mkdir()
+    cli_file = directory / "99-custom.yaml"
+    cli_file.write_text("patterns: [unclosed\n", encoding="utf-8")
+    before = cli_file.read_bytes()
+
+    with pytest.raises(OSError):
+        save_config(_empty_config(), directory)
+
+    assert cli_file.read_bytes() == before
+
+
 def test_protected_identity_repeated_load_is_byte_stable(
     monkeypatch, tmp_path, caplog
 ):

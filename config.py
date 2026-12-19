@@ -10,9 +10,12 @@ Config path can be overridden via HERMES_CUSTOM_PATTERNS_PATH env var.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import os
+import stat
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -910,8 +913,11 @@ def _read_cli_source(
 
     from ruamel.yaml import YAML
 
+    yaml = YAML()
+    yaml.indent(mapping=2, sequence=4, offset=2)
+    yaml.default_flow_style = False
     try:
-        loaded = YAML(typ="safe").load(existing_text)
+        loaded = yaml.load(existing_text)
     except Exception as exc:
         raise OSError(
             f"refusing to rewrite {target}: existing file is not valid YAML"
@@ -924,6 +930,78 @@ def _read_cli_source(
             f"refusing to rewrite {target}: existing file is not a YAML mapping"
         )
     return loaded, _normalize_cli_source(loaded, target)
+
+
+def _normalize_legacy_glob_entries(document: dict[str, Any]) -> bool:
+    """Add the generated pattern to glob-only round-trip entries in place.
+
+    Older releases wrote ``glob`` without its generated ``pattern``. The
+    runtime already resolves it, but keeping the pair explicit makes the CLI
+    file stable across unrelated saves. Only the missing key is added; the
+    existing node (comments, description, glob) is preserved.
+
+    Returns True when at least one entry was completed.
+    """
+    changed = False
+    for section in _KNOWN_SECTIONS:
+        raw_section = document.get(section)
+        if not isinstance(raw_section, list):
+            continue
+        for raw_entry in raw_section:
+            if not isinstance(raw_entry, dict):
+                continue
+            if raw_entry.get("pattern") or not raw_entry.get("glob"):
+                continue
+            identity = _entry_identity(raw_entry)
+            if identity is None:
+                continue
+            raw_entry["pattern"] = identity
+            changed = True
+    return changed
+
+
+def _overlay_cli_delta(
+    document: dict[str, Any],
+    delta: dict[str, list[dict[str, Any]]],
+) -> dict[str, Any]:
+    """Overlay *delta* onto a round-trip CLI document by identity.
+
+    Unchanged entries stay as ruamel round-trip nodes, so their comments and
+    unknown metadata survive. A delta entry replaces the LAST matching
+    occurrence, which is the occurrence directory dedup selects.
+    """
+    output: dict[str, Any] = document if document else {}
+    for section in _KNOWN_SECTIONS:
+        delta_entries = delta.get(section, [])
+        if not delta_entries:
+            continue
+
+        raw_section = output.get(section)
+        if raw_section is None:
+            raw_section = []
+            output[section] = raw_section
+        if not isinstance(raw_section, list):
+            raise OSError(
+                f"refusing to rewrite CLI config: {section!r} is not a list"
+            )
+
+        last_index: dict[str, int] = {}
+        for index, raw_entry in enumerate(raw_section):
+            identity = _entry_identity(raw_entry)
+            if identity:
+                last_index[identity] = index
+
+        for entry in delta_entries:
+            identity = _pattern_key(entry)
+            if not identity:
+                continue
+            cleaned = _clean_for_serialization([entry])[0]
+            if identity in last_index:
+                raw_section[last_index[identity]] = cleaned
+            else:
+                raw_section.append(cleaned)
+                last_index[identity] = len(raw_section) - 1
+    return output
 
 
 def save_config(config_dict: dict[str, Any], path: Path | None = None) -> Path:
@@ -981,51 +1059,24 @@ def save_config(config_dict: dict[str, Any], path: Path | None = None) -> Path:
             baseline[section] = _dedup_entries(baseline[section])
         delta = _compute_delta(baseline, config_dict)
 
-        # Build output: start with the existing 99-custom.yaml mapping, overlay
-        # delta on top (delta replaces matching entries by effective-regex
-        # identity). This preserves pre-existing entries in 99-custom.yaml that
-        # haven't changed, preventing them from being lost on every rewrite.
-        output: dict[str, Any] = dict(existing_cli) if existing_cli else {}
-        for key in _KNOWN_SECTIONS:
-            delta_entries = delta.get(key, [])
-            existing_section = existing_cli_normalized.get(key, [])
-
-            if not delta_entries and not existing_section:
-                continue
-
-            if delta_entries:
-                # Replace matching entries in output with delta entries
-                delta_keys = {
-                    identity
-                    for entry in delta_entries
-                    if (identity := _pattern_key(entry))
-                }
-                filtered_existing = [
-                    entry
-                    for entry in existing_section
-                    if _pattern_key(entry) not in delta_keys
-                ]
-                combined = (
-                    _clean_for_serialization(filtered_existing)
-                    + _clean_for_serialization(delta_entries)
-                )
-            else:
-                # No delta changes — re-serialize the normalized entries.
-                combined = _clean_for_serialization(existing_section)
-
-            if combined:
-                output[key] = combined
-            elif key in output:
-                del output[key]
-
-        if not output:
-            # Nothing to write — no-op
+        normalized_legacy = _normalize_legacy_glob_entries(existing_cli)
+        if not any(delta.get(section) for section in _KNOWN_SECTIONS) and not normalized_legacy:
+            # Nothing changed: leave 99-custom.yaml byte-identical.
             return target
+
+        # Overlay the delta on the round-trip document: unchanged entries keep
+        # their comments and unknown metadata instead of being reconstructed
+        # from the normalized projection.
+        output = _overlay_cli_delta(existing_cli, delta)
 
         _write_yaml(output, target)
         logger.info(
             "custom-dangerous-patterns: saved %d changed entries to %s",
-            sum(len(v) for v in output.values()),
+            sum(
+                len(value)
+                for key, value in output.items()
+                if key in _KNOWN_SECTIONS and isinstance(value, list)
+            ),
             target,
         )
         return target
@@ -1268,40 +1319,91 @@ def _compute_delta(
     return delta
 
 
-def _write_yaml(output: dict[str, Any], path: Path) -> None:
-    """Write a YAML dict to disk atomically using ruamel.yaml."""
+def _serialize_yaml(document: Any) -> str:
+    """Serialize a YAML document to text in memory.
+
+    Every writer serializes before touching the destination, so a
+    serialization failure can never truncate an existing document.
+
+    Raises:
+        OSError: when ruamel cannot represent the document.
+    """
     from ruamel.yaml import YAML
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-
-    import tempfile
-
-    # Use NamedTemporaryFile instead of mktemp() to avoid a TOCTOU race
-    # condition (CodeQL py/insecure-temporary-file).  The file is created
-    # atomically inside the user's config directory, then renamed onto
-    # the target path for an atomic write.
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        suffix=".yaml",
-        dir=path.parent,
-        delete=False,
-        encoding="utf-8",
-    ) as tmp:
-        tmp_path = Path(tmp.name)
-        try:
-            yaml = YAML()
-            yaml.indent(mapping=2, sequence=4, offset=2)
-            yaml.default_flow_style = False
-            yaml.dump(output, tmp)
-        except Exception:
-            tmp_path.unlink()
-            raise
-
+    yaml = YAML()
+    yaml.indent(mapping=2, sequence=4, offset=2)
+    yaml.default_flow_style = False
+    buffer = io.StringIO()
     try:
-        tmp_path.replace(path)
-    except Exception:
-        tmp_path.unlink()
+        yaml.dump(document, buffer)
+    except Exception as exc:
+        raise OSError(f"failed to serialize YAML document: {exc}") from exc
+    return buffer.getvalue()
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically replace *path* with *text*.
+
+    The caller serializes the document in memory first. The new bytes are
+    written to a unique ``*.tmp`` file in the destination's parent and then
+    renamed over the destination, so a reader sees either the old or the new
+    document, never a partial one. Power-loss durability is not claimed.
+
+    Symlink and non-regular destinations are refused. An existing regular
+    file keeps its mode; a new file is owner-only.
+
+    Raises:
+        OSError: on refusal, encoding, or any filesystem failure.
+    """
+    path = Path(path)
+    parent = path.parent
+    parent.mkdir(parents=True, exist_ok=True)
+
+    if path.is_symlink():
+        raise OSError(f"refusing to write through symlink: {path}")
+
+    existing_mode: int | None = None
+    try:
+        current = path.stat()
+    except FileNotFoundError:
+        current = None
+    if current is not None:
+        if not stat.S_ISREG(current.st_mode):
+            raise OSError(f"refusing to replace non-regular file: {path}")
+        existing_mode = stat.S_IMODE(current.st_mode)
+
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=parent,
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            handle = os.fdopen(fd, "w", encoding="utf-8", newline="")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            try:
+                handle.write(text)
+                handle.flush()
+            except UnicodeError as exc:
+                raise OSError(f"failed to encode YAML for {path}: {exc}") from exc
+        os.chmod(tmp_path, existing_mode if existing_mode is not None else 0o600)
+        os.replace(tmp_path, path)
+    except BaseException:
+        # Cleanup must never mask the original failure.
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
         raise
+
+
+def _write_yaml(output: dict[str, Any], path: Path) -> None:
+    """Write a YAML dict to disk atomically using ruamel.yaml."""
+    _atomic_write_text(path, _serialize_yaml(output))
 
 
 def _clean_for_serialization(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1351,16 +1453,14 @@ def append_to_yaml_file(
     from ruamel.yaml import YAML
 
     try:
-        yaml = YAML()
-        yaml.indent(mapping=2, sequence=4, offset=2)
-        yaml.default_flow_style = False
-
         if file_path.is_file():
-            raw = yaml.load(file_path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict):
+            text = file_path.read_text(encoding="utf-8")
+            raw = YAML().load(text)
+            if raw is None:
                 raw = {}
+            if not isinstance(raw, dict):
+                raise OSError(f"refusing to rewrite {file_path}: root is not a mapping")
         else:
-            file_path.parent.mkdir(parents=True, exist_ok=True)
             raw = {}
 
         # Ensure section exists
@@ -1368,28 +1468,35 @@ def append_to_yaml_file(
             raw[section_key] = []
 
         raw[section_key].append(entry)
-        yaml.dump(raw, file_path)
+        _atomic_write_text(file_path, _serialize_yaml(raw))
+    except OSError:
+        raise
     except Exception as exc:
         raise OSError(f"Failed to write to {file_path}: {exc}") from exc
 
 
 def remove_entry_from_file(entry: dict[str, Any], config_path: Path) -> bool:
-    """Delete a pattern entry from ALL YAML files that contain it.
+    """Delete exactly one pattern entry from the files it lives in.
 
     Scans every YAML file in the config directory (and the sibling
-    ``.yaml`` file in combined mode), finds the entry by regex pattern,
-    and removes all occurrences using ruamel.yaml round-trip loading
-    so comments and formatting are preserved.
+    ``.yaml`` file in combined mode, or the single file), matching by
+    canonical effective-regex identity so a glob-only entry matches its
+    regenerated regex. The selected document is rewritten atomically with
+    ruamel.yaml round-trip loading, preserving comments and formatting.
 
-    This is the "true delete" for the CLI remove command — the pattern
-    is gone from every file, no remnant written.
-
-    Returns True if at least one occurrence was found and removed.
+    Returns True only after a successful write, and False only when no
+    matching entry exists. Ambiguous identity, a protected duplicate that
+    was not itself selected, and any read/parse/serialize/write failure
+    raise OSError instead: the caller must never report a removal that did
+    not happen.
     """
     from ruamel.yaml import YAML
 
-    pattern_val = entry.get("pattern", "")
+    identity = _entry_identity(entry)
+    if identity is None:
+        raise OSError("refusing to remove an entry without a matchable identity")
     section_key = entry.get("_section", "patterns")
+    requested_protected = bool(entry.get("protected"))
 
     # Collect YAML files to scan (directory mode + combined mode sibling)
     files_to_scan: list[Path] = []
@@ -1408,47 +1515,59 @@ def remove_entry_from_file(entry: dict[str, Any], config_path: Path) -> bool:
     yaml.indent(mapping=2, sequence=4, offset=2)
     yaml.default_flow_style = False
 
-    any_removed = False
+    matches: list[tuple[Path, Any, list[Any], int]] = []
 
     for yf in files_to_scan:
         try:
             raw = yaml.load(yf.read_text(encoding="utf-8"))
-        except Exception:
+        except (OSError, UnicodeError) as exc:
+            raise OSError(f"cannot read {yf}: {exc}") from exc
+        except Exception as exc:
+            raise OSError(f"cannot parse {yf}: {exc}") from exc
+        if raw is None:
             continue
         if not isinstance(raw, dict):
-            continue
+            raise OSError(f"refusing to rewrite {yf}: root is not a mapping")
 
         section = raw.get(section_key)
-        if not isinstance(section, list):
+        if section is None:
             continue
+        if not isinstance(section, list):
+            raise OSError(f"refusing to rewrite {yf}: {section_key!r} is not a list")
 
-        # Scan in reverse order so indices stay valid after deletions
-        removed_from_this_file = False
-        for i in range(len(section) - 1, -1, -1):
-            item = section[i]
-            if isinstance(item, dict) and item.get("pattern") == pattern_val:
-                del section[i]
-                removed_from_this_file = True
-                any_removed = True
+        for index, item in enumerate(section):
+            if isinstance(item, dict) and _entry_identity(item) == identity:
+                matches.append((yf, raw, section, index))
 
-        if removed_from_this_file:
-            try:
-                yaml.dump(raw, yf)
-            except Exception:
-                pass  # Logged below if nothing was removed at all
-            logger.info(
-                "custom-dangerous-patterns: deleted pattern %r from %s",
-                pattern_val,
-                yf,
-            )
-
-    if not any_removed:
+    if not matches:
         logger.warning(
             "custom-dangerous-patterns: pattern %r not found in any YAML file",
-            pattern_val,
+            identity,
+        )
+        return False
+
+    if len(matches) > 1:
+        locations = ", ".join(f"{yf}:{index}" for yf, _raw, _sec, index in matches)
+        raise OSError(
+            "refusing to remove an ambiguous entry: "
+            f"{len(matches)} occurrences share one identity ({locations})"
         )
 
-    return any_removed
+    yf, raw, section, index = matches[0]
+    if section[index].get("protected") and not requested_protected:
+        raise OSError(
+            f"refusing to remove a protected entry from {yf}: "
+            "select the protected occurrence explicitly"
+        )
+
+    del section[index]
+    _atomic_write_text(yf, _serialize_yaml(raw))
+    logger.info(
+        "custom-dangerous-patterns: deleted pattern %r from %s",
+        identity,
+        yf,
+    )
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -1564,10 +1683,9 @@ def _load_hash_data(hash_path: Path) -> dict[str, Any]:
 
 
 def _save_hash_data(hash_path: Path, data: dict[str, Any]) -> None:
-    """Persist integrity hash data."""
+    """Persist integrity hash data atomically."""
     try:
-        hash_path.parent.mkdir(parents=True, exist_ok=True)
-        hash_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        _atomic_write_text(hash_path, json.dumps(data, indent=2))
         logger.debug(
             "custom-dangerous-patterns: saved integrity hash to %s",
             hash_path,
