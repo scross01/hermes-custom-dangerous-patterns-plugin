@@ -901,68 +901,109 @@ def _toggle_interactive(
 def cmd_validate(
     path: str | None = None,
     quiet: bool = False,
-) -> tuple[str, str, int]:
-    """Validate config syntax and regexes."""
-    from .config import _load_yaml, _validate_config, resolve_config_path
-    from .display import check, cross, path_info, success, warn_mark
+) -> tuple[str, int]:
+    """Validate config syntax and regexes.
 
-    if path:
-        config_path = Path(path)
-    else:
-        config_path = resolve_config_path()
+    Strict validation for the CLI: every constituent source is inspected and
+    any rejected entry or unreadable source makes the result invalid. Runtime
+    loading stays tolerant (see :func:`config.inspect_config`).
+    """
+    from .config import inspect_config, resolve_config_path
+    from .display import check, cross, literal, muted, path_info, success, warn_mark
 
-    lines: list[str] = []
-    warnings: list[str] = []
+    config_path = Path(path) if path else resolve_config_path()
 
-    # Check file exists
+    # A path that does not exist is a usage error (2), distinct from a config
+    # that exists but is invalid (1).
     if not config_path.exists():
         if quiet:
             return ("", 2)
-        lines.append(cross(f"Config not found: [path]{config_path}[/path]"))
-        lines.append("")
-        lines.append("[bold red]Result: INVALID[/bold red] — file not found")
+        lines = [
+            cross(f"Config not found: [path]{config_path}[/path]"),
+            "",
+            "[bold red]Result: INVALID[/bold red] — file not found",
+        ]
         return ("\n".join(lines) + "\n", 2)
 
-    # Show config path at start
+    inspection = inspect_config(config_path)
+    errors = [d for d in inspection.diagnostics if d.severity == "error"]
+    warnings = [d for d in inspection.diagnostics if d.severity != "error"]
+    exit_code = 0 if inspection.complete and not errors else 1
+
+    if quiet:
+        return ("", exit_code)
+
     if config_path.is_dir():
         yaml_files = sorted(config_path.glob("*.yaml"))
         path_display = f"{config_path} ({len(yaml_files)} files)"
     else:
         path_display = str(config_path)
-    lines.append(path_info("Config", path_display))
-    lines.append("")
 
-    # Load YAML
-    raw = _load_yaml(config_path)
-    if raw is None:
-        if quiet:
-            return ("", 1)
-        lines = []
-        lines.append(cross(f"Config: [path]{config_path}[/path]"))
-        lines.append(cross("YAML syntax: invalid — cannot parse file"))
-        lines.append("")
+    # Source-level failures (unreadable/invalid YAML, absent file) are
+    # reported separately from schema failures inside a readable source.
+    source_error_codes = {
+        "source-missing",
+        "source-unreadable",
+        "yaml-unavailable",
+        "yaml-invalid",
+        "root-not-mapping",
+    }
+    source_errors = [d for d in errors if d.code in source_error_codes]
+    schema_errors = [d for d in errors if d.code not in source_error_codes]
+
+    lines = [path_info("Config", path_display), ""]
+    if source_errors:
+        lines.append(cross(f"YAML: {len(source_errors)} source problem(s)"))
+    elif inspection.raw is None and not errors:
+        lines.append(check("YAML syntax: valid (no configuration sources)"))
+    elif inspection.raw is None:
+        lines.append(cross("YAML syntax: invalid"))
+    else:
+        lines.append(check("YAML syntax: valid"))
+
+    if schema_errors:
         lines.append(
-            "[bold red]Result: INVALID[/bold red]"
-            " — fix the YAML syntax above"
-            " before restarting Hermes"
+            cross(f"Schema: {len(schema_errors)} rejected section/entry diagnostic(s)")
         )
-        return ("\n".join(lines) + "\n", 1)
+    elif source_errors:
+        # Neutral statement: a failing report must not carry a success claim.
+        lines.append(muted("Schema: no rejected entries in loaded sources"))
+    else:
+        lines.append(check("Schema: valid"))
 
-    # Validate
-    validated = _validate_config(raw)
-
-    lines.append(check(f"Config: [path]{config_path}[/path]"))
-    lines.append(check("YAML syntax: valid"))
-    lines.append(check("Schema: valid"))
-
+    validated = inspection.config
     block_count = len(validated.get("patterns", []))
     allow_count = len(validated.get("allow_patterns", []))
     deny_count = len(validated.get("deny_patterns", []))
 
+    lines.append("")
+    lines.append(
+        muted(
+            f"Survivors: {block_count} block, {allow_count} allow, {deny_count} deny"
+        )
+    )
+
+    for title, group, mark in (
+        ("Errors", errors, cross),
+        ("Warnings", warnings, warn_mark),
+    ):
+        if not group:
+            continue
+        lines.append("")
+        lines.append(f"{title}:")
+        for diagnostic in group:
+            location = diagnostic.section or "config"
+            if diagnostic.index is not None:
+                location += f"[{diagnostic.index}]"
+            lines.append(mark(f"{location} {diagnostic.code}: {diagnostic.message}"))
+            if diagnostic.source:
+                lines.append(muted(f"    source: {literal(diagnostic.source)}"))
+
     # Allow patterns are retired. Warn, but do NOT change the exit code: a
     # previously-valid config must not start failing CI or any gating script.
     if allow_count:
-        warnings.append(
+        lines.append("")
+        lines.append(
             warn_mark(
                 f"[yellow]allow[{allow_count}][/yellow] retired: allow patterns are "
                 f"no longer enforced. These entries are inert; remove them with "
@@ -970,67 +1011,24 @@ def cmd_validate(
             )
         )
 
-    # Check for regex warnings
-    for section_key, section_label in [
-        ("patterns", "block"),
-        ("allow_patterns", "allow"),
-        ("deny_patterns", "deny"),
-    ]:
-        for i, entry in enumerate(validated.get(section_key, [])):
-            pat = entry.get("pattern", "")
-            if pat in (".*", ".+", "^.*$"):
-                warnings.append(
-                    warn_mark(
-                        f"{section_label}[{i}] regex warning: "
-                        f"pattern '[bold]{pat}[/bold]' matches everything"
-                    )
-                )
-
-            # Warn if glob and pattern disagree
-            glob_str = entry.get("glob")
-            if glob_str and pat:
-                from .patterns import EXPECTED_REGEX_ERRORS, glob_to_regex
-
-                try:
-                    generated = glob_to_regex(glob_str)
-                except EXPECTED_REGEX_ERRORS as exc:
-                    # The stored explicit pattern still wins: report that the
-                    # comparison could not run and keep the entry untouched.
-                    warnings.append(
-                        warn_mark(
-                            f"{section_label}[{i}] glob warning: "
-                            f"could not convert glob '[bold]{glob_str}[/bold]' "
-                            f"for comparison: {exc}"
-                        )
-                    )
-                else:
-                    if generated and generated != pat:
-                        warnings.append(
-                            warn_mark(
-                                f"{section_label}[{i}] glob warning: "
-                                f"glob '[bold]{glob_str}[/bold]' generates "
-                                f"pattern '[bold]{generated}[/bold]' but stored "
-                                f"pattern is '[bold]{pat}[/bold]'"
-                            )
-                        )
-
-    if warnings:
-        lines.append("")
-        lines.extend(warnings)
-
     lines.append("")
-    lines.append(
-        success(
-            f"All regexes compile successfully "
-            f"[dim](patterns: {block_count} block, {allow_count} allow, {deny_count} deny)[/dim]"
+    if exit_code == 0:
+        lines.append(
+            success(
+                f"All regexes compile successfully "
+                f"[dim](patterns: {block_count} block, "
+                f"{allow_count} allow, {deny_count} deny)[/dim]"
+            )
         )
-    )
-    lines.append("")
-    lines.append("[bold green]Result: VALID[/bold green] — config is well-formed")
+        lines.append("")
+        lines.append("[bold green]Result: VALID[/bold green] — config is well-formed")
+    else:
+        lines.append(
+            "[bold red]Result: INVALID[/bold red]"
+            " — fix the reported errors before restarting Hermes"
+        )
 
-    if quiet:
-        return ("", 0)
-    return ("\n".join(lines) + "\n", 0)
+    return ("\n".join(lines) + "\n", exit_code)
 
 
 def _config_content_files(config_path: Path) -> list[Path]:

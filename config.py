@@ -437,6 +437,49 @@ def _load_yaml(path: Path) -> dict[str, Any] | None:
 # Validation
 # ---------------------------------------------------------------------------
 
+_MATCH_EVERYTHING_PATTERNS = frozenset({".*", ".+", "^.*$"})
+
+# Optional entry fields, the type runtime expects, and how to describe it in a
+# diagnostic. Runtime keeps its documented coercions for all of them; strict
+# inspection reports a malformed value as an error while keeping the entry.
+_OPTIONAL_FIELD_TYPES: tuple[tuple[str, type, str], ...] = (
+    ("description", str, "a string"),
+    ("examples", list, "a list"),
+    ("enabled", bool, "a boolean"),
+    ("group", str, "a string"),
+    ("protected", bool, "a boolean"),
+    ("glob", str, "a string"),
+)
+
+
+def _report_optional_field_types(
+    entry: dict[str, Any],
+    field: str,
+    index: int,
+    diagnostics: list[ConfigDiagnostic],
+    source: Path | str | None,
+) -> None:
+    """Record an error for each malformed typed optional field.
+
+    Absent (or null) optional fields are valid. Unknown metadata is ignored.
+    The entry itself is still returned to the runtime, which applies its
+    documented coercions; only the strict inspection report is affected.
+    """
+    for name, expected_type, expected_label in _OPTIONAL_FIELD_TYPES:
+        value = entry.get(name)
+        if value is None or isinstance(value, expected_type):
+            continue
+        _add_diagnostic(
+            diagnostics,
+            "error",
+            source,
+            field,
+            index,
+            "field-invalid",
+            f"optional field '{name}' must be {expected_label}, "
+            f"got {type(value).__name__}",
+        )
+
 
 def _validate_pattern(
     entry: Any,
@@ -454,6 +497,9 @@ def _validate_pattern(
 
     When *diagnostics* is supplied, every rejected entry appends exactly one
     :class:`ConfigDiagnostic` attributed to *source*, *field* and *index*.
+    Accepted entries may also append advisory warnings (glob/pattern
+    disagreement, match-everything regexes) and errors for malformed typed
+    optional fields while still being returned to the runtime.
     """
 
     def reject(code: str, message: str) -> None:
@@ -471,6 +517,7 @@ def _validate_pattern(
 
     pattern = entry.get("pattern")
     glob_str = entry.get("glob")
+    explicit_pattern = isinstance(pattern, str) and bool(pattern.strip())
 
     # Use relative import when loaded as part of hermes_plugins package,
     # fall back to direct import for standalone testing. Imported here (not at
@@ -538,6 +585,50 @@ def _validate_pattern(
         )
         reject("regex-invalid", "pattern is not a valid regular expression")
         return None
+
+    # Strict inspection reports advisory findings for an accepted entry.
+    # They never change the entry's fate: runtime keeps every survivor.
+    if diagnostics is not None:
+        _report_optional_field_types(entry, field, index, diagnostics, source)
+
+        stripped_pattern = pattern.strip()
+        if stripped_pattern in _MATCH_EVERYTHING_PATTERNS:
+            _add_diagnostic(
+                diagnostics,
+                "warning",
+                source,
+                field,
+                index,
+                "regex-match-everything",
+                "pattern matches everything",
+            )
+
+        if explicit_pattern and isinstance(glob_str, str) and glob_str.strip():
+            try:
+                generated = glob_to_regex(glob_str.strip())
+            except EXPECTED_REGEX_ERRORS:
+                # The stored explicit pattern still wins: the comparison could
+                # not run, which is a warning and never a rejection.
+                _add_diagnostic(
+                    diagnostics,
+                    "warning",
+                    source,
+                    field,
+                    index,
+                    "glob-unconvertible",
+                    "could not convert glob for comparison",
+                )
+            else:
+                if generated and generated != stripped_pattern:
+                    _add_diagnostic(
+                        diagnostics,
+                        "warning",
+                        source,
+                        field,
+                        index,
+                        "glob-mismatch",
+                        "glob and stored pattern disagree",
+                    )
 
     # NOTE: catch-all allow patterns are no longer refused at load time.
     #

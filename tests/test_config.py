@@ -1672,3 +1672,84 @@ def test_safe_inspection_load_config_keeps_valid_survivors(
     result = load_config(integrity_check=False)
 
     assert [entry["description"] for entry in result["patterns"]] == ["valid"]
+
+
+# ---------------------------------------------------------------------------
+# Strict validation report (plan 014)
+# ---------------------------------------------------------------------------
+
+
+def test_validate_report_typed_optional_fields_are_errors(tmp_path):
+    """Malformed typed optional fields are errors while the entry survives."""
+    from config import inspect_config
+
+    path = _write_source(
+        tmp_path,
+        "typed.yaml",
+        "patterns:\n"
+        "  - pattern: '\\becho\\b'\n"
+        "    description: 3\n"
+        "    examples: not-a-list\n"
+        "    enabled: 'yes'\n"
+        "    group: [a, b]\n"
+        "    protected: 1\n"
+        "    glob: 5\n",
+    )
+
+    report = inspect_config(path)
+
+    assert report.complete is False
+    # Runtime coercion keeps the entry; only the report is strict.
+    assert len(report.config["patterns"]) == 1
+    assert [d.code for d in report.diagnostics] == ["field-invalid"] * 6
+    assert {d.section for d in report.diagnostics} == {"patterns"}
+    assert {d.index for d in report.diagnostics} == {0}
+    assert {d.source for d in report.diagnostics} == {str(path)}
+
+
+def test_validate_report_missing_optional_fields_are_valid(tmp_path):
+    """Absent optional fields (and unknown metadata) are not errors."""
+    from config import inspect_config
+
+    path = _write_source(
+        tmp_path,
+        "minimal.yaml",
+        "patterns:\n"
+        "  - pattern: '\\becho\\b'\n"
+        "    future_metadata: anything\n",
+    )
+
+    report = inspect_config(path)
+
+    assert report.complete is True
+    assert report.diagnostics == []
+    assert len(report.config["patterns"]) == 1
+
+
+def test_validate_report_warnings_do_not_make_inspection_incomplete(tmp_path):
+    """Match-everything and glob disagreement stay warning-level."""
+    from config import inspect_config
+
+    path = _write_source(
+        tmp_path,
+        "warnings.yaml",
+        "patterns:\n"
+        "  - pattern: '.*'\n"
+        "    description: 'matches everything'\n"
+        "  - pattern: '\\becho\\s+world\\b'\n"
+        "    glob: 'echo hello'\n"
+        "    description: 'mismatch'\n",
+    )
+
+    report = inspect_config(path)
+
+    assert report.complete is True
+    assert [(d.severity, d.code) for d in report.diagnostics] == [
+        ("warning", "regex-match-everything"),
+        ("warning", "glob-mismatch"),
+    ]
+    assert [entry["description"] for entry in report.config["patterns"]] == [
+        "matches everything",
+        "mismatch",
+    ]
+

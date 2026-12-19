@@ -6,6 +6,7 @@ All other command handlers are stubs and tested in later chunks.
 
 from __future__ import annotations
 
+import argparse
 import importlib.machinery
 import importlib.util
 import re
@@ -697,95 +698,302 @@ def test_cmd_init_with_examples(monkeypatch, cli_module, tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_cmd_validate_glob_mismatch_warning(monkeypatch, cli_module, tmp_path):
+def test_cmd_validate_glob_mismatch_warning(cli_module, tmp_path):
     """cmd_validate warns when glob and pattern disagree."""
     config_path = tmp_path / "config.yaml"
-    config_path.write_text("patterns: []", encoding="utf-8")
-    monkeypatch.setattr(
-        sys.modules["hermes_plugins.config"],
-        "resolve_config_path",
-        lambda: config_path,
-    )
-    # Return raw config where a pattern has both glob and pattern that differ
-    monkeypatch.setattr(
-        sys.modules["hermes_plugins.config"],
-        "_load_yaml",
-        lambda path: {
-            "patterns": [
-                {
-                    "glob": "echo hello",
-                    "pattern": r"\becho\s+world\b",
-                    "description": "Mismatch test",
-                },
-            ],
-        },
+    config_path.write_text(
+        "patterns:\n"
+        "  - glob: 'echo hello'\n"
+        r"    pattern: '\becho\s+world\b'" "\n"
+        "    description: 'Mismatch test'\n",
+        encoding="utf-8",
     )
 
-    output, exit_code = cli_module.cmd_validate()
+    output, exit_code = cli_module.cmd_validate(path=str(config_path))
     assert exit_code == 0
-    assert "glob warning" in output
-    assert "echo hello" in output  # glob value shown
-    # Check that generated and stored patterns appear (use raw strings
-    # so \\b and \\s are literal backslash sequences, not escape sequences)
-    assert r"\becho(?!/)\s+hello\b" in output  # generated from glob "echo hello"
-    assert r"\becho\s+world\b" in output  # stored pattern
-
-
-def test_cmd_validate_glob_match_no_warning(monkeypatch, cli_module, tmp_path):
-    """cmd_validate does not warn when glob and pattern agree."""
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text("patterns: []", encoding="utf-8")
-    monkeypatch.setattr(
-        sys.modules["hermes_plugins.config"],
-        "resolve_config_path",
-        lambda: config_path,
-    )
-    monkeypatch.setattr(
-        sys.modules["hermes_plugins.config"],
-        "_load_yaml",
-        lambda path: {
-            "patterns": [
-                {
-                    "glob": "echo hello",
-                    "pattern": r"\becho(?!/)\s+hello\b",
-                    "description": "Match test",
-                },
-            ],
-        },
-    )
-
-    output, exit_code = cli_module.cmd_validate()
-    assert exit_code == 0
-    assert "glob warning" not in output
+    assert "glob-mismatch" in output
     assert "Result: VALID" in output
 
 
-def test_cmd_validate_no_glob_no_warning(monkeypatch, cli_module, tmp_path):
+def test_cmd_validate_glob_match_no_warning(cli_module, tmp_path):
+    """cmd_validate does not warn when glob and pattern agree."""
+    generated = sys.modules["hermes_plugins.patterns"].glob_to_regex("echo hello")
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "patterns:\n"
+        "  - glob: 'echo hello'\n"
+        f"    pattern: '{generated}'\n"
+        "    description: 'Match test'\n",
+        encoding="utf-8",
+    )
+
+    output, exit_code = cli_module.cmd_validate(path=str(config_path))
+    assert exit_code == 0
+    assert "glob-mismatch" not in output
+    assert "Result: VALID" in output
+
+
+def test_cmd_validate_no_glob_no_warning(cli_module, tmp_path):
     """cmd_validate does not warn when no glob is present."""
     config_path = tmp_path / "config.yaml"
-    config_path.write_text("patterns: []", encoding="utf-8")
-    monkeypatch.setattr(
-        sys.modules["hermes_plugins.config"],
-        "resolve_config_path",
-        lambda: config_path,
+    config_path.write_text(
+        "patterns:\n"
+        r"  - pattern: '\becho\s+hello\b'" "\n"
+        "    description: 'No glob here'\n",
+        encoding="utf-8",
     )
-    monkeypatch.setattr(
-        sys.modules["hermes_plugins.config"],
-        "_load_yaml",
-        lambda path: {
+
+    output, exit_code = cli_module.cmd_validate(path=str(config_path))
+    assert exit_code == 0
+    assert "glob-mismatch" not in output
+    assert "Result: VALID" in output
+
+
+# ---------------------------------------------------------------------------
+# cmd_validate tests — strict inspection report (plan 014)
+# ---------------------------------------------------------------------------
+
+
+def _write_config_yaml(directory: Path, data, name: str = "config.yaml") -> Path:
+    """Write a config mapping to disk as YAML and return the path."""
+    path = directory / name
+    with open(path, "w", encoding="utf-8") as handle:
+        YAML().dump(data, handle)
+    return path
+
+
+def test_validate_report_valid_empty_mapping(cli_module, tmp_path):
+    """An empty mapping is valid empty policy."""
+    path = tmp_path / "config.yaml"
+    path.write_text("{}\n", encoding="utf-8")
+
+    output, exit_code = cli_module.cmd_validate(path=str(path))
+
+    assert exit_code == 0
+    assert "Survivors: 0 block, 0 allow, 0 deny" in output
+    assert "Result: VALID" in output
+
+
+def test_validate_report_valid_empty_directory(cli_module, tmp_path):
+    """An existing empty directory is valid empty policy."""
+    directory = tmp_path / "config.d"
+    directory.mkdir()
+
+    output, exit_code = cli_module.cmd_validate(path=str(directory))
+
+    assert exit_code == 0
+    assert "Result: VALID" in output
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["", "just-a-string\n", "- one\n- two\n"],
+    ids=["empty-document", "scalar-document", "list-document"],
+)
+def test_validate_report_non_mapping_documents_are_invalid(
+    cli_module, tmp_path, text
+):
+    """Empty or non-mapping YAML documents stay invalid, unlike {}."""
+    path = tmp_path / "config.yaml"
+    path.write_text(text, encoding="utf-8")
+
+    output, exit_code = cli_module.cmd_validate(path=str(path))
+
+    assert exit_code == 1
+    assert "root-not-mapping" in output
+    assert "Result: VALID" not in output
+    assert "Result: INVALID" in output
+
+
+def test_validate_report_invalid_regex(cli_module, tmp_path):
+    """An entry with an invalid regex makes validation fail with attribution."""
+    path = _write_config_yaml(
+        tmp_path,
+        {"patterns": [{"pattern": "[invalid", "description": "bad regex"}]},
+    )
+
+    output, exit_code = cli_module.cmd_validate(path=str(path))
+
+    assert exit_code == 1
+    assert "patterns[0] regex-invalid" in output
+    assert str(path) in output
+    assert "Result: VALID" not in output
+
+
+def test_validate_report_malformed_section(cli_module, tmp_path):
+    """A non-list section is reported instead of silently dropped."""
+    path = tmp_path / "config.yaml"
+    path.write_text("patterns: not-a-list\n", encoding="utf-8")
+
+    output, exit_code = cli_module.cmd_validate(path=str(path))
+
+    assert exit_code == 1
+    assert "patterns section-invalid" in output
+    assert "Result: VALID" not in output
+
+
+def test_validate_report_mixed_valid_invalid_entries(cli_module, tmp_path):
+    """Valid survivors load while the invalid neighbor fails validation."""
+    path = _write_config_yaml(
+        tmp_path,
+        {
             "patterns": [
-                {
-                    "pattern": r"\becho\s+hello\b",
-                    "description": "No glob here",
-                },
-            ],
+                {"pattern": r"\becho\b", "description": "valid [TEST] entry"},
+                {"pattern": "[invalid", "description": "bad regex"},
+            ]
         },
     )
 
-    output, exit_code = cli_module.cmd_validate()
+    output, exit_code = cli_module.cmd_validate(path=str(path))
+
+    assert exit_code == 1
+    assert "Survivors: 1 block" in output
+    assert "regex-invalid" in output
+    assert "Result: VALID" not in output
+
+    # The tolerant runtime view still exposes the valid survivor.
+    report = sys.modules["hermes_plugins.config"].inspect_config(path)
+    assert [entry["description"] for entry in report.config["patterns"]] == [
+        "valid [TEST] entry"
+    ]
+    assert report.complete is False
+
+
+def test_validate_report_warnings_only_is_valid(cli_module, tmp_path):
+    """Advisory warnings are displayed without changing the exit status."""
+    path = _write_config_yaml(
+        tmp_path,
+        {
+            "patterns": [
+                {"pattern": ".*", "description": "matches everything"},
+                {
+                    "pattern": r"\becho\s+world\b",
+                    "glob": "echo hello",
+                    "description": "mismatch",
+                },
+            ]
+        },
+    )
+
+    output, exit_code = cli_module.cmd_validate(path=str(path))
+
     assert exit_code == 0
-    assert "glob warning" not in output
+    assert "regex-match-everything" in output
+    assert "glob-mismatch" in output
     assert "Result: VALID" in output
+
+
+def test_validate_report_invalid_glob_beside_valid_entry(
+    monkeypatch, cli_module, tmp_path
+):
+    """A failed glob conversion is attributed; the valid neighbor survives."""
+    path = _write_config_yaml(
+        tmp_path,
+        {
+            "patterns": [
+                {"glob": "{a,b}{a,b}", "description": "bad glob"},
+                {"pattern": r"\becho\b", "description": "[TEST] valid neighbor"},
+            ]
+        },
+    )
+    patterns_mod = sys.modules["hermes_plugins.patterns"]
+    monkeypatch.setattr(
+        patterns_mod, "glob_to_regex", _raising(RecursionError("bounded"))
+    )
+
+    output, exit_code = cli_module.cmd_validate(path=str(path))
+
+    assert exit_code == 1
+    assert "patterns[0] glob-invalid" in output
+    assert "Survivors: 1 block" in output
+    assert "Result: VALID" not in output
+
+
+def test_validate_report_nonconvertible_glob_keeps_explicit_pattern(
+    monkeypatch, cli_module, tmp_path
+):
+    """An advisory glob that cannot convert warns and keeps the explicit regex."""
+    path = _write_config_yaml(
+        tmp_path,
+        {
+            "patterns": [
+                {
+                    "glob": "echo {a,b}",
+                    "pattern": r"\becho\b",
+                    "description": "explicit wins",
+                }
+            ]
+        },
+    )
+    patterns_mod = sys.modules["hermes_plugins.patterns"]
+    monkeypatch.setattr(
+        patterns_mod, "glob_to_regex", _raising(RecursionError("bounded"))
+    )
+
+    output, exit_code = cli_module.cmd_validate(path=str(path))
+
+    assert exit_code == 0
+    assert "glob-unconvertible" in output
+    assert "Survivors: 1 block" in output
+    assert "Result: VALID" in output
+
+
+def test_validate_report_missing_path(cli_module, tmp_path):
+    """A requested path that does not exist exits 2, not 1."""
+    output, exit_code = cli_module.cmd_validate(path=str(tmp_path / "absent.yaml"))
+
+    assert exit_code == 2
+    assert "Config not found" in output
+
+
+@pytest.mark.parametrize("kind", ["valid", "invalid", "missing"])
+def test_validate_report_quiet_parity(cli_module, tmp_path, kind):
+    """Quiet mode prints nothing and keeps the loud exit code."""
+    if kind == "missing":
+        path = tmp_path / "absent.yaml"
+    else:
+        path = tmp_path / "config.yaml"
+        text = "patterns: []\n" if kind == "valid" else "patterns: not-a-list\n"
+        path.write_text(text, encoding="utf-8")
+
+    loud_output, loud_code = cli_module.cmd_validate(path=str(path))
+    quiet_output, quiet_code = cli_module.cmd_validate(path=str(path), quiet=True)
+
+    assert loud_output
+    assert quiet_output == ""
+    assert quiet_code == loud_code
+
+
+def test_validate_report_positional_path_dispatch(cli_module, tmp_path):
+    """The parser routes `validate <path>` to the handler with the path set."""
+    parser = argparse.ArgumentParser()
+    groups = parser.add_subparsers(dest="group")
+    group = groups.add_parser("custom-dangerous-patterns")
+    cli_module.register_cli(group)
+
+    target = tmp_path / "config.yaml"
+    args = parser.parse_args(["custom-dangerous-patterns", "validate", str(target)])
+
+    assert args.cdp_command == "validate"
+    assert args.path == str(target)
+    assert args.quiet is False
+    assert args.func is cli_module._handle_validate
+
+
+def test_validate_report_writes_nothing(cli_module, tmp_path):
+    """Validation never rewrites config, creates files, or touches hash state."""
+    path = tmp_path / "config.yaml"
+    path.write_text("patterns: []\n", encoding="utf-8")
+    before = path.read_text(encoding="utf-8")
+
+    _output, exit_code = cli_module.cmd_validate(path=str(path))
+
+    assert exit_code == 0
+    assert path.read_text(encoding="utf-8") == before
+    assert not (tmp_path / ".custom-patterns-hash").exists()
+    assert [entry.name for entry in tmp_path.iterdir() if entry.name != "home"] == [
+        "config.yaml"
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -1338,29 +1546,20 @@ def test_compiler_boundary_glob_validate_skips_comparison(
     monkeypatch, cli_module, tmp_path
 ):
     """validate warns and retains the stored pattern when comparison fails."""
-    cfg = sys.modules["hermes_plugins.config"]
     config_path = tmp_path / "config.yaml"
-    config_path.write_text("patterns: []", encoding="utf-8")
-    monkeypatch.setattr(cfg, "resolve_config_path", lambda: config_path)
-    monkeypatch.setattr(
-        cfg,
-        "_load_yaml",
-        lambda _path: {
-            "patterns": [
-                {
-                    "glob": "echo {a,b}",
-                    "pattern": r"\becho\b",
-                    "description": "explicit wins",
-                }
-            ]
-        },
+    config_path.write_text(
+        "patterns:\n"
+        "  - glob: 'echo {a,b}'\n"
+        r"    pattern: '\becho\b'" "\n"
+        "    description: 'explicit wins'\n",
+        encoding="utf-8",
     )
     patterns_mod = sys.modules["hermes_plugins.patterns"]
     monkeypatch.setattr(
         patterns_mod, "glob_to_regex", _raising(RecursionError("bounded"))
     )
 
-    output, exit_code = cli_module.cmd_validate()
+    output, exit_code = cli_module.cmd_validate(path=str(config_path))
     assert exit_code == 0
     assert "could not convert glob" in output
     assert "Result: VALID" in output
