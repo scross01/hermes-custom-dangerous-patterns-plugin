@@ -415,29 +415,73 @@ def _check_builtins_for_test(
     return matches
 
 
+def _init_destination_refusal(config_path: Path, detail: str) -> tuple[str, int]:
+    """Explain why init will not use *config_path* as its destination.
+
+    init only ever creates a policy directory. It must not silently create a
+    sibling directory when the configured destination is a file, and --force
+    must not turn a file or symlink into a directory.
+    """
+    lines = [
+        f"[error]✗[/error] Config destination cannot be initialized: "
+        f"[path]{config_path}[/path]",
+        f"  {detail}",
+        "",
+        "init only creates a policy directory; it never writes to or replaces a file.",
+        "Even [bold]--force[/bold] will not change a file or symlink into a directory.",
+        "",
+        "To choose a directory:",
+        "  - set [bold]HERMES_CUSTOM_PATTERNS_PATH[/bold] to a directory path, or",
+        "  - move the existing policy into a directory manually.",
+        "",
+        "[dim]Existing single-file configs remain supported for loading and management.[/dim]",
+    ]
+    return ("\n".join(lines) + "\n", 1)
+
+
 def cmd_init(
     with_examples: bool = False,
     force: bool = False,
 ) -> tuple[str, int]:
     """Create a starter config directory and guide the user.
 
-    Creates ~/.hermes/custom-dangerous-patterns/ (a directory) with
+    Creates the directory returned by :func:`resolve_config_path` with
     starter patterns. Test patterns are DISABLED by default — the user
     must review and enable them. Use --with-examples to also copy all
     files from the bundled ``examples/`` directory (enabled by default).
 
+    The destination must be a directory (or a missing path that is not
+    YAML-file-shaped). A resolved file destination is refused without
+    writing anything; it is never redirected to a sibling directory.
+
     Args:
         with_examples: Copy all bundled example files into the config.
-        force: Overwrite existing config without asking.
+        force: Recreate managed starter/example files in an existing directory.
     """
     from .config import resolve_config_path
 
-    # Always use directory mode
     config_path = resolve_config_path()
-    dir_path = config_path.parent / "custom-dangerous-patterns"
-    config_path = dir_path
 
     from .display import bold, success
+
+    # Check the actual kind before inferring anything from the name: an
+    # existing directory is a directory even when it ends in .yaml, while a
+    # file or symlink is never an init destination.
+    if config_path.is_symlink():
+        return _init_destination_refusal(
+            config_path,
+            "It is a symbolic link.",
+        )
+    if config_path.exists() and not config_path.is_dir():
+        return _init_destination_refusal(
+            config_path,
+            "It exists but is not a directory.",
+        )
+    if not config_path.exists() and config_path.suffix.lower() in (".yaml", ".yml"):
+        return _init_destination_refusal(
+            config_path,
+            "The path ends in a YAML suffix, so it looks like a file path.",
+        )
 
     # Check if config already exists
     if config_path.exists():
@@ -448,25 +492,32 @@ def cmd_init(
                 1,
             )
 
-    config_path.mkdir(parents=True, exist_ok=True)
+    example_files: list[tuple[str, int, int, int]] = []
+    try:
+        config_path.mkdir(parents=True, exist_ok=True)
 
-    # Always write the test config (disabled)
-    test_config = _build_minimal_starter_config()
-    _write_init_yaml(test_config, config_path / "00-test.yaml")
-    saved_files = ["00-test.yaml"]
+        # Always write the test config (disabled)
+        test_config = _build_minimal_starter_config()
+        _write_init_yaml(test_config, config_path / "00-test.yaml")
 
+        if with_examples:
+            # Copy all bundled example files (enabled by default — no `enabled: false`)
+            example_files = _copy_example_files(config_path)
+    except OSError as exc:
+        return (
+            f"[error]✗[/error] Failed to initialize [path]{config_path}[/path]: {exc}\n"
+            "[dim]No success was reported. Review the directory before retrying.[/dim]\n",
+            1,
+        )
+
+    saved_files = ["00-test.yaml"] + [fname for fname, _b, _a, _d in example_files]
     total_block = len(test_config.get("patterns", []))
     total_allow = len(test_config.get("allow_patterns", []))
     total_deny = len(test_config.get("deny_patterns", []))
-
-    if with_examples:
-        # Copy all bundled example files (enabled by default — no `enabled: false`)
-        example_files = _copy_example_files(config_path)
-        for fname, b, a, d in example_files:
-            saved_files.append(fname)
-            total_block += b
-            total_allow += a
-            total_deny += d
+    for _fname, b, a, d in example_files:
+        total_block += b
+        total_allow += a
+        total_deny += d
 
     lines = [
         success(
