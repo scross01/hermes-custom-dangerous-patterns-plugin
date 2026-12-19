@@ -43,7 +43,9 @@ def test_resolve_path_env_var(monkeypatch, tmp_path):
     from config import _resolve_config_path
 
     result = _resolve_config_path()
-    assert result == custom_path
+    # A YAML-shaped override names the legacy file; resolution normalizes it
+    # to the suffixless policy directory.
+    assert result == custom_path.with_suffix("")
 
 
 # ---------------------------------------------------------------------------
@@ -2613,29 +2615,34 @@ def test_integrity_boundary_confirmed_disappearance_reports_missing(
     monkeypatch, tmp_path, caplog
 ):
     """A deleted entire source is confirmed absence, not unverifiable state."""
-    config_path = tmp_path / "custom-dangerous-patterns.yaml"
-    config_path.write_text(
+    config_path = tmp_path / "custom-dangerous-patterns"
+    source = _write_source(
+        config_path,
+        "10-source.yaml",
         "patterns:\n"
         "  - pattern: '\\becho\\b'\n"
         "    description: 'Protected rule'\n"
         "    protected: true\n",
-        encoding="utf-8",
     )
     _load_with_override(monkeypatch, config_path)
     hash_path = tmp_path / ".custom-patterns-hash"
     baseline = hash_path.read_bytes()
 
-    config_path.unlink()
+    source.unlink()
     caplog.clear()
     with caplog.at_level("WARNING"):
         result = _load_with_override(monkeypatch, config_path)
 
+    from config import _load_hash_data
+
     assert result == _empty_policy()
     messages = [record.message for record in caplog.records]
-    assert any("CONFIG UNAVAILABLE" in message for message in messages)
     assert any("PROTECTED PATTERN MISSING" in message for message in messages)
     assert not any("UNVERIFIABLE" in message for message in messages)
-    assert hash_path.read_bytes() == baseline
+    # A complete empty directory is a confirmed disappearance: the baseline
+    # is updated instead of being kept as unverifiable state.
+    assert _load_hash_data(hash_path)["protected"] == {}
+    assert hash_path.read_bytes() != baseline
 
 
 @pytest.mark.parametrize("shape", ["empty-mapping", "empty-directory"])
@@ -2646,16 +2653,17 @@ def test_integrity_boundary_complete_empty_policy_updates_baseline(
     from config import _load_hash_data
 
     if shape == "empty-mapping":
-        config_path = tmp_path / "custom-dangerous-patterns.yaml"
-        config_path.write_text(
+        config_path = tmp_path / "custom-dangerous-patterns"
+        member = _write_source(
+            config_path,
+            "10-source.yaml",
             "patterns:\n"
             "  - pattern: '\\becho\\b'\n"
             "    description: 'Protected rule'\n"
             "    protected: true\n",
-            encoding="utf-8",
         )
         _load_with_override(monkeypatch, config_path)
-        config_path.write_text("{}\n", encoding="utf-8")
+        member.write_text("{}\n", encoding="utf-8")
     else:
         config_path = tmp_path / "custom-dangerous-patterns"
         _write_source(
@@ -2822,17 +2830,23 @@ def _write_policy(
     allow: list[dict] | None = None,
     deny: list[dict] | None = None,
 ) -> None:
-    """Write a three-section policy as JSON (a YAML subset)."""
-    path.write_text(
-        json.dumps(
-            {
-                "patterns": patterns or [],
-                "allow_patterns": allow or [],
-                "deny_patterns": deny or [],
-            }
-        ),
-        encoding="utf-8",
+    """Write a three-section policy as JSON (a YAML subset).
+
+    A YAML path is written directly; any other path is treated as a config
+    directory and receives ``10-source.yaml``.
+    """
+    payload = json.dumps(
+        {
+            "patterns": patterns or [],
+            "allow_patterns": allow or [],
+            "deny_patterns": deny or [],
+        }
     )
+    if path.suffix.lower() in (".yaml", ".yml"):
+        path.write_text(payload, encoding="utf-8")
+    else:
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "10-source.yaml").write_text(payload, encoding="utf-8")
 
 
 def _metadata(tmp_path: Path) -> dict:
@@ -2890,7 +2904,7 @@ def test_protected_identity_cross_section_equal_description_independent(
     monkeypatch, tmp_path, caplog
 ):
     """Equal descriptions in different sections never overwrite each other."""
-    config_path = tmp_path / "custom-dangerous-patterns.yaml"
+    config_path = tmp_path / "custom-dangerous-patterns"
     _seed_v2(
         monkeypatch,
         tmp_path,
@@ -2919,7 +2933,7 @@ def test_protected_identity_duplicate_descriptions_stay_distinct(
     monkeypatch, tmp_path, caplog
 ):
     """Two rules with one description but different regexes are two records."""
-    config_path = tmp_path / "custom-dangerous-patterns.yaml"
+    config_path = tmp_path / "custom-dangerous-patterns"
     _seed_v2(
         monkeypatch,
         tmp_path,
@@ -3070,7 +3084,7 @@ def test_protected_identity_regex_only_edit_is_modified(
     monkeypatch, tmp_path, caplog
 ):
     """A unique same-description rule with a changed regex is MODIFIED."""
-    config_path = tmp_path / "custom-dangerous-patterns.yaml"
+    config_path = tmp_path / "custom-dangerous-patterns"
     _seed_v2(
         monkeypatch,
         tmp_path,
@@ -3095,7 +3109,7 @@ def test_protected_identity_description_only_edit_is_modified(
     monkeypatch, tmp_path, caplog
 ):
     """A unique same-regex rule with a changed description is MODIFIED."""
-    config_path = tmp_path / "custom-dangerous-patterns.yaml"
+    config_path = tmp_path / "custom-dangerous-patterns"
     _seed_v2(
         monkeypatch,
         tmp_path,
@@ -3129,7 +3143,7 @@ def test_protected_identity_disable_unprotect_remove_is_missing(
     monkeypatch, tmp_path, caplog, entry
 ):
     """Only active protected entries count; everything else is MISSING."""
-    config_path = tmp_path / "custom-dangerous-patterns.yaml"
+    config_path = tmp_path / "custom-dangerous-patterns"
     _seed_v2(
         monkeypatch,
         tmp_path,
@@ -3152,7 +3166,7 @@ def test_protected_identity_ambiguous_change_is_missing(
     monkeypatch, tmp_path, caplog
 ):
     """Two old rules and one new rule can never be guessed into a pair."""
-    config_path = tmp_path / "custom-dangerous-patterns.yaml"
+    config_path = tmp_path / "custom-dangerous-patterns"
     _seed_v2(
         monkeypatch,
         tmp_path,
@@ -3510,13 +3524,15 @@ def test_atomic_persistence_append_refuses_malformed_document(tmp_path):
 def test_atomic_persistence_remove_returns_true_after_write(tmp_path):
     from config import remove_entry_from_file
 
-    target = tmp_path / "config.yaml"
+    directory = tmp_path / "policy"
+    directory.mkdir()
+    target = directory / "10-source.yaml"
     target.write_text(
         "# keep\npatterns:\n  - pattern: '\\becho\\b'\n    description: Echo\n",
         encoding="utf-8",
     )
 
-    assert remove_entry_from_file({"pattern": r"\becho\b"}, target) is True
+    assert remove_entry_from_file({"pattern": r"\becho\b"}, directory) is True
 
     text = target.read_text(encoding="utf-8")
     assert "# keep" in text
@@ -3527,19 +3543,22 @@ def test_atomic_persistence_remove_returns_true_after_write(tmp_path):
 def test_atomic_persistence_remove_returns_false_when_absent(tmp_path):
     from config import remove_entry_from_file
 
-    target = tmp_path / "config.yaml"
-    target.write_text(
+    directory = tmp_path / "policy"
+    directory.mkdir()
+    (directory / "10-source.yaml").write_text(
         "patterns:\n  - pattern: '\\becho\\b'\n    description: Echo\n",
         encoding="utf-8",
     )
 
-    assert remove_entry_from_file({"pattern": r"\bnope\b"}, target) is False
+    assert remove_entry_from_file({"pattern": r"\bnope\b"}, directory) is False
 
 
 def test_atomic_persistence_remove_write_failure_keeps_bytes(tmp_path, monkeypatch):
     import config
 
-    target = tmp_path / "config.yaml"
+    directory = tmp_path / "policy"
+    directory.mkdir()
+    target = directory / "10-source.yaml"
     target.write_text(
         "patterns:\n  - pattern: '\\becho\\b'\n    description: Echo\n",
         encoding="utf-8",
@@ -3552,7 +3571,7 @@ def test_atomic_persistence_remove_write_failure_keeps_bytes(tmp_path, monkeypat
     monkeypatch.setattr(config, "_atomic_write_text", fail)
 
     with pytest.raises(OSError, match="write failed"):
-        config.remove_entry_from_file({"pattern": r"\becho\b"}, target)
+        config.remove_entry_from_file({"pattern": r"\becho\b"}, directory)
 
     assert target.read_bytes() == before
 
@@ -3560,12 +3579,14 @@ def test_atomic_persistence_remove_write_failure_keeps_bytes(tmp_path, monkeypat
 def test_atomic_persistence_remove_refuses_malformed_document(tmp_path):
     from config import remove_entry_from_file
 
-    target = tmp_path / "config.yaml"
+    directory = tmp_path / "policy"
+    directory.mkdir()
+    target = directory / "10-source.yaml"
     target.write_text("patterns: [unclosed\n", encoding="utf-8")
     before = target.read_bytes()
 
     with pytest.raises(OSError):
-        remove_entry_from_file({"pattern": r"\becho\b"}, target)
+        remove_entry_from_file({"pattern": r"\becho\b"}, directory)
 
     assert target.read_bytes() == before
 
@@ -3573,7 +3594,9 @@ def test_atomic_persistence_remove_refuses_malformed_document(tmp_path):
 def test_atomic_persistence_remove_refuses_ambiguous_identity(tmp_path):
     from config import remove_entry_from_file
 
-    target = tmp_path / "config.yaml"
+    directory = tmp_path / "policy"
+    directory.mkdir()
+    target = directory / "10-source.yaml"
     target.write_text(
         "patterns:\n"
         "  - pattern: '\\becho\\b'\n"
@@ -3585,7 +3608,7 @@ def test_atomic_persistence_remove_refuses_ambiguous_identity(tmp_path):
     before = target.read_bytes()
 
     with pytest.raises(OSError, match="ambiguous"):
-        remove_entry_from_file({"pattern": r"\becho\b"}, target)
+        remove_entry_from_file({"pattern": r"\becho\b"}, directory)
 
     assert target.read_bytes() == before
 
@@ -3593,7 +3616,9 @@ def test_atomic_persistence_remove_refuses_ambiguous_identity(tmp_path):
 def test_atomic_persistence_remove_refuses_unselected_protected(tmp_path):
     from config import remove_entry_from_file
 
-    target = tmp_path / "config.yaml"
+    directory = tmp_path / "policy"
+    directory.mkdir()
+    target = directory / "10-source.yaml"
     target.write_text(
         "patterns:\n"
         "  - pattern: '\\becho\\b'\n"
@@ -3604,7 +3629,7 @@ def test_atomic_persistence_remove_refuses_unselected_protected(tmp_path):
     before = target.read_bytes()
 
     with pytest.raises(OSError, match="protected"):
-        remove_entry_from_file({"pattern": r"\becho\b"}, target)
+        remove_entry_from_file({"pattern": r"\becho\b"}, directory)
 
     assert target.read_bytes() == before
 
@@ -3717,3 +3742,429 @@ def test_protected_identity_repeated_load_is_byte_stable(
         _load_with_override(monkeypatch, config_path)
 
     assert hash_path.read_bytes() == first
+
+
+# ---------------------------------------------------------------------------
+# Directory-only migration (plan 060)
+# ---------------------------------------------------------------------------
+
+
+def _reset_migration(monkeypatch):
+    """Reset the one-shot resolution cache and return the config module."""
+    import config
+
+    monkeypatch.setattr(config, "_migration_result", None)
+    monkeypatch.setattr(config, "_config_cache", None)
+    return config
+
+
+def _legacy_policy(home: Path, text: str) -> Path:
+    path = home / "custom-dangerous-patterns.yaml"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_legacy_migration_no_source_creates_nothing(
+    monkeypatch, mock_hermes_constants, tmp_hermes_home
+):
+    config = _reset_migration(monkeypatch)
+
+    result = config.resolve_config_path()
+
+    assert result == tmp_hermes_home / "custom-dangerous-patterns"
+    assert not result.exists()
+
+
+def test_legacy_migration_moves_file_and_preserves_metadata(
+    monkeypatch, mock_hermes_constants, tmp_hermes_home
+):
+    import stat
+
+    config = _reset_migration(monkeypatch)
+    legacy = _legacy_policy(
+        tmp_hermes_home,
+        "# operator note\n"
+        "operator_meta: keep\n"
+        "patterns:\n"
+        "  - pattern: '\\balpha\\b'\n"
+        "    description: alpha\n"
+        "    owner: team-a\n",
+    )
+    before = legacy.read_bytes()
+    legacy.chmod(0o640)
+
+    result = config.resolve_config_path()
+
+    assert result == tmp_hermes_home / "custom-dangerous-patterns"
+    target = result / "00-legacy.yaml"
+    text = target.read_text(encoding="utf-8")
+    assert text.startswith("# custom-dangerous-patterns: migrated from ")
+    assert "# operator note" in text
+    assert "operator_meta: keep" in text
+    assert "owner: team-a" in text
+
+    assert not legacy.exists()
+    backup = tmp_hermes_home / "custom-dangerous-patterns.yaml.migrated"
+    assert backup.read_bytes() == before
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert stat.S_IMODE(backup.stat().st_mode) == 0o640
+    # The backup must never be loadable as a config source.
+    assert ".migrated" not in [p.name for p in config._config_source_files(result)]
+
+
+def test_legacy_migration_combined_policy_unchanged(
+    monkeypatch, mock_hermes_constants, tmp_hermes_home
+):
+    config = _reset_migration(monkeypatch)
+    directory = tmp_hermes_home / "custom-dangerous-patterns"
+    directory.mkdir()
+    _legacy_policy(
+        tmp_hermes_home,
+        "patterns:\n"
+        "  - pattern: '\\balpha\\b'\n"
+        "    description: legacy alpha\n"
+        "  - pattern: '\\bbeta\\b'\n"
+        "    description: legacy beta\n",
+    )
+    user_file = directory / "10-user.yaml"
+    user_file.write_text(
+        "patterns:\n"
+        "  - pattern: '\\balpha\\b'\n"
+        "    description: user alpha\n"
+        "    enabled: false\n",
+        encoding="utf-8",
+    )
+    user_before = user_file.read_bytes()
+    before = config._policy_signature(config.inspect_config(directory).config)
+
+    result = config.resolve_config_path()
+
+    assert result == directory
+    after = config._policy_signature(config.inspect_config(directory).config)
+    assert after == before
+    assert user_file.read_bytes() == user_before
+    # The migrated baseline still exists as the first source.
+    assert (directory / "00-legacy.yaml").is_file()
+
+
+def test_legacy_migration_existing_reserved_target_refused(
+    monkeypatch, mock_hermes_constants, tmp_hermes_home, caplog
+):
+    config = _reset_migration(monkeypatch)
+    directory = tmp_hermes_home / "custom-dangerous-patterns"
+    directory.mkdir()
+    target = directory / "00-legacy.yaml"
+    target.write_text("patterns: []\n", encoding="utf-8")
+    legacy = _legacy_policy(
+        tmp_hermes_home,
+        "patterns:\n  - pattern: '\\balpha\\b'\n    description: alpha\n",
+    )
+
+    with caplog.at_level("CRITICAL"):
+        result = config.resolve_config_path()
+
+    assert result == directory
+    assert target.read_text(encoding="utf-8") == "patterns: []\n"
+    assert legacy.is_file()
+    assert any("could not migrate" in record.message for record in caplog.records)
+
+
+def test_legacy_migration_completes_after_simulated_crash(
+    monkeypatch, mock_hermes_constants, tmp_hermes_home
+):
+    config = _reset_migration(monkeypatch)
+    source_text = (
+        "patterns:\n  - pattern: '\\balpha\\b'\n    description: alpha\n"
+    )
+    legacy = _legacy_policy(tmp_hermes_home, source_text)
+    directory = config.resolve_config_path()
+    target = directory / "00-legacy.yaml"
+    target_text = target.read_text(encoding="utf-8")
+
+    # Simulate a crash between the atomic write and the source rename.
+    legacy.write_text(source_text, encoding="utf-8")
+    _reset_migration(monkeypatch)
+
+    result = config.resolve_config_path()
+
+    assert result == directory
+    assert target.read_text(encoding="utf-8") == target_text
+    assert not legacy.exists()
+
+
+def test_legacy_migration_malformed_source_keeps_bytes(
+    monkeypatch, mock_hermes_constants, tmp_hermes_home
+):
+    config = _reset_migration(monkeypatch)
+    legacy = _legacy_policy(tmp_hermes_home, "patterns: [unclosed\n")
+    before = legacy.read_bytes()
+
+    result = config.resolve_config_path()
+
+    assert result == legacy
+    assert legacy.read_bytes() == before
+    assert not (tmp_hermes_home / "custom-dangerous-patterns").exists()
+
+
+def test_legacy_migration_unreadable_source_keeps_bytes(
+    monkeypatch, mock_hermes_constants, tmp_hermes_home
+):
+    import os
+
+    config = _reset_migration(monkeypatch)
+    legacy = _legacy_policy(
+        tmp_hermes_home,
+        "patterns:\n  - pattern: '\\balpha\\b'\n    description: alpha\n",
+    )
+    before = legacy.read_bytes()
+    legacy.chmod(0)
+    try:
+        if os.access(legacy, os.R_OK):
+            pytest.skip("permissions are not enforced in this environment")
+        result = config.resolve_config_path()
+    finally:
+        legacy.chmod(0o600)
+
+    assert result == legacy
+    assert legacy.read_bytes() == before
+    assert not (tmp_hermes_home / "custom-dangerous-patterns").exists()
+
+
+def test_legacy_migration_symlink_source_refused(
+    monkeypatch, mock_hermes_constants, tmp_hermes_home
+):
+    config = _reset_migration(monkeypatch)
+    victim = tmp_hermes_home / "victim.yaml"
+    victim.write_text("patterns: []\n", encoding="utf-8")
+    legacy = tmp_hermes_home / "custom-dangerous-patterns.yaml"
+    legacy.symlink_to(victim)
+
+    result = config.resolve_config_path()
+
+    assert result == legacy
+    assert legacy.is_symlink()
+    assert victim.read_text(encoding="utf-8") == "patterns: []\n"
+    assert not (tmp_hermes_home / "custom-dangerous-patterns").exists()
+
+
+def test_legacy_migration_write_failure_keeps_source(
+    monkeypatch, mock_hermes_constants, tmp_hermes_home
+):
+    config = _reset_migration(monkeypatch)
+    legacy = _legacy_policy(
+        tmp_hermes_home,
+        "patterns:\n  - pattern: '\\balpha\\b'\n    description: alpha\n",
+    )
+    before = legacy.read_bytes()
+
+    def fail(*args, **kwargs):
+        raise OSError("write failed (simulated)")
+
+    monkeypatch.setattr(config, "_atomic_write_text", fail)
+
+    result = config.resolve_config_path()
+
+    assert result == legacy
+    assert legacy.read_bytes() == before
+    assert not (tmp_hermes_home / "custom-dangerous-patterns").exists()
+
+
+def test_legacy_migration_policy_mismatch_rolls_back(
+    monkeypatch, mock_hermes_constants, tmp_hermes_home
+):
+    config = _reset_migration(monkeypatch)
+    legacy = _legacy_policy(
+        tmp_hermes_home,
+        "patterns:\n  - pattern: '\\balpha\\b'\n    description: alpha\n",
+    )
+    real = config._policy_signature
+    calls: list[dict] = []
+
+    def mismatch(policy):
+        calls.append(policy)
+        if len(calls) == 1:
+            return real(policy)
+        return {"patterns": ["mismatch"]}
+
+    monkeypatch.setattr(config, "_policy_signature", mismatch)
+
+    result = config.resolve_config_path()
+
+    assert result == legacy
+    assert legacy.is_file()
+    assert not (tmp_hermes_home / "custom-dangerous-patterns").exists()
+
+
+def test_legacy_migration_duplicate_collapse_warns(
+    monkeypatch, mock_hermes_constants, tmp_hermes_home, caplog
+):
+    config = _reset_migration(monkeypatch)
+    _legacy_policy(
+        tmp_hermes_home,
+        "patterns:\n"
+        "  - pattern: '\\balpha\\b'\n"
+        "    description: first\n"
+        "  - pattern: '\\balpha\\b'\n"
+        "    description: second\n",
+    )
+
+    with caplog.at_level("WARNING"):
+        result = config.resolve_config_path()
+
+    assert any(
+        "collapses 1 duplicate" in record.message for record in caplog.records
+    )
+    effective = config.inspect_config(result).config
+    assert len(effective["patterns"]) == 1
+
+
+def test_legacy_migration_env_override_is_normalized(monkeypatch, tmp_path):
+    config = _reset_migration(monkeypatch)
+    legacy = tmp_path / "cfg.yaml"
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(legacy))
+
+    assert config.resolve_config_path() == tmp_path / "cfg"
+
+    legacy.write_text(
+        "patterns:\n  - pattern: '\\balpha\\b'\n    description: alpha\n",
+        encoding="utf-8",
+    )
+    _reset_migration(monkeypatch)
+
+    assert config.resolve_config_path() == tmp_path / "cfg"
+    assert (tmp_path / "cfg" / "00-legacy.yaml").is_file()
+    assert not legacy.exists()
+
+
+def test_legacy_migration_existing_yaml_named_directory_wins(
+    monkeypatch, tmp_path
+):
+    config = _reset_migration(monkeypatch)
+    weird = tmp_path / "cfg.yaml"
+    weird.mkdir()
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(weird))
+
+    assert config.resolve_config_path() == weird
+
+
+def test_legacy_migration_extensionless_file_is_read_only_fallback(
+    monkeypatch, tmp_path
+):
+    config = _reset_migration(monkeypatch)
+    legacy = tmp_path / "cfg"
+    legacy.write_text(
+        "patterns:\n  - pattern: '\\balpha\\b'\n    description: alpha\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(legacy))
+
+    assert config.resolve_config_path() == legacy
+    assert config.inspect_config(legacy).complete
+    with pytest.raises(OSError):
+        config.save_config(_empty_policy(), legacy)
+
+
+def test_legacy_migration_preserves_cli_metadata(
+    monkeypatch, mock_hermes_constants, tmp_hermes_home
+):
+    config = _reset_migration(monkeypatch)
+    directory = tmp_hermes_home / "custom-dangerous-patterns"
+    directory.mkdir()
+    cli_file = directory / "99-custom.yaml"
+    cli_file.write_text(
+        "operator_version: 7\npatterns: []\n", encoding="utf-8"
+    )
+    before = cli_file.read_bytes()
+    _legacy_policy(
+        tmp_hermes_home,
+        "patterns:\n  - pattern: '\\balpha\\b'\n    description: alpha\n",
+    )
+
+    config.resolve_config_path()
+
+    assert cli_file.read_bytes() == before
+
+
+def test_legacy_migration_empty_source_just_moves(
+    monkeypatch, mock_hermes_constants, tmp_hermes_home
+):
+    config = _reset_migration(monkeypatch)
+    legacy = _legacy_policy(tmp_hermes_home, "   \n")
+
+    result = config.resolve_config_path()
+
+    assert result == tmp_hermes_home / "custom-dangerous-patterns"
+    assert result.is_dir()
+    assert not (result / "00-legacy.yaml").exists()
+    assert not legacy.exists()
+
+
+def test_legacy_migration_yaml_directive_stays_valid(
+    monkeypatch, mock_hermes_constants, tmp_hermes_home
+):
+    config = _reset_migration(monkeypatch)
+    source_text = (
+        "%YAML 1.2\n"
+        "---\n"
+        "patterns:\n  - pattern: '\\balpha\\b'\n    description: alpha\n"
+    )
+    legacy = _legacy_policy(tmp_hermes_home, source_text)
+
+    directory = config.resolve_config_path()
+    target = directory / "00-legacy.yaml"
+    text = target.read_text(encoding="utf-8")
+    assert text.startswith("%YAML 1.2\n")
+    assert "# custom-dangerous-patterns: migrated from " in text
+
+    # Crash recovery recognizes a marker that follows a directive.
+    legacy.write_text(source_text, encoding="utf-8")
+    _reset_migration(monkeypatch)
+    assert config.resolve_config_path() == directory
+    assert not legacy.exists()
+
+
+def test_legacy_migration_integrity_warns_once_then_quiet(
+    monkeypatch, mock_hermes_constants, tmp_hermes_home, caplog
+):
+    import hashlib
+    import json
+
+    config = _reset_migration(monkeypatch)
+    pattern = r"\balpha\b"
+    _legacy_policy(
+        tmp_hermes_home,
+        f"patterns:\n  - pattern: '{pattern}'\n"
+        "    description: alpha\n"
+        "    protected: true\n",
+    )
+    digest = hashlib.sha256(pattern.encode("utf-8")).hexdigest()
+    key = json.dumps(
+        ["patterns", "alpha", digest], separators=(",", ":")
+    )
+    hash_path = tmp_hermes_home / ".custom-patterns-hash"
+    hash_path.write_text(
+        json.dumps(
+            {
+                "config_hash": "stale",
+                "pattern_counts": {
+                    "patterns": 99,
+                    "allow_patterns": 0,
+                    "deny_patterns": 0,
+                },
+                "protected_format": 2,
+                "protected": {key: digest},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with caplog.at_level("WARNING"):
+        config.load_config(force=True)
+    assert any("CONFIG CHANGED" in record.message for record in caplog.records)
+    metadata = config._load_hash_data(hash_path)
+    assert metadata["protected"] == {key: digest}
+
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        config.load_config(force=True)
+    assert not any("CONFIG CHANGED" in record.message for record in caplog.records)

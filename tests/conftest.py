@@ -69,6 +69,15 @@ def isolated_home(monkeypatch, tmp_path: Path) -> Path:
     monkeypatch.setattr(Path, "home", lambda: home)
     assert Path.home() == home
     assert home.resolve().is_relative_to(tmp_path.resolve())
+
+    # Path resolution is one-shot per process in production. Tests share a
+    # process, so reset the cached migration result (and the policy cache)
+    # whenever the isolated HOME changes.
+    if "config" in sys.modules:
+        config_module = sys.modules["config"]
+        config_module._migration_result = None
+        config_module._config_cache = None
+
     return home
 
 
@@ -91,14 +100,22 @@ def tmp_hermes_home(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def config_path(tmp_hermes_home: Path) -> Path:
+def config_dir(tmp_hermes_home: Path) -> Path:
+    """The supported policy directory (not created until a test writes)."""
+    return tmp_hermes_home / "custom-dangerous-patterns"
+
+
+@pytest.fixture
+def legacy_config_file(tmp_hermes_home: Path) -> Path:
+    """The legacy single-file location used by migration tests."""
     return tmp_hermes_home / "custom-dangerous-patterns.yaml"
 
 
 @pytest.fixture
-def config_with_content(config_path: Path) -> Path:
-    config_path.write_text(SAMPLE_YAML, encoding="utf-8")
-    return config_path
+def config_with_content(config_dir: Path) -> Path:
+    config_dir.mkdir(parents=True, exist_ok=True)
+    (config_dir / "10-sample.yaml").write_text(SAMPLE_YAML, encoding="utf-8")
+    return config_dir
 
 
 @pytest.fixture

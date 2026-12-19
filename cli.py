@@ -458,7 +458,7 @@ def cmd_init(
         with_examples: Copy all bundled example files into the config.
         force: Recreate managed starter/example files in an existing directory.
     """
-    from .config import resolve_config_path
+    from .config import legacy_config_source, resolve_config_path
 
     config_path = resolve_config_path()
 
@@ -481,6 +481,19 @@ def cmd_init(
         return _init_destination_refusal(
             config_path,
             "The path ends in a YAML suffix, so it looks like a file path.",
+        )
+
+    # A legacy source that could not be migrated must be dealt with before
+    # init creates a directory: combined loading would otherwise change policy.
+    legacy = legacy_config_source(config_path)
+    if legacy is not None:
+        return (
+            f"[error]✗[/error] A legacy single-file config still exists at "
+            f"[path]{legacy}[/path]\n"
+            "  It could not be migrated automatically. Merge it into the "
+            "directory or fix the\n"
+            "  migration error logged at startup before running init.\n",
+            1,
         )
 
     # Check if config already exists
@@ -1011,7 +1024,7 @@ def cmd_validate(
         yaml_files = sorted(config_path.glob("*.yaml"))
         path_display = f"{config_path} ({len(yaml_files)} files)"
     else:
-        path_display = str(config_path)
+        path_display = f"{config_path} (legacy single-file input)"
 
     # Source-level failures (unreadable/invalid YAML, absent file) are
     # reported separately from schema failures inside a readable source.
@@ -1890,7 +1903,7 @@ def _remove_interactive(
     """Interactive pattern removal with numbered selection."""
     from rich.text import Text
 
-    from .config import remove_entry_from_file, save_config
+    from .config import save_config
     from .display import _console
 
     _cprint = _console.print if _console is not None else lambda *a, **kw: None
@@ -1985,16 +1998,6 @@ def _remove_interactive(
         )
 
     try:
-        # In directory/combined mode, disable the entry (write to 99-custom.yaml)
-        # instead of deleting from source files — source files are user-managed.
-        if not config_path.is_dir():
-            if not remove_entry_from_file(entry, config_path):
-                return (
-                    "[error]✗[/error] Pattern was not found on disk; "
-                    "nothing was removed.\n",
-                    1,
-                )
-
         # Remove from config (by index — entry is the original with _section)
         section = config.get(entry["_section"], [])
         section.pop(section.index(entry))
@@ -2025,7 +2028,7 @@ def _remove_by_target(
     Shows the matched pattern and requests confirmation before removing,
     unless --force is passed.
     """
-    from .config import remove_entry_from_file, save_config
+    from .config import save_config
     from .display import render_and_print
 
     try:
@@ -2114,16 +2117,6 @@ def _remove_by_target(
             return ("Cancelled.\n", 0)
 
     try:
-        # In directory/combined mode, disable the entry (write to 99-custom.yaml)
-        # instead of deleting from source files — source files are user-managed.
-        if not config_path.is_dir():
-            if not remove_entry_from_file(entry, config_path):
-                return (
-                    "[error]✗[/error] Pattern was not found on disk; "
-                    "nothing was removed.\n",
-                    1,
-                )
-
         section = config.get(entry["_section"], [])
         section.pop(section.index(entry))
         _cleanup_sections(all_entries)

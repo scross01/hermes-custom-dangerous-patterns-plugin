@@ -21,6 +21,8 @@ Hermes loads plugins as `hermes_plugins.<slug>` packages. Absolute imports again
 
 `config.py` has a module-level `_config_cache`. Calling `load_config()` a second time returns the cached dict. The `force=True` parameter exists **only** for testing — mid-session config edits are silently ignored.
 
+Path resolution also caches its one-shot legacy migration result (`_migration_result`). Migration runs once, before the config cache is populated. A failed migration leaves the legacy file readable as a fallback; it is never retried within the same process. Tests reset both globals with the isolated HOME.
+
 ### Never write to Hermes core — including its tables
 
 The plugin extends Hermes **only** through `pre_tool_call`, a `register_*` API, and

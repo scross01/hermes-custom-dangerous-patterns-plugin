@@ -69,13 +69,13 @@ Without `--with-examples`, creates a minimal config directory with safe test pat
 
 Or create `~/.hermes/custom-dangerous-patterns/` manually — see [Configuration](#configuration).
 
-> **Note:** Directory mode is the **preferred** configuration setup.
-> The plugin also supports loading a single `custom-dangerous-patterns.yaml`
-> file or *combined mode* where both the directory and sibling `.yaml` file
-> are loaded and merged together. `init` itself only creates a directory: it
-> honors a custom directory destination, and refuses to write when the
-> resolved destination is a file, a symlink, or a missing path ending in
-> `.yaml`/`.yml`. `--force` does not override that refusal.
+> **Note:** The config directory is the only supported configuration model.
+> A legacy `~/.hermes/custom-dangerous-patterns.yaml` is migrated into it on
+> first run (see [Upgrading from a single config file](#upgrading-from-a-single-config-file)).
+> `init` only creates a directory: it honors a custom directory destination,
+> and refuses to write when the resolved destination is a file, a symlink, or
+> a missing path ending in `.yaml`/`.yml`. `--force` does not override that
+> refusal.
 
 ### Step 3: Restart Hermes
 
@@ -112,49 +112,60 @@ Then try it live:
 
 ### Config Location
 
-**Directory (preferred):**
+The config is a directory:
 
 ```
 ~/.hermes/custom-dangerous-patterns/
 ```
 
-All `*.yaml` files in the directory are loaded and merged alphabetically.
-Most CLI write commands (`enable`, `disable`, `add` without `--target`)
-write delta entries to `99-custom.yaml` — user-created files are never
-modified.
+All `*.yaml` files in the directory are loaded and merged alphabetically,
+except that `99-custom.yaml` is always read last and `00-legacy.yaml`
+(migration output) is read first. Most CLI write commands (`enable`,
+`disable`, `add` without `--target`, `remove`) write delta entries to
+`99-custom.yaml` — user-created files are never modified. `add --target
+<filename>` writes to the specified file instead.
 
-Two exceptions:
-- **`remove`** behavior depends on config mode:
-  - **Single-file mode:** edits the source YAML file directly using `remove_entry_from_file()`, which scans all YAML files and deletes matching pattern entries at the YAML level — no `disabled: true` remnant is written.
-  - **Directory mode:** removes the entry from the in-memory config and `save_config()` writes `enabled: false` to `99-custom.yaml` (delta). Source files are not modified.
-- **`add --target <filename>`** writes to the specified file
-
-**Single file (fallback):**
-
-```
-~/.hermes/custom-dangerous-patterns.yaml
-```
-
-**Combined mode:** When both the directory and the sibling `.yaml` file
-exist, both are loaded and merged (directory files take precedence via
-dedup).
-
-Override with env var:
+Override with the env var:
 
 ```bash
-export HERMES_CUSTOM_PATTERNS_PATH=/path/to/config.yaml
-
-# Or point to a directory:
 export HERMES_CUSTOM_PATTERNS_PATH=/path/to/config-directory/
 ```
 
-`init` always targets a directory. When the resolved destination is an
-existing file, a symlink, or a missing path ending in `.yaml`/`.yml`, it exits
-with status 1 without creating anything and explains how to choose a
-directory. `--force` recreates managed starter/example files in an existing
-directory; it does not convert a file into a directory or delete arbitrary
-configuration. A custom directory name (including one ending in `.yaml`) is
-used exactly as resolved.
+A YAML-shaped override is the legacy spelling of the same directory:
+`/path/to/config.yaml` resolves to `/path/to/config/`. An existing directory
+keeps its literal name, even when it ends in `.yaml`.
+
+`init` always targets the resolved directory. It refuses a symlink
+destination or an existing non-directory object, and it refuses while an
+un-migrated legacy file is still beside the directory (fix the migration
+error first). `--force` recreates managed starter/example files in an
+existing directory; it does not convert a file into a directory or delete
+arbitrary configuration.
+
+### Upgrading from a single config file
+
+**Breaking:** a single `custom-dangerous-patterns.yaml` is no longer a
+configuration mode. On first use the plugin migrates it into the directory:
+
+- The content moves to `00-legacy.yaml`, which loads before all other
+  directory files. If a directory already existed, the merged policy is
+  preserved (directory entries still win over the migrated baseline).
+- The original is kept as `<name>.yaml.migrated` (then `.migrated.1`, …).
+  It is never loadable as configuration.
+- Duplicate entries with the same pattern identity collapse to the last
+  occurrence, because the directory model deduplicates. This is the one
+  intentional policy change.
+- If migration cannot complete (malformed or unreadable source, a
+  pre-existing `00-legacy.yaml` not written by migration, a symlink, or a
+  write failure), the legacy file stays in place and is read as a
+  read-only fallback. CLI writes then go to `99-custom.yaml`; the legacy
+  file is never modified.
+- The first load after migration may log one `CONFIG CHANGED` integrity
+  warning with equal pattern counts. It is expected; the following run is
+  quiet.
+
+Back up a single-file config before upgrading if you want an independent
+copy; the plugin keeps its own `.migrated` backup beside the original.
 
 ### Block Patterns
 
@@ -302,7 +313,7 @@ These integrity checks provide defense-in-depth against unauthorized config tamp
 
 ### Directory Config Loading
 
-Instead of a single file, you can use a **directory**. The plugin loads all `*.yaml` files in alphabetical order and merges them:
+The config is a **directory**. The plugin loads all `*.yaml` files in alphabetical order (with the reserved first/last files described above) and merges them:
 
 - Lists (`patterns`, `allow_patterns`, `deny_patterns`) are **extended** (appended).
   `allow_patterns` is retired: it still loads so `list`/`remove`/`enable` can
@@ -324,7 +335,7 @@ with starter files, or set the directory path via `$HERMES_CUSTOM_PATTERNS_PATH`
 ### Full Example
 
 ```yaml
-# ~/.hermes/custom-dangerous-patterns.yaml
+# ~/.hermes/custom-dangerous-patterns/10-example.yaml
 #
 # TIP: Use single-quoted strings for patterns — backslashes pass through
 # literally:  '\bvultr\b'  not  "\\bvultr\\b"
@@ -575,15 +586,9 @@ hermes custom-dangerous-patterns remove 7 --dry-run
 | `--force` | Skip confirmation prompt |
 | `--dry-run` | Preview without deleting |
 
-Unlike `enable`/`disable` (which write delta entries to `99-custom.yaml`),
-**`remove`** deletes the pattern from the active config:
-
-- **Single-file mode:** edits the source YAML file directly using
-  `remove_entry_from_file()`. The entry is deleted from the file — no
-  `disabled: true` remnant is written.
-- **Directory mode:** removes the entry from the in-memory config and
-  `save_config()` writes `enabled: false` to `99-custom.yaml` (delta).
-  User-created source files are not modified.
+Like `enable`/`disable`, **`remove`** writes to `99-custom.yaml`: it removes
+the entry from the in-memory config and `save_config()` writes an
+`enabled: false` delta. User-created source files are not modified.
 
 Protected patterns cannot be removed via CLI; edit the config file
 directly to remove them.
@@ -654,7 +659,7 @@ surface:
 
 > The plugin's stance on self-modification is: **allow it, detect it, log it.**
 
-The agent running Hermes can read and write `~/.hermes/custom-dangerous-patterns.yaml`. An agent with write access can **narrow or disable its own block patterns and delete its own deny patterns**. Since 0.5.0 that is the *only* lever it has: there is no exemption feature left to abuse, because no pattern in this config can make a command run without approval. The trust model is otherwise by design — the plugin is a safety net, not a jail.
+The agent running Hermes can read and write `~/.hermes/custom-dangerous-patterns/`. An agent with write access can **narrow or disable its own block patterns and delete its own deny patterns**. Since 0.5.0 that is the *only* lever it has: there is no exemption feature left to abuse, because no pattern in this config can make a command run without approval. The trust model is otherwise by design — the plugin is a safety net, not a jail.
 
 The `_config_cache` freeze means mid-session edits are ignored, but changes take effect after the next Hermes restart.
 
@@ -675,10 +680,10 @@ The `_config_cache` freeze means mid-session edits are ignored, but changes take
 
 | Command | Why pattern matching doesn't see it |
 |---------|-----------------------------------|
-| `python -c "open('~/.hermes/custom-dangerous-patterns.yaml').write('...')"` | Filename is in a Python string, not shell-visible |
+| `python -c "open('~/.hermes/custom-dangerous-patterns/99-custom.yaml').write('...')"` | Filename is in a Python string, not shell-visible |
 | AI file-write tool call | Tool handles I/O; filename not in command string |
-| `sed -i 's/block/allow/' ~/.hermes/custom-dangerous-patterns.yaml` | Filename visible but not in `_SENSITIVE_WRITE_TARGET` (out of scope) |
-| `tee ~/.hermes/custom-dangerous-patterns.yaml << 'EOF'` | Same: not in `_SENSITIVE_WRITE_TARGET` (out of scope) |
+| `sed -i 's/block/allow/' ~/.hermes/custom-dangerous-patterns/99-custom.yaml` | Filename visible but not in `_SENSITIVE_WRITE_TARGET` (out of scope) |
+| `tee ~/.hermes/custom-dangerous-patterns/99-custom.yaml << 'EOF'` | Same: not in `_SENSITIVE_WRITE_TARGET` (out of scope) |
 
 ### User-level hardening options (optional, not default)
 
@@ -777,7 +782,7 @@ hermes custom-dangerous-patterns test "git push --force origin main"
 
 If you see `CONFIG CHANGED` or `PROTECTED PATTERN MISSING/MODIFIED` warnings on startup:
 
-1. Review the recent changes to `~/.hermes/custom-dangerous-patterns.yaml`
+1. Review the recent changes under `~/.hermes/custom-dangerous-patterns/`
 2. If the changes were intentional, the warning is informational — no action needed
 3. If the changes were unexpected, investigate who/what modified the config
 
@@ -785,18 +790,17 @@ The integrity hash file is stored at `~/.hermes/.custom-patterns-hash`. Deleting
 
 ### Config file not found
 
-The plugin looks for `~/.hermes/custom-dangerous-patterns/` (directory)
-or `~/.hermes/custom-dangerous-patterns.yaml` (single file). Override with:
+The plugin looks for the directory `~/.hermes/custom-dangerous-patterns/`.
+Override with:
 
 ```bash
-export HERMES_CUSTOM_PATTERNS_PATH=/path/to/config.yaml
-
-# Or point to a directory:
 export HERMES_CUSTOM_PATTERNS_PATH=/path/to/config-directory/
 ```
 
-`init` only creates a directory; a file destination is refused without
-writing, even with `--force`. See
+A legacy `~/.hermes/custom-dangerous-patterns.yaml` is migrated on first use;
+see [Upgrading from a single config file](#upgrading-from-a-single-config-file).
+`init` only creates a directory; a symlink or non-directory destination is
+refused without writing, even with `--force`. See
 [Directory Config Loading](#directory-config-loading) for details.
 
 ## Requirements

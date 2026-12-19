@@ -2,7 +2,8 @@
 Hermes's public ``pre_tool_call`` hook.
 
 What it does:
-  1. Reads ~/.hermes/custom-dangerous-patterns.yaml
+  1. Reads the policy directory ~/.hermes/custom-dangerous-patterns/
+     (migrating a legacy single file on first run)
   2. Compiles user-defined regex patterns (block, deny)
   3. Registers ONE pre_tool_call hook that:
      - returns {"action": "block"}   for deny matches  (immediate, no prompt)

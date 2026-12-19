@@ -14,7 +14,6 @@ import types
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
 
 import pytest
 
@@ -135,255 +134,6 @@ def hermes_home(monkeypatch, tmp_path) -> Path:
 
 
 
-
-
-# ---------------------------------------------------------------------------
-# File-only mode
-# ---------------------------------------------------------------------------
-
-
-class TestFileMode:
-    """Test CLI commands against a single-file config."""
-
-    @staticmethod
-    def yaml_path(hermes_home: Path) -> Path:
-        return hermes_home / "custom-dangerous-patterns.yaml"
-
-    # --- add ---
-
-    def test_add_block_pattern(self, cli_module, hermes_home):
-        """Adding a block pattern to a file-mode config persists to disk."""
-        _write_yaml(self.yaml_path(hermes_home), _config(SIMPLE_BLOCK_PATTERNS))
-
-        output, exit_code = cli_module.cmd_add(
-            pattern_type="block", pattern=r"\bgcloud\b", description="GCP CLI",
-        )
-        assert exit_code == 0
-        assert "added" in output.lower()
-
-        data = _read_yaml(self.yaml_path(hermes_home))
-        assert len(data.get("patterns", [])) == 3
-        descs = _pattern_descriptions(data["patterns"])
-        assert "Vultr CLI" in descs
-        assert "GCP CLI" in descs
-
-    def test_add_allow_pattern_refused(self, cli_module, hermes_home):
-        """``add --type allow`` is refused outright: allow patterns are retired.
-
-        Writing one would produce a config entry that LOOKS like a security
-        exemption but is never enforced, so the refusal is unconditional and
-        points at Hermes's own command_allowlist instead.
-        """
-        _write_yaml(self.yaml_path(hermes_home), _config(SIMPLE_BLOCK_PATTERNS))
-
-        output, exit_code = cli_module.cmd_add(
-            pattern_type="allow", pattern=r"\bgcloud\s+info\b", description="GCP info",
-        )
-        assert exit_code == 1
-        assert "refusing to add an allow pattern" in output.lower()
-        assert "command_allowlist" in output.lower()
-        assert "nothing was written" in output.lower()
-
-    def test_add_allow_writes_nothing(self, cli_module, hermes_home):
-        """The refusal must leave the config byte-identical."""
-        path = self.yaml_path(hermes_home)
-        _write_yaml(path, _config(SIMPLE_BLOCK_PATTERNS))
-        before = path.read_text(encoding="utf-8")
-
-        cli_module.cmd_add(
-            pattern_type="allow", pattern=r"\bgcloud\s+info\b", description="GCP info",
-        )
-
-        assert path.read_text(encoding="utf-8") == before
-        assert _read_yaml(path).get("allow_patterns", []) == []
-
-    def test_add_allow_refused_for_every_pattern_shape(self, cli_module, hermes_home):
-        """Narrow, catch-all, and padded patterns are all refused identically."""
-        _write_yaml(self.yaml_path(hermes_home), _config(SIMPLE_BLOCK_PATTERNS))
-
-        for pat in (r"\bvultr\s+info\b", ".*", "^.*$", ".*  ", r"\S+", "git|curl|dd|rm"):
-            output, exit_code = cli_module.cmd_add(
-                pattern_type="allow", pattern=pat, description="Whatever",
-            )
-            assert exit_code == 1, repr(pat)
-            assert "refusing to add an allow pattern" in output.lower()
-
-        assert _read_yaml(self.yaml_path(hermes_home)).get("allow_patterns", []) == []
-
-    def test_interactive_menu_does_not_offer_allow(self, cli_module, hermes_home, capsys):
-        """The guided ``add`` flow must not advertise the retired allow type.
-
-        ``add --type allow`` already refuses, but the interactive menu is the
-        path a human actually walks. Offering "allow" there would promise a
-        security exemption that nothing enforces.
-        """
-        _write_yaml(self.yaml_path(hermes_home), _config())
-
-        with patch("builtins.input", side_effect=["2", "", "", "", "", "", ""]):
-            cli_module.cmd_add()
-
-        out = capsys.readouterr().out.lower()
-        assert "[2] allow" not in out
-        assert "[3] deny" not in out
-        assert "[2] deny" in out
-        # It must say why the option is gone rather than silently dropping it.
-        assert "allow is retired" in out
-
-    def test_interactive_menu_legacy_3_still_maps_to_deny(self, cli_module, hermes_home):
-        """Choice "3" stays an alias for deny so old muscle memory works."""
-        _write_yaml(self.yaml_path(hermes_home), _config())
-
-        answers = iter(["3", "rm\\s+-rf\\s+/", "y"])
-        # Every remaining prompt (example, description, group, enabled,
-        # protected) takes the empty default.
-        with patch("builtins.input", side_effect=lambda _p="": next(answers, "")):
-            cli_module.cmd_add()
-
-        data = _read_yaml(self.yaml_path(hermes_home))
-        assert len(data.get("deny_patterns", [])) == 1
-        assert data.get("allow_patterns", []) == []
-
-    def test_add_deny_pattern(self, cli_module, hermes_home):
-        """Adding a deny pattern persists to disk."""
-        _write_yaml(self.yaml_path(hermes_home), _config())
-
-        output, exit_code = cli_module.cmd_add(
-            pattern_type="deny", pattern=r"\bdanger\b", description="Danger command",
-        )
-        assert exit_code == 0
-
-        data = _read_yaml(self.yaml_path(hermes_home))
-        assert len(data.get("deny_patterns", [])) == 1
-        assert data["deny_patterns"][0]["description"] == "Danger command"
-
-    # --- remove ---
-
-    def test_remove_by_index(self, cli_module, hermes_home):
-        """Removing a pattern by index deletes it from the file."""
-        _write_yaml(self.yaml_path(hermes_home), _config(SIMPLE_BLOCK_PATTERNS))
-
-        output, exit_code = cli_module.cmd_remove(target="2", force=True)
-        assert exit_code == 0
-        assert "AWS CLI" in output
-
-        data = _read_yaml(self.yaml_path(hermes_home))
-        assert len(data.get("patterns", [])) == 1
-        assert data["patterns"][0]["description"] == "Vultr CLI"
-
-    def test_remove_by_description(self, cli_module, hermes_home):
-        """Removing a pattern by description substring works."""
-        _write_yaml(self.yaml_path(hermes_home), _config(SIMPLE_BLOCK_PATTERNS))
-
-        output, exit_code = cli_module.cmd_remove(target="Vultr", force=True)
-        assert exit_code == 0
-
-        data = _read_yaml(self.yaml_path(hermes_home))
-        assert len(data.get("patterns", [])) == 1
-        assert data["patterns"][0]["description"] == "AWS CLI"
-
-    def test_remove_allows(self, cli_module, hermes_home):
-        """Removing an allow pattern works."""
-        _write_yaml(self.yaml_path(hermes_home), _config(allow=SIMPLE_ALLOW_PATTERNS))
-
-        output, exit_code = cli_module.cmd_remove(target="1", force=True)
-        assert exit_code == 0
-
-        data = _read_yaml(self.yaml_path(hermes_home))
-        assert len(data.get("allow_patterns", [])) == 0
-
-    def test_remove_without_force_cancels(self, cli_module, hermes_home, monkeypatch, capsys):
-        """Without --force, confirmation prompt shown and pattern not removed on cancel."""
-        _write_yaml(self.yaml_path(hermes_home), _config(SIMPLE_BLOCK_PATTERNS))
-
-        monkeypatch.setattr("builtins.input", lambda _: "n")
-        output, exit_code = cli_module.cmd_remove(target="2")
-
-        assert exit_code == 0
-        assert "Cancelled" in output
-        captured = capsys.readouterr()
-        assert "Matched pattern" in captured.out
-
-        data = _read_yaml(self.yaml_path(hermes_home))
-        assert len(data.get("patterns", [])) == 2
-
-    # --- enable / disable ---
-
-    def test_enable_pattern(self, cli_module, hermes_home):
-        """Enable a disabled pattern."""
-        disabled = [dict(SIMPLE_BLOCK_PATTERNS[0], enabled=False)]
-        _write_yaml(self.yaml_path(hermes_home), _config(disabled))
-
-        output, exit_code = cli_module.cmd_enable(target="1")
-        assert exit_code == 0
-        assert "Enabled" in output
-
-        # enabled: True is omitted from YAML (it's the default),
-        # so absent means enabled
-        data = _read_yaml(self.yaml_path(hermes_home))
-        assert data["patterns"][0].get("enabled", True) is True
-
-    def test_disable_pattern(self, cli_module, hermes_home):
-        """Disable an enabled pattern."""
-        _write_yaml(self.yaml_path(hermes_home), _config(SIMPLE_BLOCK_PATTERNS))
-
-        output, exit_code = cli_module.cmd_disable(target="1")
-        assert exit_code == 0
-        assert "Disabled" in output
-
-        data = _read_yaml(self.yaml_path(hermes_home))
-        assert data["patterns"][0].get("enabled") is False
-
-    def test_enable_already_enabled(self, cli_module, hermes_home):
-        """Enabling an already-enabled pattern returns a message."""
-        _write_yaml(self.yaml_path(hermes_home), _config(SIMPLE_BLOCK_PATTERNS))
-
-        output, exit_code = cli_module.cmd_enable(target="1")
-        assert exit_code == 0
-        assert "already enabled" in output.lower()
-
-    def test_enable_by_group(self, cli_module, hermes_home):
-        """Enable all patterns in a group."""
-        disabled = dict(SIMPLE_BLOCK_PATTERNS[1], enabled=False)
-        _write_yaml(
-            self.yaml_path(hermes_home),
-            _config([SIMPLE_BLOCK_PATTERNS[0], disabled]),
-        )
-
-        output, exit_code = cli_module.cmd_enable(group="cloud")
-        assert exit_code == 0
-        assert "Enabled" in output
-
-        # enabled: True is omitted (default), so absent means enabled
-        data = _read_yaml(self.yaml_path(hermes_home))
-        cloud = [e for e in data.get("patterns", []) if e.get("group") == "cloud"]
-        assert len(cloud) == 1
-        assert cloud[0].get("enabled", True) is True
-
-    # --- list ---
-
-    def test_list_with_patterns(self, cli_module, hermes_home):
-        """List shows all pattern types with descriptions."""
-        _write_yaml(
-            self.yaml_path(hermes_home),
-            _config(SIMPLE_BLOCK_PATTERNS, SIMPLE_ALLOW_PATTERNS,
-                    SIMPLE_DENY_PATTERNS),
-        )
-
-        output, exit_code = cli_module.cmd_list()
-        assert exit_code == 0
-        assert "BLOCK patterns" in output
-        assert "ALLOW patterns" in output
-        assert "DENY patterns" in output
-        assert "Vultr CLI" in output
-        assert "Vultr info" in output
-        assert "Ruby exec" in output
-
-    def test_list_no_config(self, cli_module, hermes_home):
-        """List with no config shows init suggestion."""
-        output, exit_code = cli_module.cmd_list()
-        assert exit_code == 0
-        assert "No config found" in output
-        assert "init" in output
 
 
 # ---------------------------------------------------------------------------
@@ -636,10 +386,10 @@ class TestInitDestination:
         config = self.config_module().load_config(force=True, integrity_check=False)
         self.assert_starter_policy(config)
 
-    def test_init_destination_combined_mode_keeps_sibling(
+    def test_init_destination_migrates_combined_sibling(
         self, cli_module, hermes_home
     ):
-        """Combined mode resolves to the directory; a forced init leaves the sibling."""
+        """Combined mode migrates the sibling, then init writes the directory."""
         sibling = hermes_home / "custom-dangerous-patterns.yaml"
         _write_yaml(sibling, _config([SIMPLE_BLOCK_PATTERNS[0]]))
         before = sibling.read_text(encoding="utf-8")
@@ -647,143 +397,71 @@ class TestInitDestination:
 
         output, exit_code = cli_module.cmd_init(force=True)
         assert exit_code == 0, output
-        assert sibling.read_text(encoding="utf-8") == before
+        assert not sibling.exists()
+        backups = list(hermes_home.glob("custom-dangerous-patterns.yaml.migrated*"))
+        assert len(backups) == 1
+        assert backups[0].read_text(encoding="utf-8") == before
 
         config = self.config_module().load_config(force=True, integrity_check=False)
         descriptions = _pattern_descriptions(config["patterns"])
         assert "Vultr CLI" in descriptions
         assert "[TEST] Block any echo command" in descriptions
 
-    def test_init_destination_existing_file_preserved_with_force(
+    def test_init_destination_migrates_existing_file_with_force(
         self, cli_module, monkeypatch, tmp_path
     ):
-        """A file destination is refused even with force; its bytes survive."""
+        """A file destination is migrated; its bytes survive in the backup."""
         config_path = tmp_path / "policy.yaml"
         config_path.write_text("patterns: []\n", encoding="utf-8")
         before = config_path.read_bytes()
         monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(config_path))
 
         output, exit_code = cli_module.cmd_init(force=True)
-        assert exit_code == 1
-        assert str(config_path) in output
-        assert config_path.read_bytes() == before
-        assert not (tmp_path / "custom-dangerous-patterns").exists()
+        assert exit_code == 0, output
+        assert not config_path.exists()
+        assert (tmp_path / "policy.yaml.migrated").read_bytes() == before
+        assert (tmp_path / "policy" / "00-legacy.yaml").is_file()
 
 
 # ---------------------------------------------------------------------------
-# Combined mode: both .yaml and .d/ exist
+# Directory-only model (plan 060)
 # ---------------------------------------------------------------------------
 
 
-class TestCombinedMode:
-    """Test CLI commands when both .yaml file and directory exist."""
+class TestDirectoryOnlyModel:
+    """The directory is the only supported model; a legacy file is a fallback."""
 
-    @staticmethod
-    def dir_path(hermes_home: Path) -> Path:
-        return hermes_home / "custom-dangerous-patterns"
-
-    @staticmethod
-    def yaml_path(hermes_home: Path) -> Path:
-        return hermes_home / "custom-dangerous-patterns.yaml"
-
-    @staticmethod
-    def cli_file(hermes_home: Path) -> Path:
-        return TestCombinedMode.dir_path(hermes_home) / "99-custom.yaml"
-
-    def setup_combined(
-        self, hermes_home: Path,
-        yaml_config: dict[str, Any],
-        dir_files: dict[str, dict[str, Any]],
-    ) -> None:
-        """Set up both a .yaml file and a directory with files."""
-        _write_yaml(self.yaml_path(hermes_home), yaml_config)
-        d = self.dir_path(hermes_home)
-        d.mkdir(parents=True, exist_ok=True)
-        for filename, config in dir_files.items():
-            _write_yaml(d / filename, config)
-
-    # --- resolve_config_path returns dir in combined mode ---
-
-    def test_add_in_combined_mode(self, cli_module, hermes_home):
-        """Adding in combined mode writes delta to 99-custom.yaml."""
-        self.setup_combined(
-            hermes_home,
-            _config([SIMPLE_BLOCK_PATTERNS[0]]),  # Vultr in .yaml
-            {"00-test.yaml": _config([SIMPLE_BLOCK_PATTERNS[1]])},  # AWS in .d/
-        )
-
-        output, exit_code = cli_module.cmd_add(
-            pattern_type="block", pattern=r"\bgcloud\b", description="GCP CLI",
-        )
-        assert exit_code == 0
-
-        # Write goes to 99-custom.yaml
-        cli = _read_yaml(self.cli_file(hermes_home))
-        assert "GCP CLI" in _pattern_descriptions(cli.get("patterns", []))
-
-    def test_list_in_combined_mode_merges_both(self, cli_module, hermes_home):
-        """List in combined mode shows patterns from both .yaml and .d/."""
-        self.setup_combined(
-            hermes_home,
-            _config([SIMPLE_BLOCK_PATTERNS[0]]),  # Vultr in .yaml
-            {"00-test.yaml": _config([SIMPLE_BLOCK_PATTERNS[1]])},  # AWS in .d/
-        )
-
-        output, exit_code = cli_module.cmd_list()
-        assert exit_code == 0
-        assert "Vultr CLI" in output
-        assert "AWS CLI" in output
-
-    def test_remove_in_combined_mode(self, cli_module, hermes_home):
-        """Removing in combined mode writes disabled entry to 99-custom."""
-        self.setup_combined(
-            hermes_home,
-            _config([SIMPLE_BLOCK_PATTERNS[0]]),  # Vultr in .yaml
-            {"00-test.yaml": _config([SIMPLE_BLOCK_PATTERNS[1]])},  # AWS in .d/
-        )
-
-        output, exit_code = cli_module.cmd_remove(target="1", force=True)
-        assert exit_code == 0
-
-        cli = _read_yaml(self.cli_file(hermes_home))
-        assert len(cli.get("patterns", [])) == 1
-        assert cli["patterns"][0]["description"] == "Vultr CLI"
-        assert cli["patterns"][0].get("enabled") is False
-
-    def test_disable_then_reload_shows_disabled(
-        self, cli_module, hermes_home,
+    def test_legacy_migration_combined_fallback_reads_both(
+        self, cli_module, hermes_home
     ):
-        """After disable+reload, the merged config shows pattern as disabled."""
-        self.setup_combined(
-            hermes_home,
-            _config([SIMPLE_BLOCK_PATTERNS[0]]),  # Vultr enabled in .yaml
-            {},
+        """A failed migration still reads the sibling plus the directory."""
+        directory = hermes_home / "custom-dangerous-patterns"
+        directory.mkdir()
+        # No migration marker: migration must refuse this reserved target.
+        (directory / "00-legacy.yaml").write_text("patterns: []\n", encoding="utf-8")
+        sibling = hermes_home / "custom-dangerous-patterns.yaml"
+        _write_yaml(sibling, _config([SIMPLE_BLOCK_PATTERNS[0]]))
+
+        config = sys.modules["hermes_plugins.config"].load_config(
+            force=True, integrity_check=False
         )
 
-        # Disable via CLI
-        cli_module.cmd_disable(target="1")
+        assert "Vultr CLI" in _pattern_descriptions(config["patterns"])
 
-        # Reload and verify merged config sees it as disabled
-        from config import load_config
-        config = load_config(force=True)
-        vultr = [e for e in config.get("patterns", []) if "Vultr" in e.get("description", "")]
-        assert len(vultr) == 1
-        assert vultr[0].get("enabled") is False
+    def test_legacy_migration_info_reports_directory(self, cli_module, hermes_home):
+        """info describes a directory, not a single-file mode."""
+        directory = hermes_home / "custom-dangerous-patterns"
+        directory.mkdir()
+        (directory / "10-source.yaml").write_text(
+            "patterns:\n  - pattern: '\\becho\\b'\n    description: Echo\n",
+            encoding="utf-8",
+        )
 
-    def test_sibling_yaml_preserved_after_cli_operations(
-        self, cli_module, hermes_home,
-    ):
-        """The sibling .yaml file is never modified by CLI operations."""
-        yaml_content = _config([SIMPLE_BLOCK_PATTERNS[0]])
-        self.setup_combined(hermes_home, yaml_content, {})
+        output, exit_code = cli_module.cmd_info()
 
-        # Run several CLI operations
-        cli_module.cmd_add(pattern_type="block", pattern=r"\bgcloud\b", description="GCP CLI")
-        cli_module.cmd_disable(target="1")
-
-        # .yaml file should be untouched
-        yaml_on_disk = _read_yaml(self.yaml_path(hermes_home))
-        assert yaml_on_disk == yaml_content
+        assert exit_code == 0, output
+        assert "legacy single-file fallback" not in output
+        assert str(directory) in output
 
 
 # ---------------------------------------------------------------------------
@@ -976,11 +654,18 @@ class TestGlobalRuleIndices:
 
     @staticmethod
     def yaml_path(hermes_home: Path) -> Path:
-        return hermes_home / "custom-dangerous-patterns.yaml"
+        return hermes_home / "custom-dangerous-patterns" / "00-source.yaml"
 
     @staticmethod
     def dir_path(hermes_home: Path) -> Path:
         return hermes_home / "custom-dangerous-patterns"
+
+    @staticmethod
+    def _effective(hermes_home: Path) -> dict[str, Any]:
+        config_module = sys.modules["hermes_plugins.config"]
+        return config_module.inspect_config(
+            hermes_home / "custom-dangerous-patterns"
+        ).config
 
     def _full_config(self) -> dict[str, Any]:
         return _config(
@@ -1000,9 +685,11 @@ class TestGlobalRuleIndices:
         output, exit_code = cli_module.cmd_remove(target="2", force=True)
         assert exit_code == 0, output
 
-        data = _read_yaml(path)
-        assert "AWS CLI" not in _pattern_descriptions(data["patterns"])
-        assert "Vultr CLI" in _pattern_descriptions(data["patterns"])
+        data = self._effective(hermes_home)
+        by_desc = {e["description"]: e for e in data["patterns"]}
+        # Directory removal writes a disabled override, never a source edit.
+        assert by_desc["AWS CLI"].get("enabled") is False
+        assert by_desc["Vultr CLI"].get("enabled", True) is True
         assert len(data["allow_patterns"]) == 1
         assert len(data["deny_patterns"]) == 1
 
@@ -1023,7 +710,7 @@ class TestGlobalRuleIndices:
         output, exit_code = cli_module.cmd_enable(target="3")
         assert exit_code == 0, output
 
-        data = _read_yaml(path)
+        data = self._effective(hermes_home)
         assert data["allow_patterns"][0].get("enabled", True) is True
         # The other disabled entry was not touched.
         assert data["patterns"][1].get("enabled") is False
@@ -1145,24 +832,6 @@ class TestGlobalRuleIndices:
         assert len(_read_yaml(directory / "50-extra.yaml")["patterns"]) == 1
         assert (directory / "99-custom.yaml").read_text(encoding="utf-8") == cli_before
 
-    def test_global_index_add_duplicate_single_file_keeps_distinct_index(
-        self, cli_module, hermes_home
-    ):
-        """Single-file duplicates stay distinct: the addition gets its own index."""
-        path = self.yaml_path(hermes_home)
-        _write_yaml(path, _config([SIMPLE_BLOCK_PATTERNS[0], SIMPLE_BLOCK_PATTERNS[0]]))
-
-        output, exit_code = cli_module.cmd_add(
-            pattern_type="block",
-            pattern=SIMPLE_BLOCK_PATTERNS[0]["pattern"],
-            description=SIMPLE_BLOCK_PATTERNS[0]["description"],
-        )
-        assert exit_code == 0, output
-        assert "Index: [3]" in output
-
-        data = _read_yaml(path)
-        assert len(data["patterns"]) == 3
-
     def test_global_index_allow_add_refused_without_index(self, cli_module, hermes_home):
         """Retired allow additions are refused; no index is ever claimed."""
         path = self.yaml_path(hermes_home)
@@ -1190,11 +859,18 @@ class TestGroupToggles:
 
     @staticmethod
     def yaml_path(hermes_home: Path) -> Path:
-        return hermes_home / "custom-dangerous-patterns.yaml"
+        return hermes_home / "custom-dangerous-patterns" / "00-source.yaml"
 
     @staticmethod
     def dir_path(hermes_home: Path) -> Path:
         return hermes_home / "custom-dangerous-patterns"
+
+    @staticmethod
+    def _effective(hermes_home: Path) -> dict[str, Any]:
+        config_module = sys.modules["hermes_plugins.config"]
+        return config_module.inspect_config(
+            hermes_home / "custom-dangerous-patterns"
+        ).config
 
     @staticmethod
     def _group_config() -> dict[str, Any]:
@@ -1220,7 +896,7 @@ class TestGroupToggles:
         assert "Enabled 1 pattern(s)" in output
         assert "Already enabled: 1 pattern(s)" in output
 
-        data = _read_yaml(path)
+        data = self._effective(hermes_home)
         by_desc = {e["description"]: e for e in data["patterns"]}
         assert by_desc["One"].get("enabled", True) is True
         assert by_desc["Two"].get("enabled", True) is True
@@ -1235,7 +911,7 @@ class TestGroupToggles:
         assert "Disabled 1 pattern(s)" in output
         assert "Already disabled: 1 pattern(s)" in output
 
-        data = _read_yaml(path)
+        data = self._effective(hermes_home)
         by_desc = {e["description"]: e for e in data["patterns"]}
         assert by_desc["One"].get("enabled") is False
         assert by_desc["Two"].get("enabled") is False
@@ -1326,7 +1002,10 @@ class TestGroupToggles:
         assert exit_code == 0, output
         assert "Enabled 2 pattern(s)" in output
         assert "Already enabled" not in output
-        assert all(e.get("enabled", True) for e in _read_yaml(path)["patterns"])
+        assert all(
+            e.get("enabled", True)
+            for e in self._effective(hermes_home)["patterns"]
+        )
 
     def test_group_toggle_protected_changing_member_rejects_atomically(
         self, cli_module, hermes_home
@@ -1403,7 +1082,9 @@ class TestGroupToggles:
         assert exit_code == 0, output
         assert "Disabled 1 pattern(s)" in output
 
-        by_desc = {e["description"]: e for e in _read_yaml(path)["patterns"]}
+        by_desc = {
+            e["description"]: e for e in self._effective(hermes_home)["patterns"]
+        }
         assert by_desc["One"].get("enabled") is False
         assert by_desc["Two"].get("enabled") is False
 
@@ -1432,7 +1113,7 @@ class TestGroupToggles:
         # Block One is already enabled; only deny Two changes, at global index 3.
         assert _listed_indices(output) == [3]
 
-        data = _read_yaml(path)
+        data = self._effective(hermes_home)
         by_desc = {
             e["description"]: e
             for section in ("patterns", "deny_patterns")
