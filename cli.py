@@ -61,41 +61,45 @@ def cmd_list(
     lines.append(path_info("Config", path_display))
     lines.append("")
 
-    sections: list[tuple[str, str, list[dict[str, Any]], bool]] = [
-        ("BLOCK", "patterns", config.get("patterns", []), False),
-        ("ALLOW", "allow_patterns", config.get("allow_patterns", []), True),
-        ("DENY", "deny_patterns", config.get("deny_patterns", []), False),
+    sections: list[tuple[str, str, bool]] = [
+        ("BLOCK", "patterns", False),
+        ("ALLOW", "allow_patterns", True),
+        ("DENY", "deny_patterns", False),
     ]
 
     # Section colour mapping
     section_colours = {"BLOCK": "yellow", "ALLOW": "green", "DENY": "red"}
 
-    flat_index = 0
+    # Enumerate every entry with its global index BEFORE filtering: a filtered
+    # view may hide rows, but the numbers it shows must keep identifying the
+    # same entries that the mutating selectors (enable/disable/remove) use.
+    ordered = _ordered_entries(config)
     total_shown = 0
 
-    for section_label, _config_key, entries, retired in sections:
-        filtered = list(entries)
+    for section_label, config_key, retired in sections:
+        indexed = [(idx, e) for key, idx, e in ordered if key == config_key]
         if pattern_type and pattern_type.upper() != section_label:
             continue
         if disabled:
-            filtered = [e for e in filtered if not e.get("enabled", True)]
+            indexed = [(idx, e) for idx, e in indexed if not e.get("enabled", True)]
         elif enabled:
-            filtered = [e for e in filtered if e.get("enabled", True)]
+            indexed = [(idx, e) for idx, e in indexed if e.get("enabled", True)]
         if group:
-            filtered = [e for e in filtered if e.get("group", "") == group]
+            indexed = [(idx, e) for idx, e in indexed if e.get("group", "") == group]
         if search:
             term = search.lower()
-            filtered = [
-                e
-                for e in filtered
-                if term in e.get("description", "").lower() or term in e.get("pattern", "").lower()
+            indexed = [
+                (idx, e)
+                for idx, e in indexed
+                if term in e.get("description", "").lower()
+                or term in e.get("pattern", "").lower()
             ]
 
-        if not filtered:
+        if not indexed:
             continue
 
-        active_count = sum(1 for e in filtered if e.get("enabled", True))
-        disabled_count = len(filtered) - active_count
+        active_count = sum(1 for _idx, e in indexed if e.get("enabled", True))
+        disabled_count = len(indexed) - active_count
 
         colour = section_colours.get(section_label, "white")
         styled_label = _s(
@@ -115,12 +119,11 @@ def cmd_list(
             parts_line = " ".join(parts) + " [dim](retired — no longer enforced)[/dim]"
             lines[-1] = parts_line
 
-        for entry in filtered:
-            flat_index += 1
+        for idx, entry in indexed:
             is_enabled = entry.get("enabled", True)
             desc = entry.get("description", entry.get("pattern", ""))
             grp = entry.get("group", "")
-            entry_line = pattern_entry(flat_index, is_enabled, desc, grp)
+            entry_line = pattern_entry(idx, is_enabled, desc, grp)
             if retired:
                 entry_line += " [dim]⚠ INERT[/dim]"
             lines.append(entry_line)
@@ -639,10 +642,9 @@ def _toggle_patterns(
     # Build flat list of all patterns (add _section to originals so
     # modifications below affect the real config dict entries)
     all_entries: list[dict[str, Any]] = []
-    for section_key in ("patterns", "allow_patterns", "deny_patterns"):
-        for entry in config.get(section_key, []):
-            entry["_section"] = section_key
-            all_entries.append(entry)
+    for section_key, _index, entry in _ordered_entries(config):
+        entry["_section"] = section_key
+        all_entries.append(entry)
 
     if not all_entries:
         return ("[error]✗[/error] No custom patterns defined. Nothing to change.\n", 1)
@@ -1563,6 +1565,83 @@ def _refuse_allow_add() -> tuple[str, int]:
     )
 
 
+def _comparable_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    """Normalize an entry's known fields the way config validation does.
+
+    The add path builds an entry from raw CLI text, while a reloaded entry has
+    been stripped and validated. Comparing them without this step would report
+    a perfectly effective addition as shadowed just because the user padded a
+    description or group name.
+    """
+    from .config import _normalized_for_compare
+
+    normalized = dict(entry)
+    for field in ("pattern", "description", "group"):
+        value = normalized.get(field)
+        if isinstance(value, str):
+            normalized[field] = value.strip()
+    return _normalized_for_compare(normalized)
+
+
+def _locate_effective_add(
+    config_path: Path,
+    section_key: str,
+    entry: dict[str, Any],
+    prior_entries: list[dict[str, Any]],
+) -> tuple[int | None, str]:
+    """Reload after an add and locate the added entry's effective global index.
+
+    Returns ``(index, reason)``. ``index`` is None when the write cannot be
+    tied to exactly one effective entry; ``reason`` then explains why:
+    ``"shadowed"`` when a later config source overrides the requested state,
+    or ``"review"`` when the reloaded count, order or fields disagree with the
+    requested addition (never guess the first duplicate in that case).
+    """
+    from .config import _pattern_key, load_config
+
+    reloaded = load_config(force=True, integrity_check=False)
+    ordered = _ordered_entries(reloaded)
+    requested = _comparable_entry(entry)
+
+    if config_path.is_dir():
+        # Directory mode deduplicates by effective-regex identity, keeping the
+        # last source's fields at the first occurrence's position: the single
+        # surviving entry IS the winner for that identity.
+        identity = _pattern_key(entry)
+        winners = [
+            candidate
+            for candidate in reloaded.get(section_key) or []
+            if identity and _pattern_key(candidate) == identity
+        ]
+        if len(winners) != 1:
+            return None, "review"
+        winner = winners[0]
+        if _comparable_entry(winner) != requested:
+            return None, "shadowed"
+        index = next(
+            (idx for _section, idx, candidate in ordered if candidate is winner),
+            None,
+        )
+        return (index, "effective") if index is not None else (None, "review")
+
+    # Single-file mode keeps duplicates: every prior occurrence must survive
+    # in order, and the addition is the one appended at the captured offset.
+    section_entries = reloaded.get(section_key) or []
+    if len(section_entries) != len(prior_entries) + 1:
+        return None, "review"
+    for position, previous in enumerate(prior_entries):
+        if _comparable_entry(section_entries[position]) != _comparable_entry(previous):
+            return None, "review"
+    added = section_entries[len(prior_entries)]
+    if _comparable_entry(added) != requested:
+        return None, "review"
+    index = next(
+        (idx for _section, idx, candidate in ordered if candidate is added),
+        None,
+    )
+    return (index, "effective") if index is not None else (None, "review")
+
+
 def _add_noninteractive(
     config: dict[str, Any],
     config_path: Path,
@@ -1641,23 +1720,37 @@ def _add_noninteractive(
         # Clean the entry first for proper YAML field order.
         from .config import _clean_for_serialization
 
+        prior_entries = list(config.get(section_key) or [])
         clean_entry = _clean_for_serialization([entry])[0]
         append_to_yaml_file(clean_entry, target_path, section_key)
-        # Calculate approximate index for display
-        config.setdefault(section_key, []).append(entry)
-        index = len(config.get(section_key, [])) + 1  # estimate for display
     else:
         # Normal path: add to merged config and let save_config handle delta
+        prior_entries = list(config.get(section_key) or [])
         config.setdefault(section_key, []).append(entry)
         save_config(config, config_path)
-        index = len(config.get(section_key, []))
+
+    index, index_state = _locate_effective_add(config_path, section_key, entry, prior_entries)
+    if index_state == "effective" and index is not None:
+        index_line = f"  Index: [{index}]\n"
+    elif index_state == "shadowed":
+        index_line = (
+            "  Index: unavailable\n"
+            "  [warning]The entry was written, but a later config source shadows it: "
+            "the requested state is not active.[/warning]\n"
+        )
+    else:
+        index_line = (
+            "  Index: unavailable\n"
+            "  [warning]The reloaded configuration did not match the requested "
+            "entry; run `list` to review it.[/warning]\n"
+        )
 
     file_info = f"  [dim]File: {target_file}[/dim]\n" if target_file else ""
 
     return (
         f'[success]✓[/success] Added {pattern_type} pattern: [bold]"{description}"[/bold]\n'
         f"{file_info}"
-        f"  Index: [{index}]\n"
+        f"{index_line}"
         f"{_config_update_reminder()}",
         0,
     )
@@ -1688,10 +1781,9 @@ def cmd_remove(
 
     # Build flat index (add _section to originals for mutation tracking)
     all_entries: list[dict[str, Any]] = []
-    for section_key in ("patterns", "allow_patterns", "deny_patterns"):
-        for entry in config.get(section_key, []):
-            entry["_section"] = section_key
-            all_entries.append(entry)
+    for section_key, _index, entry in _ordered_entries(config):
+        entry["_section"] = section_key
+        all_entries.append(entry)
 
     if not all_entries:
         return ("[error]✗[/error] No patterns to remove. Config is empty.\n", 1)
@@ -2143,6 +2235,21 @@ def _format_builtins(
     if shown == 0:
         lines.append("  [muted](no built-in patterns match the filter)[/muted]")
     return lines
+
+
+def _ordered_entries(config: dict[str, Any]) -> list[tuple[str, int, dict[str, Any]]]:
+    """Return ``(section_key, global 1-based index, entry)`` in flat order.
+
+    Section order is block, allow, deny: the same order every mutating
+    selector uses. Read-only: neither the config nor its entries are mutated,
+    so callers can filter the result freely without changing what a numeric
+    target later resolves to.
+    """
+    ordered: list[tuple[str, int, dict[str, Any]]] = []
+    for section_key in ("patterns", "allow_patterns", "deny_patterns"):
+        for entry in config.get(section_key) or []:
+            ordered.append((section_key, len(ordered) + 1, entry))
+    return ordered
 
 
 def get_index(entry: dict[str, Any], all_entries: list[dict[str, Any]]) -> int:
