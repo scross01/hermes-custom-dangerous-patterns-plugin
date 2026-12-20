@@ -648,16 +648,31 @@ def _normalize(command: str) -> str:
 
     Mirrors approval.py._normalize_command_for_detection():
     strips ANSI escapes, null bytes, and normalizes Unicode.
+
+    The optional Hermes ANSI helper is contained: a missing, raising or
+    non-string-returning helper falls back to the local regex. This runs inside
+    the pre_tool_call hook, and Hermes fails closed on hook exceptions, so an
+    escape here would block every terminal call. Process-control exceptions
+    (KeyboardInterrupt, SystemExit) are not contained.
     """
+    stripped: str | None = None
     try:
         from tools.ansi_strip import strip_ansi
 
-        command = strip_ansi(command)
+        candidate = strip_ansi(command)
     except ImportError:
-        # Fallback: strip common ANSI sequences
-        command = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", command)
+        candidate = None
+    except Exception:
+        # Ordinary helper failures are contained; BaseException is not caught.
+        candidate = None
+    if isinstance(candidate, str):
+        stripped = candidate
 
-    command = command.replace("\x00", "")
+    if stripped is None:
+        # Fallback: strip common ANSI sequences
+        stripped = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", command)
+
+    command = stripped.replace("\x00", "")
     import unicodedata
 
     command = unicodedata.normalize("NFKC", command)

@@ -930,3 +930,123 @@ def test_compiler_boundary_patterns_unexpected_error_propagates(monkeypatch):
         patterns_mod.compile_block_patterns(
             [{"pattern": r"\becho\b", "description": "valid"}]
         )
+
+
+# ---------------------------------------------------------------------------
+# _normalize -- optional ANSI helper containment (plan 058)
+# ---------------------------------------------------------------------------
+
+_ANSI_FIXTURE = "\x1b[31mhello\x1b[0m world"
+_ANSI_FALLBACK = "hello world"
+
+
+def _install_ansi_helper(monkeypatch, helper):
+    """Install a fake ``tools.ansi_strip`` module exposing *helper*."""
+    import sys
+    import types
+
+    module = types.ModuleType("tools.ansi_strip")
+    module.strip_ansi = helper
+    tools = types.ModuleType("tools")
+    tools.ansi_strip = module
+    monkeypatch.setitem(sys.modules, "tools", tools)
+    monkeypatch.setitem(sys.modules, "tools.ansi_strip", module)
+    return module
+
+
+def test_ansi_fallback_missing_helper(monkeypatch):
+    """A missing optional helper keeps the existing regex fallback."""
+    import sys
+
+    monkeypatch.setitem(sys.modules, "tools.ansi_strip", None)
+
+    from patterns import _normalize
+
+    assert _normalize(_ANSI_FIXTURE) == _ANSI_FALLBACK
+
+
+def test_ansi_fallback_helper_raises(monkeypatch):
+    """A raising helper must not escape _normalize into the fail-closed hook."""
+
+    def _boom(_text):
+        raise ValueError("ansi helper changed")
+
+    _install_ansi_helper(monkeypatch, _boom)
+
+    from patterns import _normalize
+
+    assert _normalize(_ANSI_FIXTURE) == _ANSI_FALLBACK
+
+
+def test_ansi_fallback_helper_returns_non_string(monkeypatch):
+    """A non-string helper result is rejected, not used as if it were text."""
+    _install_ansi_helper(monkeypatch, lambda _text: None)
+
+    from patterns import _normalize
+
+    assert _normalize(_ANSI_FIXTURE) == _ANSI_FALLBACK
+
+
+def test_ansi_fallback_helper_valid_return(monkeypatch):
+    """A valid helper result is used as the normalized text."""
+    _install_ansi_helper(monkeypatch, lambda _text: "from-helper")
+
+    from patterns import _normalize
+
+    assert _normalize(_ANSI_FIXTURE) == "from-helper"
+
+
+def test_ansi_fallback_helper_empty_string_is_accepted(monkeypatch):
+    """The empty string is a valid result; it must not re-run the fallback."""
+    _install_ansi_helper(monkeypatch, lambda _text: "")
+
+    from patterns import _normalize
+
+    assert _normalize(_ANSI_FIXTURE) == ""
+
+
+def test_ansi_fallback_keeps_null_stripping_and_nfkc(monkeypatch):
+    """Containment applies only to the helper: the later passes still run."""
+    _install_ansi_helper(monkeypatch, lambda text: text + "\x00")
+
+    from patterns import _normalize
+
+    # Fullwidth letters are folded to ASCII by NFKC; the appended null is dropped.
+    assert _normalize("ｈｅｌｌｏ") == "hello"
+
+
+def test_ansi_fallback_keyboard_interrupt_is_not_swallowed(monkeypatch):
+    """Process-control exceptions stay visible instead of being contained."""
+
+    def _interrupt(_text):
+        raise KeyboardInterrupt
+
+    _install_ansi_helper(monkeypatch, _interrupt)
+
+    from patterns import _normalize
+
+    with pytest.raises(KeyboardInterrupt):
+        _normalize(_ANSI_FIXTURE)
+
+
+def test_ansi_fallback_host_variants_precede_failing_local(monkeypatch):
+    """Host variants are preserved, then the local fallback is appended."""
+    import sys
+    import types
+
+    import patterns as patterns_mod
+
+    def _boom(_text):
+        raise ValueError("ansi helper changed")
+
+    _install_ansi_helper(monkeypatch, _boom)
+    detection = types.ModuleType("tools.approval_detection")
+    detection._command_detection_variants = lambda command: iter(["host variant", command])
+    sys.modules["tools"].approval_detection = detection
+    monkeypatch.setitem(sys.modules, "tools.approval_detection", detection)
+
+    variants = patterns_mod._normalized_variants(_ANSI_FIXTURE)
+
+    assert variants[0] == "host variant"
+    assert variants[1] == _ANSI_FIXTURE
+    assert _ANSI_FALLBACK in variants

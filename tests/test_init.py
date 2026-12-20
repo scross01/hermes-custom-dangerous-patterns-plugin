@@ -766,3 +766,56 @@ def test_host_contract_cli_help_dispatch(plugin_package, capsys):
         parser.parse_args(["--help"])
     assert excinfo.value.code == 0
     assert "custom-dangerous-patterns" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# Hook containment of the optional ANSI helper (plan 058)
+# ---------------------------------------------------------------------------
+
+
+def _enabled_test_config() -> dict:
+    """The shipped [TEST] entries with their enabled flags turned on in memory."""
+    path = Path(__file__).resolve().parent.parent / "examples" / "00-test.yaml"
+    document = YAML(typ="safe").load(path.read_text(encoding="utf-8"))
+    for section in ("patterns", "deny_patterns"):
+        for entry in document.get(section) or []:
+            entry["enabled"] = True
+    return document
+
+
+def test_ansi_fallback_hook_survives_broken_helper(init_register, monkeypatch):
+    """A broken ANSI helper must not break deny, block or no-match decisions.
+
+    The helper runs inside the pre_tool_call hook, and Hermes fails closed on
+    hook exceptions, so a raise would block every terminal call.
+    """
+    ansi_strip = types.ModuleType("tools.ansi_strip")
+
+    def _boom(_text):
+        raise ValueError("ansi helper changed")
+
+    ansi_strip.strip_ansi = _boom
+    tools = types.ModuleType("tools")
+    tools.ansi_strip = ansi_strip
+    monkeypatch.setitem(sys.modules, "tools", tools)
+    monkeypatch.setitem(sys.modules, "tools.ansi_strip", ansi_strip)
+    monkeypatch.setattr(init_register.patterns, "builtin_overlaps", lambda command: False)
+
+    hook = _hook(init_register, _enabled_test_config())
+
+    denied = hook("terminal", {"command": "echo deny"})
+    assert denied is not None
+    assert denied["action"] == "block"
+
+    approved = hook("terminal", {"command": "echo hello"})
+    assert approved is not None
+    assert approved["action"] == "approve"
+    assert approved["rule_key"].startswith("cdp:")
+
+    # The rule key is derived from the regex, so it must not depend on the
+    # helper: the same command under a working helper keeps the same grain.
+    ansi_strip.strip_ansi = lambda text: text
+    working = hook("terminal", {"command": "echo hello"})
+    assert working["rule_key"] == approved["rule_key"]
+
+    assert hook("terminal", {"command": "ls -la"}) is None
