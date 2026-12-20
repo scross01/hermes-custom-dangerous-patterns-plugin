@@ -1510,7 +1510,7 @@ def test_cli_result_contract_logs_follow_early_return(
     _write_plugin_log(log_dir)
     called: list[Path] = []
 
-    def fake_follow(path: Path) -> None:
+    def fake_follow(path: Path, level=None, since=None) -> None:
         called.append(path)
 
     monkeypatch.setattr(logs_mod, "get_default_log_path", lambda: log_dir)
@@ -2630,3 +2630,57 @@ def test_preview_parity_hook_message_matches_emitted(
     emitted = _visible(stream.getvalue())
 
     assert directive["message"] in emitted
+
+
+# ---------------------------------------------------------------------------
+# cmd_logs usage contracts (plan 026)
+# ---------------------------------------------------------------------------
+
+
+def _logs_with_dir(monkeypatch, tmp_path):
+    """Import the CLI's logs module and point it at a populated tmp dir."""
+    logs_mod = importlib.import_module("hermes_plugins.logs")
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / "agent.log").write_text("", encoding="utf-8")
+    monkeypatch.setattr(logs_mod, "get_default_log_path", lambda: log_dir)
+    return logs_mod, log_dir
+
+
+def test_log_source_contract_cli_negative_limit_exits_1(monkeypatch, cli_module, tmp_path):
+    """A negative --limit is a usage error, not a traceback or a slice."""
+    _logs_with_dir(monkeypatch, tmp_path)
+
+    output, _footer, exit_code = cli_module.cmd_logs(limit=-1)
+
+    assert exit_code == 1
+    assert "must be zero or greater" in output
+
+
+def test_log_source_contract_cli_bad_since_exits_1(monkeypatch, cli_module, tmp_path):
+    """An unparseable --since is a usage error, not a traceback."""
+    _logs_with_dir(monkeypatch, tmp_path)
+
+    output, _footer, exit_code = cli_module.cmd_logs(since="not-a-date")
+
+    assert exit_code == 1
+    assert "YYYY-MM-DD" in output
+
+
+def test_log_source_contract_cli_follow_forwards_filters(monkeypatch, cli_module, tmp_path):
+    """Follow receives the level and date filters; limit stays batch-only."""
+    logs_mod, log_dir = _logs_with_dir(monkeypatch, tmp_path)
+    calls = []
+    monkeypatch.setattr(
+        logs_mod,
+        "follow_logs",
+        lambda path, level=None, since=None: calls.append((path, level, since)),
+    )
+
+    output, _footer, exit_code = cli_module.cmd_logs(
+        level="ERROR", since="2026-06-01", follow=True, limit=5
+    )
+
+    assert exit_code == 0
+    assert output == ""
+    assert calls == [(log_dir, "ERROR", "2026-06-01")]

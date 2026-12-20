@@ -1363,7 +1363,13 @@ def cmd_logs(
     (JSONL format). Entries are merged and sorted earliest-to-latest.
     """
     from .display import muted
-    from .logs import extract_logs, follow_logs, format_log_entries, get_default_log_path
+    from .logs import (
+        _parse_since,
+        extract_logs,
+        follow_logs,
+        format_log_entries,
+        get_default_log_path,
+    )
 
     log_path = get_default_log_path()
 
@@ -1374,6 +1380,25 @@ def cmd_logs(
             "",
             1,
         )
+
+    # Validate before touching the readers: both raise ValueError by contract,
+    # and a CLI must report a usage error rather than a traceback.
+    if limit < 0:
+        return (
+            "[error]✗[/error] --limit must be zero or greater.\n",
+            "",
+            1,
+        )
+    if since:
+        try:
+            _parse_since(since)
+        except ValueError:
+            return (
+                f"[error]✗[/error] Invalid --since date '{since}' "
+                "(expected YYYY-MM-DD).\n",
+                "",
+                1,
+            )
 
     # Check for any *.log files or the match log
     log_files = sorted(log_path.glob("*.log"))
@@ -1388,7 +1413,8 @@ def cmd_logs(
         )
 
     if follow:
-        follow_logs(log_path)
+        # --limit controls the batch view only; follow streams indefinitely.
+        follow_logs(log_path, level=level, since=since)
         return ("", "", 0)
 
     entries = extract_logs(log_path=log_path, level=level, limit=limit, since=since)
@@ -2627,7 +2653,7 @@ def register_cli(subparser: argparse.ArgumentParser) -> None:
         "--limit",
         type=int,
         default=100,
-        help="Max entries to show (default: 100)",
+        help="Max entries to show in batch view (default: 100; follow streams)",
     )
     logs_p.add_argument(
         "--since",
