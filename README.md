@@ -62,10 +62,21 @@ hermes custom-dangerous-patterns init --with-examples
 
 This creates the directory returned by the config resolver
 (`~/.hermes/custom-dangerous-patterns/` by default) with:
-- `00-test.yaml` — safe `[TEST]` patterns (all disabled)
-- All bundled example files copied individually (`01-cloud.yaml`, `02-infra.yaml`, `03-tools.yaml`, `04-package-managers.yaml`) — fully-enabled example patterns (only with `--with-examples`)
+- `00-test.yaml` — benign-by-design `[TEST]` patterns (all disabled; review before enabling)
+- With `--with-examples`, every bundled pack copied individually and enabled:
+  `01-cloud.yaml`, `02-infra.yaml`, `03-tools.yaml`, `04-package-managers.yaml`,
+  `05-git-write.yaml`, `06-shell-repo-destruction.yaml`, `07-bypass-attempts.yaml`
 
-Without `--with-examples`, creates a minimal config directory with safe test patterns (all disabled).
+Without `--with-examples`, only the minimal `[TEST]` starter is written.
+
+> **The example packs are real policy, not samples.** `05-git-write.yaml`,
+> `06-shell-repo-destruction.yaml` and `07-bypass-attempts.yaml` contain deny
+> rules that can block ordinary repository workflows, and deny is never bypassed
+> by `--yolo` or `approvals.mode: off`. Review the copied files before relying
+> on them, and delete or disable whatever you did not intend to enforce.
+>
+> `--force` recreates the managed starter and example files in an existing
+> directory; it does not erase other configuration you keep there.
 
 Or create `~/.hermes/custom-dangerous-patterns/` manually — see [Configuration](#configuration).
 
@@ -88,25 +99,29 @@ hermes gateway restart    # if using the gateway
 
 ### Step 4: Test it
 
-Test your patterns without running real commands:
+Two different things are called "testing" here. Keep them apart:
+
+**Offline string evaluation** (no command runs):
 
 ```bash
 hermes custom-dangerous-patterns test "vultr instance delete --instance-id cb670a12"
 ```
 
-Then try it live:
+**Live prompt testing** with the benign `[TEST]` echo patterns:
 
-```
-> vultr instance delete --instance-id cb670a12-e4f5-6d78-ab90-1234567890ab
+1. Review and enable the testing group, then restart Hermes:
+   ```bash
+   hermes custom-dangerous-patterns enable --group testing
+   ```
+2. In the new session, run `echo hello` → the `[TEST]` block rule raises the
+   normal approval prompt (`[o]nce` / `[s]ession` / `[a]lways` / `[d]eny`).
+3. Run `echo deny` → the `[TEST]` deny rule blocks immediately, with no prompt.
 
-⚠️ Dangerous command detected: Vultr destructive instance/snapshot command
-    vultr instance delete --instance-id cb670a12-e4f5-6d78-ab90-1234567890ab
-
-  [o]nce    — allow this one time
-  [s]ession — allow for this session
-  [a]lways  — always allow this pattern
-  [d]eny    — block (default)
-```
+Use only `echo` for this. The test patterns are scoped to be harmless, but no
+test name or `/tmp` path guarantees that a represented operation could not
+lose data if it were actually run against the wrong target. `test` evaluates
+strings against your pattern layers; only the live run above exercises
+Hermes's approval gate.
 
 ## Configuration
 
@@ -122,8 +137,10 @@ All `*.yaml` files in the directory are loaded and merged alphabetically,
 except that `99-custom.yaml` is always read last and `00-legacy.yaml`
 (migration output) is read first. Most CLI write commands (`enable`,
 `disable`, `add` without `--target`, `remove`) write delta entries to
-`99-custom.yaml` — user-created files are never modified. `add --target
-<filename>` writes to the specified file instead.
+`99-custom.yaml` — user-created files are never modified. Rewrites of that
+file are comment-preserving: unchanged entries keep their comments and
+unknown metadata, and changed entries are overlaid by identity.
+`add --target <filename>` writes to the specified file instead.
 
 Override with the env var:
 
@@ -195,9 +212,18 @@ patterns:
 
 > **\* `pattern` or `glob` required.** At least one must be present. If both are provided, `pattern` is used as-is. If only `glob` is present, the regex is auto-generated during config validation.
 
+> **Glob changes and approval identity.** A rule's approval key is derived from
+> its compiled regex. When glob compilation changes (plan 054 added a word
+> boundary after the command prefix for two-token globs ending in `*`/`**`, so
+> `az **` no longer matches `azureedge`), affected rules get a new key and may
+> prompt once more after upgrading. Approvals are **not** transferred
+> automatically. A stored `pattern`+`glob` pair keeps the stored pattern as its
+> identity, and `validate` reports the disagreement as a `glob-mismatch`
+> warning; review such pairs instead of assuming the glob text still governs.
+
 ### Deny Patterns
 
-Commands matching deny patterns are **blocked immediately without an approval prompt**. They are checked **before** allow and block patterns — deny wraps the original guard function and intercepts first. Useful for commands that should *never* be run without manual config changes.
+Commands matching deny patterns are **blocked immediately without an approval prompt**. The plugin's single `pre_tool_call` hook checks deny before block, so the block is returned before the approval gate is reached. Useful for commands that should *never* be run without manual config changes.
 
 ```yaml
 deny_patterns:
@@ -256,15 +282,26 @@ command_allowlist:
 
 ### A Note on `\b` (Word Boundaries)
 
-Patterns use `\b` to match whole words only. This prevents false positives where a command name appears as a substring:
+`\b` is a **regex** word boundary over the command text, not shell tokenization.
+It asserts a word character (`[A-Za-z0-9_]`) on exactly one side, which avoids
+matching a tool name inside a longer word:
 
 | Pattern | Matches | Doesn't match |
 |---------|---------|---------------|
-| `\bvultr\b` | `vultr instance list` | `echo vultr_test`, `my-vultr-server` |
-| `\baws\s+ec2\b` | `aws ec2 describe-instances` | `aws-ec2-tool`, `paws ec2` |
-| `\bterraform destroy\b` | `terraform destroy -auto-approve` | `echo "terraform destroy"` in a script |
+| `\bvultr\b` | `vultr instance list` | `echo vultr_test` (underscore is a word char) |
+| `\baws\s+ec2\b` | `aws ec2 describe-instances` | `paws ec2` (no boundary inside `paws`) |
+| `\baz\b` | `az account list` | `azureedge list` |
 
-Without `\b`, `\bvultr` would match any string containing "vultr" — including hostnames, variable names, or unrelated commands. The `\b` anchor ensures the pattern only triggers on the actual CLI tool name.
+Two limits are easy to forget:
+
+- **Quoting does not hide text.** The matcher searches the command string, so
+  `echo "terraform destroy"` still matches `terraform destroy`.
+- **`\b` does not help next to punctuation.** `-` is a non-word character, so
+  `my-vultr-server` still matches `\bvultr\b`.
+
+Pattern matching is best-effort text matching, not a shell parser. Add context
+to the pattern when you need it (for example `^\s*vultr\b` to require the
+command position).
 
 **Tip:** Use single-quoted YAML strings for patterns — backslashes pass through literally (`'\bvultr\b'`), avoiding the double-escaping needed with double quotes (`"\\bvultr\\b"`).
 
@@ -303,11 +340,11 @@ them on every `terminal` call:
 
 The plugin tracks the integrity of your configuration across sessions:
 
-- **Config hash tracking:** A SHA-256 hash of your full config YAML is stored in `~/.hermes/.custom-patterns-hash`. If the config changes between sessions, a `WARNING` is logged with the old and new pattern counts.
+- **Config hash tracking:** A SHA-256 hash of your full config YAML is stored in `.custom-patterns-hash` next to the config directory (`~/.hermes/.custom-patterns-hash` by default). If the config changes between sessions, a `WARNING` is logged with the old and new pattern counts. Older hash files with legacy fields remain readable; malformed fields are dropped with a warning while valid ones are kept.
 - **Protected patterns:** Patterns with `protected: true` have their individual regex SHA-256 hashed and tracked. If a protected pattern is **modified** or **removed**, a `CRITICAL` security warning is logged at startup.
 - **Built-in overlap disclosure:** For each block pattern that also matches a Hermes built-in dangerous pattern, a `WARNING` is logged at startup naming both descriptions, because such matches defer to the built-in gate rather than prompting separately.
 - **Retired allow entries:** Any `allow_patterns` left in your config produce a `CRITICAL` startup log and are reported as inert by `list`, `info`, and `validate`, so they can be reviewed and removed.
-- **Match log contents:** every block and deny match is appended as JSONL to `~/.hermes/logs/custom-dangerous-patterns.log` **including the full command text** that matched. Deferred block matches carry an extra `"deferred": true` field. Allow patterns are retired and are never logged. Treat that file as sensitive if your commands may contain secrets (tokens in URLs, inline passwords, etc.).
+- **Match log contents:** every block and deny match is appended as JSONL to `<hermes home>/logs/custom-dangerous-patterns.log` **including the full command text** that matched. Deferred block matches carry an extra `"deferred": true` field. Allow patterns are retired and are never logged. Treat that file as sensitive if your commands may contain secrets (tokens in URLs, inline passwords, etc.).
 
 These integrity checks provide defense-in-depth against unauthorized config tampering, but they are **detective, not preventive** — the plugin detects and logs changes but does not prevent them. See [Security & Risks](#security--risks) for more on the trust model.
 
@@ -438,6 +475,10 @@ hermes custom-dangerous-patterns list --search aws       # search descriptions a
 hermes custom-dangerous-patterns list --builtins         # include Hermes's built-in patterns
 ```
 
+> **Note:** Rule indices are global across sections (block, allow, deny) and
+> are the same numbers `remove`, `enable` and `disable` accept. Filters do not
+> renumber the list, so gaps in the displayed indices are normal.
+
 > **Note:** `--builtins` reads Hermes's built-in patterns live from
 > `tools.approval_detection` at the moment you run it, so it always reflects your
 > current Hermes version. Run it inside Hermes; elsewhere it reports that the
@@ -459,21 +500,24 @@ Retired `allow_patterns` are ignored entirely: the output no longer references t
 
 `--verbose` shows full pattern regex and built-in matches. `--skip-builtins` omits Hermes's built-in patterns to focus on custom patterns.
 
+`test` reads your configuration from disk (a fresh read, not the running agent's cached policy) and evaluates the pattern layers only. It does not exercise Hermes's live approval path: hardline refusals, privilege-escalation checks, Tirith scanning, approval persistence, container/sandbox behavior and backend-specific handling are outside it. Use the benign `[TEST]` echo flow in [Step 4](#step-4-test-it) for a live prompt test.
+
 ### `init` — First-run bootstrap
 
 ```bash
-hermes custom-dangerous-patterns init                    # minimal config with safe [TEST] patterns (all disabled)
-hermes custom-dangerous-patterns init --with-examples    # full example config (all enabled for demonstration)
-hermes custom-dangerous-patterns init --force            # overwrite existing config without prompting
+hermes custom-dangerous-patterns init                    # minimal config with benign [TEST] patterns (all disabled)
+hermes custom-dangerous-patterns init --with-examples    # all bundled example packs (all enabled)
+hermes custom-dangerous-patterns init --force            # recreate managed starter/example files
 ```
 
 ### `enable / disable` — Toggle patterns
 
-Toggle patterns on/off without editing YAML. Target by index, description substring, or group.
+Toggle patterns on/off without editing YAML. Target by index, description substring, or group; `--type` narrows a description match to one section, and `--dry-run` previews the change.
 
 ```bash
 hermes custom-dangerous-patterns enable 1                          # by index (from list output)
 hermes custom-dangerous-patterns disable "Vultr"                    # by description substring
+hermes custom-dangerous-patterns enable "Vultr" --type block         # narrow to one section
 hermes custom-dangerous-patterns enable --group cloud               # all patterns in a group
 hermes custom-dangerous-patterns enable --group testing --dry-run   # preview without saving
 ```
@@ -483,20 +527,32 @@ interactive selection automatically.
 
 After any write command, the CLI reminds you to restart Hermes for changes to take effect.
 
+> **Stale writes are refused.** Write commands read the configuration, may wait
+> for confirmation, then save. If any source file changed in between (another
+> process, or your own editor), the command writes nothing and reports a
+> reload-and-retry error instead of overwriting the newer state. A small race
+> remains between the final comparison and the atomic replacement, so two
+> concurrent writers are not fully serialized.
+
 ### `validate` — Check config syntax
 
 ```bash
 hermes custom-dangerous-patterns validate                    # validate default config
-hermes custom-dangerous-patterns validate --path /tmp/cfg.yaml  # validate a specific file
+hermes custom-dangerous-patterns validate /tmp/cfg.yaml      # validate a specific path (positional)
 hermes custom-dangerous-patterns validate --quiet            # exit code only (CI/CD)
 ```
 
-Validates YAML syntax, regex compilation, and pattern consistency. In
-addition to basic validation, if a pattern defines both `glob` and
-`pattern` and the stored regex differs from what the glob would generate,
-a warning is emitted to flag the discrepancy.
+Validates YAML syntax, regex compilation, and pattern consistency. The path is
+positional (`validate <path>`, not `--path`). Validation only reads: it never
+writes or repairs the configuration.
 
-Exit code 0 = valid, 1 = errors found, 2 = file not found.
+Warnings are advisory and do not change the exit code. They include a
+`glob-mismatch` when a pattern defines both `glob` and `pattern` and the stored
+regex differs from what the glob would generate, and a `regex-match-everything`
+notice for catch-all expressions. Errors (a rejected entry, or a source that
+cannot be read) make the result invalid.
+
+Exit code 0 = valid (warnings allowed), 1 = errors found, 2 = path not found.
 
 ### `info` — State dashboard
 
@@ -513,8 +569,39 @@ hermes custom-dangerous-patterns logs                          # all plugin log 
 hermes custom-dangerous-patterns logs --level WARNING          # filter by minimum level
 hermes custom-dangerous-patterns logs --limit 20               # last 20 entries
 hermes custom-dangerous-patterns logs --since 2026-06-01       # entries since a date
-hermes custom-dangerous-patterns logs --follow                 # tail the log (Ctrl+C to exit)
+hermes custom-dangerous-patterns logs --follow                 # tail the logs (Ctrl+C to exit)
 ```
+
+Entries come from two sources in the **resolved** Hermes log directory
+(`~/.hermes/logs/` by default, or `$HERMES_HOME/logs`):
+
+- Hermes's standard `*.log` files, filtered to lines from this plugin.
+- The match log `custom-dangerous-patterns.log` (JSONL), written for every block
+  and deny match. Fields: `timestamp`, `event`, `command`, `type`,
+  `pattern.description`, `pattern.regex`, and optionally `user_selection` and
+  `deferred`.
+
+Log files in an old home directory are **not** migrated: the reader only looks
+in the resolved directory.
+
+**Retention:** the match log rotates at 10 MiB, keeping five rotated files
+(`.log.1` … `.log.5`). Standard Hermes log rotation is Hermes's own policy.
+
+**A `MATCH` event is not proof the command ran or was approved.** It records
+that a pattern matched, plus the user's selection when one was captured.
+
+**Filters:** `--level` applies to standard records only; match records are audit
+events and stay included. `--since` applies to both. `--limit` is batch-only:
+`0` shows nothing, a negative value is rejected, and values over 10000 are
+capped. `--follow` streams every current `*.log` file plus the match log,
+starting at end-of-file, reading recreated or rotated files from the start,
+and streaming indefinitely (`--limit` does not apply).
+
+**Redaction:** the approval message preview is redacted and length-capped by
+`messages.py` (via `redact.py`) before display. The match log stores the command
+text it was given, which is the full command; it is not a redacted copy. No
+mechanism here promises comprehensive secret removal, so treat the log file as
+sensitive.
 
 ### `add` — Add a pattern
 
@@ -530,8 +617,12 @@ hermes custom-dangerous-patterns add --target 02-mycloud.yaml --type block \
     --description 'Heroku destructive commands' \
     --group cloud
 
-# Glob-style pattern entry (converted to regex automatically).
-# * matches ONE word, ** matches ANYTHING, {a,b} for alternatives.
+# Glob-style pattern entry (converted to regex automatically):
+#   * -> \S+   ** -> .*   {a,b} -> (?:a|b)   whitespace run -> \s+
+#   A trailing standalone * or ** makes the separator optional.
+#   The first command token gets \b boundaries and (?!/).
+#   e.g. 'echo hello' -> \becho(?!/)\s+hello\b
+#        'az **'      -> \baz\b(?!/)(?:\s+.*)?
 hermes custom-dangerous-patterns add --type block \
     --glob 'heroku *destroy*' \
     --description 'Heroku destructive commands'
@@ -634,6 +725,17 @@ surface:
 > Full ordering table, per-surface behaviour, and the reasoning behind each
 > design decision: [Migrating to 0.5.0](https://github.com/scross01/custom-dangerous-patterns-plugin/wiki/Migrating-to-0.5.0).
 
+### CLI output and normalization
+
+- CLI output carries literal user data (descriptions, regexes, paths, commands)
+  as structured text instead of re-parsing it as markup, so bracketed values like
+  `[prod]` reach the final output intact. Non-TTY output is plain text. This
+  covers every CLI surface (`list`, `info`, `validate`, `add`, `init`,
+  `enable`/`disable`, `remove`, the `logs` footer), not just `test`.
+- Command normalization strips ANSI escapes with Hermes's optional helper when it
+  is available, falling back to a local regex if it is missing or fails; null
+  bytes are removed and Unicode is NFKC-normalized either way.
+
 ## Edge Cases
 
 | Scenario | Behavior |
@@ -653,7 +755,6 @@ surface:
 | `command_allowlist` "always" choice | Persisted to config.yaml — survives restarts |
 | Config changed since last session | WARNING logged with old/new pattern counts |
 | Protected pattern missing/modified | CRITICAL warning logged at startup |
-| Allow pattern shadows built-in pattern | WARNING logged with details |
 
 ## Security & Risks
 
@@ -730,16 +831,6 @@ hermes plugins enable custom-dangerous-patterns
    ```bash
    hermes custom-dangerous-patterns validate
    ```
-
-### Allow patterns not working
-
-Allow patterns are checked **before** block patterns. If a command matches both, the allow wins. Test your pattern matching:
-
-```bash
-hermes custom-dangerous-patterns test "vultr account info" --verbose
-```
-
-The `--verbose` output shows which patterns matched and the result.
 
 ### A block pattern prompts, but I expected no prompt
 

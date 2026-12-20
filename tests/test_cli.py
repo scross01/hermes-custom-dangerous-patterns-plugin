@@ -3014,3 +3014,105 @@ def test_literal_output_validate_missing_path(
     )
 
     assert str(missing) in emitted
+
+
+# ---------------------------------------------------------------------------
+# Documented CLI contracts (plan 028)
+# ---------------------------------------------------------------------------
+
+_DOCUMENTED_CLI_INVOCATIONS = [
+    (
+        ["validate", "/tmp/cfg.yaml"],
+        {"path": "/tmp/cfg.yaml", "quiet": False, "func": "_handle_validate"},
+    ),
+    (
+        ["validate", "--quiet"],
+        {"path": None, "quiet": True, "func": "_handle_validate"},
+    ),
+    (
+        [
+            "list",
+            "--type",
+            "deny",
+            "--group",
+            "git",
+            "--search",
+            "push",
+            "--disabled",
+            "--builtins",
+        ],
+        {
+            "type": "deny",
+            "group": "git",
+            "search": "push",
+            "disabled": True,
+            "enabled": False,
+            "builtins": True,
+            "func": "_handle_list",
+        },
+    ),
+    (
+        ["logs", "--level", "WARNING", "--limit", "5", "--since", "2026-06-01", "--follow"],
+        {
+            "level": "WARNING",
+            "limit": 5,
+            "since": "2026-06-01",
+            "follow": True,
+            "func": "_handle_logs",
+        },
+    ),
+    (
+        ["add", "--type", "block", "--glob", "echo **", "--description", "Echo"],
+        {
+            "type": "block",
+            "glob": "echo **",
+            "pattern": None,
+            "description": "Echo",
+            "func": "_handle_add",
+        },
+    ),
+    (
+        ["remove", "3", "--type", "deny", "--dry-run"],
+        {
+            "target": "3",
+            "type": "deny",
+            "dry_run": True,
+            "force": False,
+            "func": "_handle_remove",
+        },
+    ),
+    (
+        ["init", "--with-examples", "--force"],
+        {"with_examples": True, "force": True, "func": "_handle_init"},
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    _DOCUMENTED_CLI_INVOCATIONS,
+    ids=[
+        "validate-positional",
+        "validate-quiet",
+        "list-filters",
+        "logs-options",
+        "add-glob",
+        "remove-preview",
+        "init-flags",
+    ],
+)
+def test_documented_cli_contract_parses(cli_module, argv, expected):
+    """The argv shapes shown in README.md parse to the documented namespace.
+
+    Parser-only: nothing is executed and no plugin is installed.
+    """
+    parser = argparse.ArgumentParser()
+    cli_module.register_cli(parser)
+
+    args = parser.parse_args(argv)
+
+    for name, value in expected.items():
+        if name == "func":
+            assert getattr(args, name).__name__ == value
+        else:
+            assert getattr(args, name) == value

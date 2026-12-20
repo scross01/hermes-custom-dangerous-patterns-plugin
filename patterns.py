@@ -8,18 +8,18 @@ Two different consumers, and the distinction matters:
 * The HOOK calls only :func:`find_block_match` and :func:`find_deny_match`
   (see ``__init__.py``, where they are handed to ``_make_policy_hook``).
   Those are the only functions on the enforcement path.
-* The CLI ``test`` subcommand calls :func:`is_deny_pattern` and
-  :func:`is_allow_pattern`, which report a description for the first match.
-  They are diagnostics for that one subcommand.
+* The CLI ``test`` subcommand calls :func:`is_deny_pattern`, which reports a
+  description for the first match. It is a diagnostic for that subcommand.
 
 Allow patterns were retired in plan 034 -- no supported Hermes surface can
 express "do not apply a gate" -- but they are still COMPILED here:
 :func:`compile_all` populates ``_allow_compiled`` and :func:`is_allow_pattern`
 still reads it. What is retired is ENFORCEMENT: nothing on the hook path
 consults ``_allow_compiled``, so a compiled allow pattern gates nothing. The
-retained helpers are deliberate (see the note in cli.py) and still covered by
-tests; do not remove ``_allow_compiled`` on the assumption that allow patterns
-are gone -- it is the CLI's report path, and plan 032 still references it.
+retained helpers are deliberate (see the note in cli.py), have no production
+consumer outside tests, and are still covered there; do not remove
+``_allow_compiled`` on the assumption that allow patterns are gone -- it is the
+CLI's report path, and plan 032 still references it.
 """
 
 from __future__ import annotations
@@ -267,10 +267,11 @@ def is_catch_all_allow_pattern(pattern_str: Any) -> bool:
 def compile_allow_patterns(raw_patterns: list[dict[str, str]]) -> list[tuple[re.Pattern, str]]:
     """Compile allow patterns from config into (compiled_regex, description).
 
-    These are checked BEFORE block patterns. A matching allow pattern
-    exempts the command from ALL approval checks (block + built-in).
+    Allow patterns are RETIRED (plan 034): nothing on the enforcement path
+    consults this list, so a compiled allow pattern gates nothing. The result
+    feeds the CLI's retired-entry reporting and allow-shadowing analysis only.
     Disabled patterns (enabled: false) are skipped. Catch-all patterns
-    (see :func:`catch_all_reason`) are refused with an ERROR log.
+    (see :func:`catch_all_reason`) are skipped with a DEBUG log.
     """
     compiled = []
     for entry in raw_patterns:
@@ -308,7 +309,7 @@ def compile_deny_patterns(raw_patterns: list[dict[str, str]]) -> list[tuple[re.P
     """Compile deny patterns from config into (compiled_regex, description).
 
     Deny patterns block commands immediately without an approval prompt.
-    They are checked AFTER allow patterns but BEFORE block patterns.
+    They are checked before block patterns by the plugin's pre_tool_call hook.
     Disabled patterns (enabled: false) are skipped.
     """
     compiled = []
@@ -752,9 +753,9 @@ def find_uncovered_allow_shadowing(
             patterns.
         block_compiled: ``[regex, ...]`` of enabled custom block patterns.
         builtin_compiled: ``[(regex, description), ...]`` of the built-in
-            dangerous patterns to check against (the runtime passes Hermes's
-            live ``DANGEROUS_PATTERNS_COMPILED``; the CLI passes its static
-            snapshot).
+            dangerous patterns to check against. Callers supply Hermes's
+            current table when available; nothing outside tests consumes
+            this helper today.
 
     Returns:
         List of ``(allow_re, allow_desc, [builtin_desc, ...])`` tuples for
