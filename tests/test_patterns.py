@@ -1050,3 +1050,78 @@ def test_ansi_fallback_host_variants_precede_failing_local(monkeypatch):
     assert variants[0] == "host variant"
     assert variants[1] == _ANSI_FIXTURE
     assert _ANSI_FALLBACK in variants
+
+
+# ---------------------------------------------------------------------------
+# Optional trailing wildcard boundaries (plan 054)
+# ---------------------------------------------------------------------------
+#
+# A two-token glob whose final token is a standalone ``*``/``**`` makes the
+# separator after the command optional, so the command prefix needs its own
+# right-hand word boundary: without it ``az **`` matched the prefix of
+# ``azureedge``. Every other glob keeps its byte-identical regex (and therefore
+# its approval key).
+
+_OPTIONAL_BOUNDARY_EXACT = [
+    ("echo hello", r"\becho(?!/)\s+hello\b"),
+    ("echo hello **", r"\becho(?!/)\s+hello(?:\s+.*)?"),
+    ("echo ** hello", r"\becho(?!/)\s+.*\s+hello\b"),
+    ("echo", r"\becho(?!/)\b"),
+    ("echo* hello", r"\becho\S+(?!/)\s+hello\b"),
+    ("* hello", r"\S+\s+hello\b"),
+    ("{a,b} **", r"(?:a|b)(?:\s+.*)?"),
+    ("foo- **", r"\bfoo-(?!/)(?:\s+.*)?"),
+    ("az *", r"\baz\b(?!/)(?:\s+\S+)?"),
+    ("az **", r"\baz\b(?!/)(?:\s+.*)?"),
+]
+
+
+@pytest.mark.parametrize(
+    ("glob_in", "expected"),
+    _OPTIONAL_BOUNDARY_EXACT,
+    ids=[case[0] for case in _OPTIONAL_BOUNDARY_EXACT],
+)
+def test_optional_boundary_exact_regex(glob_in, expected):
+    """Exact snapshots: only the optional-tail two-token prefix gains a \\b."""
+    from patterns import glob_to_regex
+
+    assert glob_to_regex(glob_in) == expected
+
+
+_AZ_PREFIX_CASES = [
+    ("az **", "az", True),
+    ("az **", "az account list", True),
+    ("az **", "/opt/bin/az account list", True),
+    ("az **", "azureedge list", False),
+    ("az **", "az1 list", False),
+    ("az **", "az_something", False),
+    ("az **", "/opt/az/command", False),
+    ("az **", "azure.microsoft.com", False),
+    ("az *", "az", True),
+    ("az *", "az account", True),
+    ("az *", "/opt/bin/az account", True),
+    ("az *", "azureedge list", False),
+    ("az *", "az1 list", False),
+    ("az *", "az_something", False),
+    ("az *", "/opt/az/command", False),
+    ("az *", "azure.microsoft.com", False),
+]
+
+
+@pytest.mark.parametrize(
+    ("glob_in", "command", "should_match"),
+    _AZ_PREFIX_CASES,
+    ids=[f"{case[0]}-{case[1]}" for case in _AZ_PREFIX_CASES],
+)
+def test_optional_boundary_az_prefix_exclusions(glob_in, command, should_match):
+    """The command prefix ends at a word boundary, not mid-word.
+
+    Bare, argument and absolute-path forms still match; a longer word, an
+    adjacent digit, an underscore, a directory component and an Azure hostname
+    do not.
+    """
+    from patterns import glob_to_regex
+
+    regex = glob_to_regex(glob_in)
+    matched = bool(re.search(regex, command, re.IGNORECASE | re.DOTALL))
+    assert matched is should_match, f"{glob_in!r} -> {regex!r} on {command!r}"

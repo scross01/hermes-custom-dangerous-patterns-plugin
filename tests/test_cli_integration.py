@@ -1350,3 +1350,55 @@ class TestStaleSnapshot:
         overlay = _read_yaml(self.dir_path(hermes_home) / "99-custom.yaml")
         assert overlay["patterns"][0]["description"] == "Vultr CLI"
         assert overlay["patterns"][0]["enabled"] is False
+
+
+# ---------------------------------------------------------------------------
+# Optional trailing wildcard boundaries (plan 054)
+# ---------------------------------------------------------------------------
+
+
+class TestOptionalBoundary:
+    """The repaired glob flows through the real CLI write and validate paths."""
+
+    @staticmethod
+    def dir_path(hermes_home: Path) -> Path:
+        return hermes_home / "custom-dangerous-patterns"
+
+    def test_optional_boundary_add_glob_writes_regenerated_pair(
+        self, cli_module, hermes_home
+    ):
+        directory = self.dir_path(hermes_home)
+        directory.mkdir(parents=True)
+        _write_yaml(directory / "00-test.yaml", _config())
+
+        output, exit_code = cli_module.cmd_add(
+            pattern_type="block", glob_str="az **", description="Azure CLI"
+        )
+
+        assert exit_code == 0
+        overlay = _read_yaml(directory / "99-custom.yaml")
+        entry = overlay["patterns"][0]
+        assert entry["glob"] == "az **"
+        assert entry["pattern"] == r"\baz\b(?!/)(?:\s+.*)?"
+
+    def test_optional_boundary_validate_reports_stored_pair_mismatch(
+        self, cli_module, hermes_home
+    ):
+        directory = self.dir_path(hermes_home)
+        directory.mkdir(parents=True)
+        _write_yaml(
+            directory / "00-test.yaml",
+            {
+                "patterns": [
+                    {
+                        "glob": "az **",
+                        "pattern": r"\baz(?!/)(?:\s+.*)?",
+                        "description": "Azure pinned",
+                    }
+                ]
+            },
+        )
+
+        output, _exit_code = cli_module.cmd_validate()
+
+        assert "glob-mismatch" in output
