@@ -24,6 +24,7 @@ CLI's report path, and plan 032 still references it.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 from typing import Any
@@ -338,6 +339,35 @@ def compile_all(config: dict[str, Any]) -> None:
     _block_compiled = compile_block_patterns(config.get("patterns", []))
     _allow_compiled = compile_allow_patterns(config.get("allow_patterns", []))
     _deny_compiled = compile_deny_patterns(config.get("deny_patterns", []))
+
+
+def rule_key_for(pattern_str: str) -> str:
+    """Stable per-pattern allowlist grain for the native approval gate.
+
+    Hermes namespaces this as ``plugin_rule:<rule_key>`` and persists it to
+    ``command_allowlist`` when the user chooses "always". Two traps make the
+    derivation load-bearing:
+
+    - Omitting ``rule_key`` entirely collapses EVERY custom rule on the
+      ``terminal`` tool into ``plugin_rule:terminal`` (resolve_pre_tool_block
+      passes ``details.rule_key or tool_name``), so one "always" would
+      permanently allowlist all of them.
+    - Deriving it from the description means editing a pattern's label in YAML
+      silently resets the user's permanent approval, because
+      ``request_tool_approval`` falls back to hashing the *description*.
+
+    So: hash the regex, which is the rule's identity (already the dedup key in
+    config._pattern_key). Stable across description edits, group renames,
+    enable/disable toggles, and file moves in directory mode. A user who edits
+    the regex is deliberately changing the rule and should re-approve, which
+    matches Hermes's own pattern-description-keyed semantics.
+
+    Lives here (plan 062) so the runtime hook, the CLI and the activation
+    records share one identity; ``__init__._rule_key_for`` stays as a lazy
+    wrapper for existing callers.
+    """
+    digest = hashlib.sha256(pattern_str.encode("utf-8")).hexdigest()[:12]
+    return f"cdp:{digest}"
 
 
 def is_allow_pattern(command: str) -> str | None:

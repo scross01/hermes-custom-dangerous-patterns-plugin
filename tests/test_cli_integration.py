@@ -7,7 +7,10 @@ YAML files on disk — not mocked config loading or path resolution.
 
 from __future__ import annotations
 
+import argparse
 import importlib.util
+import json
+import os
 import re
 import sys
 import types
@@ -101,7 +104,7 @@ def cli_module(monkeypatch):
     pkg.__path__ = [str(plugin_dir)]
     monkeypatch.setitem(sys.modules, "hermes_plugins", pkg)
 
-    for name in ("config", "patterns"):
+    for name in ("config", "patterns", "activation"):
         spec = importlib.util.spec_from_file_location(
             f"hermes_plugins.{name}",
             plugin_dir / f"{name}.py",
@@ -1784,3 +1787,462 @@ class TestOptionalBoundary:
         output, _exit_code = cli_module.cmd_validate()
 
         assert "glob-mismatch" in output
+
+
+# ---------------------------------------------------------------------------
+# Activation freshness (plan 062)
+# ---------------------------------------------------------------------------
+
+
+def _plain(output: Any) -> str:
+    """Plain text of a CLI payload (Rich Text with Rich, str otherwise)."""
+    return output.plain if hasattr(output, "plain") else str(output)
+
+
+class TestActivationFreshness:
+    """Disk policy vs self-reported per-process activation records."""
+
+    @staticmethod
+    def config_path(hermes_home: Path) -> Path:
+        return hermes_home / "custom-dangerous-patterns"
+
+    @staticmethod
+    def activation(cli_module):
+        return sys.modules["hermes_plugins.activation"]
+
+    @classmethod
+    def write_policy(cls, config_path: Path, block=None, deny=None) -> None:
+        config_path.mkdir(parents=True, exist_ok=True)
+        _write_yaml(config_path / "00-test.yaml", _config(patterns=block, deny=deny))
+
+    @classmethod
+    def disk(cls, cli_module) -> dict[str, Any]:
+        policy = sys.modules["hermes_plugins.config"].load_config(
+            force=True, integrity_check=False
+        )
+        return cls.activation(cli_module).identities_for_config(policy)
+
+    @classmethod
+    def record(
+        cls,
+        cli_module,
+        *,
+        revision: str,
+        block_keys=(),
+        deny_keys=(),
+        profile: str = "default",
+        start_token: str | None = "auto",
+        pid: int | None = None,
+    ) -> dict[str, Any]:
+        act = cls.activation(cli_module)
+        pid = os.getpid() if pid is None else pid
+        started_at = "2026-12-20T09:58:12Z"
+        if start_token == "auto":
+            start_token, started_at = act.process_start_info(pid)
+        return {
+            "schema": 1,
+            "pid": pid,
+            "profile": profile,
+            "plugin_version": "test",
+            "revision": revision,
+            "block_keys": list(block_keys),
+            "deny_keys": list(deny_keys),
+            "start_token": start_token,
+            "started_at": started_at,
+            "recorded_at": "2026-12-20T10:02:44Z",
+        }
+
+    @classmethod
+    def write_record(cls, cli_module, config_path: Path, record: dict[str, Any]) -> None:
+        directory = cls.activation(cli_module).activation_dir(config_path)
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / f"{record['pid']}.json").write_text(
+            json.dumps(record), encoding="utf-8"
+        )
+
+    @classmethod
+    def current_record(cls, cli_module, config_path: Path, **overrides) -> dict[str, Any]:
+        disk = cls.disk(cli_module)
+        values = {
+            "revision": disk["revision"],
+            "block_keys": disk["block_keys"],
+            "deny_keys": disk["deny_keys"],
+        }
+        values.update(overrides)
+        record = cls.record(cli_module, **values)
+        cls.write_record(cli_module, config_path, record)
+        return record
+
+    # -- info rendering ---------------------------------------------------
+
+    def test_activation_freshness_info_current(self, cli_module, hermes_home):
+        config_path = self.config_path(hermes_home)
+        self.write_policy(
+            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
+        )
+        record = self.current_record(cli_module, config_path)
+
+        output, exit_code = cli_module.cmd_info()
+
+        assert exit_code == 0
+        assert f"✓ pid {record['pid']}" in output
+        assert record["revision"] in output
+        assert "liveness unverified" not in output
+        assert "does not enforce" not in output
+
+    def test_activation_freshness_info_stale_missing(self, cli_module, hermes_home):
+        config_path = self.config_path(hermes_home)
+        self.write_policy(
+            config_path,
+            block=[
+                {"pattern": r"\becho\b", "description": "Echo"},
+                {"pattern": r"\baws\b", "description": "AWS"},
+            ],
+        )
+        disk = self.disk(cli_module)
+        self.write_record(
+            cli_module,
+            config_path,
+            self.record(
+                cli_module,
+                revision="policy:000000000000",
+                block_keys=disk["block_keys"][:1],
+            ),
+        )
+
+        output, _exit_code = cli_module.cmd_info()
+
+        assert "does not enforce 1 rule(s) present on disk" in output
+        assert "still enforces" not in output
+        assert "✓ pid" not in output
+
+    def test_activation_freshness_info_stale_extra(self, cli_module, hermes_home):
+        config_path = self.config_path(hermes_home)
+        self.write_policy(
+            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
+        )
+        disk = self.disk(cli_module)
+        other = self.activation(cli_module).rule_key_for(r"\baws\b")
+        self.write_record(
+            cli_module,
+            config_path,
+            self.record(
+                cli_module,
+                revision="policy:000000000000",
+                block_keys=[*disk["block_keys"], other],
+            ),
+        )
+
+        output, _exit_code = cli_module.cmd_info()
+
+        assert "still enforces 1 rule(s) removed from disk" in output
+        assert "does not enforce" not in output
+
+    def test_activation_freshness_info_stale_both(self, cli_module, hermes_home):
+        config_path = self.config_path(hermes_home)
+        self.write_policy(
+            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
+        )
+        other = self.activation(cli_module).rule_key_for(r"\baws\b")
+        self.write_record(
+            cli_module,
+            config_path,
+            self.record(cli_module, revision="policy:000000000000", block_keys=[other]),
+        )
+
+        output, _exit_code = cli_module.cmd_info()
+
+        assert "does not enforce 1 rule(s) present on disk" in output
+        assert "still enforces 1 rule(s) removed from disk" in output
+
+    def test_activation_freshness_info_unverified(self, cli_module, hermes_home):
+        config_path = self.config_path(hermes_home)
+        self.write_policy(
+            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
+        )
+        record = self.current_record(cli_module, config_path, start_token=None)
+
+        output, _exit_code = cli_module.cmd_info()
+
+        assert "liveness unverified" in output
+        assert f"✓ pid {record['pid']}" not in output
+
+    def test_activation_freshness_info_no_records(self, cli_module, hermes_home):
+        config_path = self.config_path(hermes_home)
+        self.write_policy(
+            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
+        )
+
+        output, _exit_code = cli_module.cmd_info()
+
+        assert "Activation: unknown" in output
+        assert "No live process has recorded loading this policy." in output
+
+    # -- info --check ------------------------------------------------------
+
+    def test_activation_check_current_exits_zero(self, cli_module, hermes_home):
+        config_path = self.config_path(hermes_home)
+        self.write_policy(
+            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
+        )
+        self.current_record(cli_module, config_path)
+
+        assert cli_module.cmd_info(check=True)[1] == 0
+
+    def test_activation_check_stale_wins_over_unverified(self, cli_module, hermes_home):
+        config_path = self.config_path(hermes_home)
+        self.write_policy(
+            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
+        )
+        self.write_record(
+            cli_module,
+            config_path,
+            self.record(cli_module, revision="policy:000000000000"),
+        )
+        # A second, different live process with no start token: unverified.
+        self.current_record(
+            cli_module, config_path, start_token=None, pid=os.getppid()
+        )
+
+        assert cli_module.cmd_info(check=True)[1] == 1
+
+    def test_activation_check_unverified_exits_two(self, cli_module, hermes_home):
+        config_path = self.config_path(hermes_home)
+        self.write_policy(
+            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
+        )
+        self.current_record(cli_module, config_path, start_token=None)
+
+        assert cli_module.cmd_info(check=True)[1] == 2
+
+    def test_activation_check_current_plus_unverified_exits_two(
+        self, cli_module, hermes_home
+    ):
+        """0 requires no unverified record, even beside a current one."""
+        config_path = self.config_path(hermes_home)
+        self.write_policy(
+            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
+        )
+        self.current_record(cli_module, config_path)
+        self.current_record(
+            cli_module, config_path, start_token=None, pid=os.getppid()
+        )
+
+        assert cli_module.cmd_info(check=True)[1] == 2
+
+    def test_activation_check_unverified_mismatch_is_not_stale(
+        self, cli_module, hermes_home
+    ):
+        """An unverified record is not attributed to a live process as stale."""
+        config_path = self.config_path(hermes_home)
+        self.write_policy(
+            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
+        )
+        self.write_record(
+            cli_module,
+            config_path,
+            self.record(
+                cli_module,
+                revision="policy:000000000000",
+                start_token=None,
+            ),
+        )
+
+        assert cli_module.cmd_info(check=True)[1] == 2
+
+    def test_activation_check_no_records_exits_two(self, cli_module, hermes_home):
+        config_path = self.config_path(hermes_home)
+        self.write_policy(
+            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
+        )
+
+        assert cli_module.cmd_info(check=True)[1] == 2
+
+    def test_activation_check_parser_dispatch(self, cli_module):
+        parser = argparse.ArgumentParser()
+        cli_module.register_cli(parser)
+
+        args = parser.parse_args(["info", "--check"])
+
+        assert args.check is True
+        assert args.func is cli_module._handle_info
+
+    # -- notices ----------------------------------------------------------
+
+    def test_activation_freshness_list_notice_only_when_stale(
+        self, cli_module, hermes_home
+    ):
+        config_path = self.config_path(hermes_home)
+        self.write_policy(
+            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
+        )
+        disk = self.disk(cli_module)
+
+        self.current_record(cli_module, config_path)
+        current_output, _ = cli_module.cmd_list()
+        assert "differs from" not in current_output
+
+        record = self.record(
+            cli_module, revision="policy:000000000000", pid=os.getppid()
+        )
+        self.write_record(cli_module, config_path, record)
+        stale_output, _ = cli_module.cmd_list()
+        short = disk["revision"].removeprefix("policy:")
+        assert (
+            f"! Policy {short} differs from 1 running process(es). "
+            "Restart the gateway and active sessions." in stale_output
+        )
+
+    def test_activation_freshness_validate_notice_only_when_stale(
+        self, cli_module, hermes_home
+    ):
+        config_path = self.config_path(hermes_home)
+        self.write_policy(
+            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
+        )
+
+        self.current_record(cli_module, config_path)
+        current_output, _ = cli_module.cmd_validate()
+        assert "differs from" not in current_output
+
+        self.write_record(
+            cli_module,
+            config_path,
+            self.record(cli_module, revision="policy:000000000000"),
+        )
+        stale_output, _ = cli_module.cmd_validate()
+        assert "differs from 1 running process(es)" in stale_output
+
+    def test_activation_freshness_logs_notice_only_when_stale(
+        self, cli_module, hermes_home
+    ):
+        config_path = self.config_path(hermes_home)
+        self.write_policy(
+            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
+        )
+        log_dir = hermes_home / "logs"
+        log_dir.mkdir()
+        (log_dir / "hermes.log").write_text(
+            "2026-12-20 10:00:00 INFO custom-dangerous-patterns: loaded patterns\n",
+            encoding="utf-8",
+        )
+
+        self.current_record(cli_module, config_path)
+        _output, footer, _exit_code = cli_module.cmd_logs()
+        assert "differs from" not in _plain(footer)
+
+        self.write_record(
+            cli_module,
+            config_path,
+            self.record(
+                cli_module, revision="policy:000000000000", pid=os.getppid()
+            ),
+        )
+        _output, footer, exit_code = cli_module.cmd_logs()
+
+        assert exit_code == 0
+        assert "differs from 1 running process(es)" in _plain(footer)
+
+    def test_activation_freshness_test_preview_unknown(self, cli_module, hermes_home):
+        config_path = self.config_path(hermes_home)
+        self.write_policy(
+            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
+        )
+        disk = self.disk(cli_module)
+        short = disk["revision"].removeprefix("policy:")
+
+        output, _exit_code = cli_module.cmd_test("echo hi", skip_builtins=True)
+
+        assert (
+            f"Preview uses disk policy {short} only; "
+            "running processes are not checked." in _plain(output)
+        )
+
+    def test_activation_freshness_test_preview_stale_count(self, cli_module, hermes_home):
+        config_path = self.config_path(hermes_home)
+        self.write_policy(
+            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
+        )
+        self.write_record(
+            cli_module,
+            config_path,
+            self.record(cli_module, revision="policy:000000000000"),
+        )
+
+        output, _exit_code = cli_module.cmd_test("echo hi", skip_builtins=True)
+
+        assert "1 running process(es) hold older policy." in _plain(output)
+
+    def test_activation_freshness_write_reminder_names_stale(
+        self, cli_module, hermes_home
+    ):
+        config_path = self.config_path(hermes_home)
+        self.write_policy(
+            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
+        )
+        self.write_record(
+            cli_module,
+            config_path,
+            self.record(cli_module, revision="policy:123456789abc"),
+        )
+
+        reminder = str(cli_module._config_update_reminder().render())
+
+        assert "1 running process(es) still hold policy 123456789abc." in reminder
+
+    def test_activation_freshness_profile_label_is_reported(
+        self, cli_module, hermes_home
+    ):
+        """A record from another profile in the same config path keeps its label."""
+        config_path = self.config_path(hermes_home)
+        self.write_policy(
+            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
+        )
+        self.current_record(cli_module, config_path)
+        self.write_record(
+            cli_module,
+            config_path,
+            self.record(
+                cli_module,
+                revision="policy:000000000000",
+                profile="work",
+                pid=os.getppid(),
+            ),
+        )
+
+        output, _exit_code = cli_module.cmd_info()
+
+        assert "(work)" in output
+
+    def test_activation_freshness_read_only_commands_do_not_write(
+        self, cli_module, hermes_home
+    ):
+        config_path = self.config_path(hermes_home)
+        self.write_policy(
+            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
+        )
+        log_dir = hermes_home / "logs"
+        log_dir.mkdir()
+        (log_dir / "hermes.log").write_text(
+            "2026-12-20 10:00:00 custom-dangerous-patterns: loaded patterns\n",
+            encoding="utf-8",
+        )
+        act = self.activation(cli_module)
+        record = self.record(cli_module, revision="policy:000000000000")
+        self.write_record(cli_module, config_path, record)
+        target = act.activation_dir(config_path) / f"{record['pid']}.json"
+        before_bytes = target.read_bytes()
+        before_mtime = target.stat().st_mtime_ns
+        before_entries = sorted(p.name for p in act.activation_dir(config_path).iterdir())
+
+        cli_module.cmd_info()
+        cli_module.cmd_list()
+        cli_module.cmd_validate()
+        cli_module.cmd_test("echo hi", skip_builtins=True)
+        cli_module.cmd_logs()
+
+        assert target.read_bytes() == before_bytes
+        assert target.stat().st_mtime_ns == before_mtime
+        assert sorted(p.name for p in act.activation_dir(config_path).iterdir()) == (
+            before_entries
+        )

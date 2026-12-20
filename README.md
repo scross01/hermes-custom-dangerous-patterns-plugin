@@ -557,11 +557,50 @@ Exit code 0 = valid (warnings allowed), 1 = errors found, 2 = path not found.
 
 ### `info` — State dashboard
 
-Shows config path, pattern counts by type, integrity status, protected patterns, and group breakdown.
+Shows config path, pattern counts by type, integrity status, protected patterns, group breakdown, and activation freshness.
 
 ```bash
 hermes custom-dangerous-patterns info
+hermes custom-dangerous-patterns info --check   # exit code for scripts
 ```
+
+#### Activation freshness
+
+Every Hermes process that loads the plugin writes one small self-reported
+record beside the config directory (`activation/`, one JSON file per pid) --
+when the config path exists and its directory is writable, and only for
+processes running this or a later plugin version. A process with no record is
+reported as unknown, never as safe. `info` compares those records with the
+policy on disk and labels each live process:
+
+- **`✓ current`** — the process loaded the same policy revision that is on
+  disk now.
+- **`! stale`** — the process loaded a different revision. The report counts
+  rules present on disk that it does not enforce (the fail-open direction) and
+  rules it still enforces after they were removed from disk. Restart it.
+- **`? unverified` / `? Activation: unknown`** — liveness could not be
+  checked, or no live process has a record. A process that never loaded the
+  plugin has no record at all, so "unknown" does not mean safe.
+
+Records are evidence, not attestation: they are self-reported, the same user
+could forge them, and they prove only what a process *loaded*, never what it
+enforced. Already-running gateway, worker, CLI and TUI processes need a restart
+to adopt a policy change; a gateway reload does not reach existing workers.
+
+`info --check` leaves human output unchanged and sets the exit code: `0` when
+at least one live record exists and every one matches disk, `1` when any
+verified process is stale (stale wins over unknown), `2` when nothing is known
+-- no live record, or any unverified record. An unverified record is never
+evaluated for staleness, because its revision cannot be attributed to a live
+process incarnation.
+
+`list`, `validate` and `logs` append a one-line notice only when a live process
+is stale; `test` states that its preview is disk-only when running processes are
+not known-current; the write commands name how many processes still hold older
+policy.
+
+Records contain no commands or secrets: only hashed rule identities, pid,
+profile, plugin version and timestamps.
 
 ### `logs` — Extract plugin log entries
 

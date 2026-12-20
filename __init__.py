@@ -25,8 +25,8 @@ real guard.
 
 from __future__ import annotations
 
-import hashlib
 import logging
+import os
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -70,13 +70,6 @@ def register(ctx: Any) -> None:
     # "always" on the resulting prompt.
     _warn_builtin_overlap()
 
-    # Count what will ACTUALLY be enforced, i.e. what survived compile_all.
-    # An invalid regex is skipped there with a WARNING, so counting config
-    # entries would log "3 block patterns will request approval" for a config
-    # where only 2 are live.
-    block_count = len(get_block_patterns())
-    deny_count = len(get_deny_patterns())
-
     # 2. Register the single enforcement hook.
     #
     #    Everything is enforced through this one public hook. The plugin does
@@ -90,23 +83,47 @@ def register(ctx: Any) -> None:
     #    disagree). With no patterns it returns None after two cheap checks.
     ctx.register_hook("pre_tool_call", _make_policy_hook(find_block_match, find_deny_match))
 
-    if block_count:
+    # 3. Report and record THIS process's policy.
+    #
+    #    Counts come from the compiled rules (what survived compile_all), not
+    #    config entries: an invalid regex is skipped with a WARNING, so a raw
+    #    entry count would overstate enforcement.
+    #
+    #    The counts and the revision describe this process only. A long-lived
+    #    gateway or worker that never rediscovered keeps enforcing its old
+    #    policy, so an unscoped "N deny patterns will block" is exactly the
+    #    claim issue #8 was filed against. The record lets `info` compare this
+    #    process (and any other live one) with the policy currently on disk.
+    from .activation import (
+        plugin_version,
+        policy_identities,
+        short_revision,
+        write_activation_record,
+    )
+
+    identities = policy_identities(get_block_patterns(), get_deny_patterns())
+    pid = os.getpid()
+    write_activation_record(resolve_config_path(), identities, plugin_version())
+    if identities["block_count"] or identities["deny_count"]:
         logger.info(
-            "custom-dangerous-patterns: %d block patterns will request approval "
-            "through Hermes's native approval gate",
-            block_count,
+            "custom-dangerous-patterns: policy %s active in this process (pid %d): "
+            "%d block, %d deny. Other running Hermes processes may hold older "
+            "policy until restarted.",
+            short_revision(identities["revision"]),
+            pid,
+            identities["block_count"],
+            identities["deny_count"],
         )
-    if deny_count:
+    else:
         logger.info(
-            "custom-dangerous-patterns: %d deny patterns will block without a prompt",
-            deny_count,
+            "custom-dangerous-patterns: policy %s has no active patterns in this "
+            "process (pid %d); plugin idle.",
+            short_revision(identities["revision"]),
+            pid,
         )
 
-    # 3. Register CLI subcommands
+    # 4. Register CLI subcommands
     _register_cli(ctx)
-
-    if not block_count and not deny_count:
-        logger.info("custom-dangerous-patterns: no active patterns, plugin idle")
 
 
 # ---------------------------------------------------------------------------
@@ -153,26 +170,13 @@ def _register_cli(ctx: Any) -> None:
 def _rule_key_for(pattern_str: str) -> str:
     """Stable per-pattern allowlist grain for the native approval gate.
 
-    Hermes namespaces this as ``plugin_rule:<rule_key>`` and persists it to
-    ``command_allowlist`` when the user chooses "always". Two traps make the
-    derivation load-bearing:
-
-    - Omitting ``rule_key`` entirely collapses EVERY custom rule on the
-      ``terminal`` tool into ``plugin_rule:terminal`` (resolve_pre_tool_block
-      passes ``details.rule_key or tool_name``), so one "always" would
-      permanently allowlist all of them.
-    - Deriving it from the description means editing a pattern's label in YAML
-      silently resets the user's permanent approval, because
-      ``request_tool_approval`` falls back to hashing the *description*.
-
-    So: hash the regex, which is the rule's identity (already the dedup key in
-    config._pattern_key). Stable across description edits, group renames,
-    enable/disable toggles, and file moves in directory mode. A user who edits
-    the regex is deliberately changing the rule and should re-approve, which
-    matches Hermes's own pattern-description-keyed semantics.
+    Thin wrapper: the derivation lives in :func:`patterns.rule_key_for` so the
+    runtime hook, the CLI and activation records share one identity. Kept here
+    because ``_make_policy_hook`` and existing tests import this name.
     """
-    digest = hashlib.sha256(pattern_str.encode("utf-8")).hexdigest()[:12]
-    return f"cdp:{digest}"
+    from .patterns import rule_key_for
+
+    return rule_key_for(pattern_str)
 
 
 def _log_match(
