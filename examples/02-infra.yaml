@@ -1,8 +1,8 @@
 patterns:
   # --- Infrastructure as Code ---
-  - description: opentofu apply/destroy (infrastructure changes)
+  - description: tofu apply/destroy (infrastructure changes)
     group: infra
-    glob: opentofu {apply,destroy,import,state} **
+    glob: tofu {apply,destroy,import,state} **
 
   # --- Configuration Management ---
   - description: ansible-playbook (remote execution)
