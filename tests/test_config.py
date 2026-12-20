@@ -2074,21 +2074,30 @@ _PRE_054_GLOB_REGEXES = {
     "az **": r"\baz(?!/)(?:\s+.*)?",
 }
 
+# The post-054 regenerated literals for the same globs, pinned independently
+# so a compiler change cannot silently satisfy both sides of a comparison.
+_POST_054_GLOB_REGEXES = {
+    "az *": r"\baz\b(?!/)(?:\s+\S+)?",
+    "az **": r"\baz\b(?!/)(?:\s+.*)?",
+}
+
 
 @pytest.mark.parametrize("glob_str", sorted(_PRE_054_GLOB_REGEXES))
-def test_identity_roundtrip_pre_054_stored_pair_overrides_glob_only_source(
+def test_identity_roundtrip_pre_054_stored_pair_keeps_its_identity(
     tmp_path, glob_str,
 ):
-    """A stored pre-054 pattern+glob pair still suppresses its source rule.
+    """A stored pre-054 pattern+glob pair is reviewed, not migrated.
 
-    Plan 054 will change the regex regenerated for affected globs. The stored
-    pair keeps the frozen pattern as its identity (explicit precedence), while
-    a glob-only source regenerates the new one. If that happens this test
-    fails on purpose: a previously disabled rule would become active, so
-    release stops until the migration is reviewed. Migration decision: stored
-    patterns stay authoritative and approvals are never transferred
-    automatically; affected identities require manual review (plans 054, 010,
-    028).
+    Plan 054 changed the regex regenerated for affected globs. The stored pair
+    keeps the frozen pattern as its identity (explicit precedence), while a
+    glob-only source regenerates the new one, so the pair no longer collapses
+    and the source rule is active alongside the disabled overlay.
+
+    Reviewed 2026-12-19 when plan 054 landed. The recorded migration decision
+    stands: stored patterns stay authoritative, approvals are never transferred
+    automatically, and the divergence is documented for operators (plans 054,
+    010, 028). This test now pins that reviewed outcome -- if a future
+    migration changes it, update this test and the documentation together.
     """
     from config import inspect_config
 
@@ -2112,13 +2121,17 @@ def test_identity_roundtrip_pre_054_stored_pair_overrides_glob_only_source(
     report = inspect_config(directory)
 
     assert report.complete is True
-    assert len(report.config["patterns"]) == 1, (
-        "regenerated glob identity no longer matches the stored pre-054 "
-        "pattern: the disabled overlay stopped suppressing the source rule; "
-        "record a migration decision before release"
+    by_description = {e["description"]: e for e in report.config["patterns"]}
+    assert len(report.config["patterns"]) == 2, (
+        "the regenerated glob identity no longer matches the stored pre-054 "
+        "pattern, as reviewed for plan 054"
     )
-    assert report.config["patterns"][0]["description"] == "disabled overlay"
-    assert report.config["patterns"][0]["enabled"] is False
+    source = by_description["source rule"]
+    overlay = by_description["disabled overlay"]
+    assert source["pattern"] == _POST_054_GLOB_REGEXES[glob_str]
+    assert source.get("enabled", True) is True
+    assert overlay["pattern"] == frozen
+    assert overlay["enabled"] is False
 
 
 def test_identity_roundtrip_protected_collision_observation():
@@ -4473,3 +4486,169 @@ def test_stale_snapshot_crlf_source_is_not_a_false_conflict(tmp_path):
     save_config(policy, directory, expected_revision=revision)
 
     assert (directory / "99-custom.yaml").is_file()
+
+
+# ---------------------------------------------------------------------------
+# Optional trailing wildcard boundaries: persistence (plan 054)
+# ---------------------------------------------------------------------------
+
+_OLD_AZ_DOUBLE = r"\baz(?!/)(?:\s+.*)?"
+_NEW_AZ_DOUBLE = r"\baz\b(?!/)(?:\s+.*)?"
+_UNAFFECTED_GLOB = "echo hello"
+_UNAFFECTED_GLOB_REGEX = r"\becho(?!/)\s+hello\b"
+
+
+def _optional_boundary_dir(tmp_path: Path, sources: dict[str, str]) -> Path:
+    """A config directory with one or more YAML sources written verbatim."""
+    directory = tmp_path / "custom-dangerous-patterns"
+    directory.mkdir()
+    for name, text in sources.items():
+        (directory / name).write_text(text, encoding="utf-8")
+    return directory
+
+
+def test_optional_boundary_glob_only_entry_regenerates(tmp_path):
+    """A glob-only source picks up the repaired two-token prefix boundary."""
+    from config import inspect_config
+
+    directory = _optional_boundary_dir(
+        tmp_path,
+        {"00-base.yaml": "patterns:\n  - glob: 'az **'\n    description: Azure\n"},
+    )
+
+    report = inspect_config(directory)
+
+    assert report.config["patterns"][0]["pattern"] == _NEW_AZ_DOUBLE
+    assert not [d for d in report.diagnostics if d.severity == "error"]
+
+
+def test_optional_boundary_stored_pattern_wins_and_reports_mismatch(tmp_path):
+    """A stored pattern stays authoritative; the disagreement is a warning."""
+    from config import inspect_config
+
+    source_text = (
+        "patterns:\n"
+        "  - glob: 'az **'\n"
+        f"    pattern: '{_OLD_AZ_DOUBLE}'\n"
+        "    description: Azure pinned\n"
+    )
+    directory = _optional_boundary_dir(tmp_path, {"00-base.yaml": source_text})
+
+    report = inspect_config(directory)
+
+    assert report.config["patterns"][0]["pattern"] == _OLD_AZ_DOUBLE
+    codes = [(d.severity, d.code) for d in report.diagnostics]
+    assert ("warning", "glob-mismatch") in codes
+    # Inspecting never rewrites the operator's file.
+    assert (directory / "00-base.yaml").read_text(encoding="utf-8") == source_text
+
+
+def test_optional_boundary_explicit_regex_untouched(tmp_path):
+    """An explicit custom regex is neither regenerated nor flagged."""
+    from config import inspect_config
+
+    directory = _optional_boundary_dir(
+        tmp_path,
+        {"00-base.yaml": "patterns:\n  - pattern: '\\baz\\b'\n    description: Custom\n"},
+    )
+
+    report = inspect_config(directory)
+
+    assert report.config["patterns"][0]["pattern"] == r"\baz\b"
+    assert not [d for d in report.diagnostics if d.code == "glob-mismatch"]
+
+
+def test_optional_boundary_unaffected_glob_identity_unchanged(tmp_path):
+    """A glob without an optional trailing wildcard keeps its exact regex."""
+    from config import inspect_config
+
+    directory = _optional_boundary_dir(
+        tmp_path,
+        {"00-base.yaml": f"patterns:\n  - glob: '{_UNAFFECTED_GLOB}'\n    description: Echo\n"},
+    )
+
+    report = inspect_config(directory)
+
+    assert report.config["patterns"][0]["pattern"] == _UNAFFECTED_GLOB_REGEX
+
+
+def test_optional_boundary_unaffected_disabled_overlay_stays_disabled(tmp_path):
+    """An override keyed by an unchanged regex still suppresses its source."""
+    from config import inspect_config
+
+    directory = _optional_boundary_dir(
+        tmp_path,
+        {
+            "00-base.yaml": (
+                f"patterns:\n  - glob: '{_UNAFFECTED_GLOB}'\n    description: Echo\n"
+            ),
+            "99-custom.yaml": (
+                f"patterns:\n  - glob: '{_UNAFFECTED_GLOB}'\n"
+                f"    pattern: '{_UNAFFECTED_GLOB_REGEX}'\n"
+                "    description: Echo\n    enabled: false\n"
+            ),
+        },
+    )
+
+    entries = inspect_config(directory).config["patterns"]
+
+    assert len(entries) == 1
+    assert entries[0]["enabled"] is False
+
+
+def test_optional_boundary_combined_overlay_reload_is_stable(tmp_path):
+    """Combined mode: the same recorded split, stable across reloads."""
+    from config import inspect_config
+
+    directory = _optional_boundary_dir(
+        tmp_path,
+        {
+            "00-base.yaml": "patterns:\n  - glob: 'az **'\n    description: Azure\n",
+            "99-custom.yaml": (
+                "patterns:\n  - glob: 'az **'\n"
+                f"    pattern: '{_OLD_AZ_DOUBLE}'\n"
+                "    description: Azure\n    enabled: false\n"
+            ),
+        },
+    )
+    sibling = tmp_path / "custom-dangerous-patterns.yaml"
+    sibling.write_text(
+        "patterns:\n  - glob: 'az **'\n    description: Azure sibling\n",
+        encoding="utf-8",
+    )
+
+    first = inspect_config(directory).config
+    second = inspect_config(directory).config
+
+    assert first == second
+    active = [e for e in first["patterns"] if e.get("enabled", True)]
+    disabled = [e for e in first["patterns"] if not e.get("enabled", True)]
+    # The sibling and the base file regenerate the same identity, so they
+    # collapse to one active rule; the old stored pair stays separate and
+    # disabled (the recorded finding).
+    assert [e["pattern"] for e in active] == [_NEW_AZ_DOUBLE]
+    assert [e["pattern"] for e in disabled] == [_OLD_AZ_DOUBLE]
+
+
+def test_optional_boundary_save_does_not_regenerate_stored_pair(tmp_path):
+    """Toggling a stored glob/pattern pair preserves both fields verbatim."""
+    from config import _load_single_yaml, load_config_for_write, save_config
+
+    directory = _optional_boundary_dir(
+        tmp_path,
+        {
+            "00-base.yaml": (
+                "patterns:\n  - glob: 'az **'\n"
+                f"    pattern: '{_OLD_AZ_DOUBLE}'\n    description: Azure pinned\n"
+            ),
+        },
+    )
+    policy, revision = load_config_for_write(directory)
+    policy["patterns"][0]["enabled"] = False
+
+    save_config(policy, directory, expected_revision=revision)
+
+    overlay = _load_single_yaml(directory / "99-custom.yaml")
+    assert overlay["patterns"][0]["pattern"] == _OLD_AZ_DOUBLE
+    assert overlay["patterns"][0]["glob"] == "az **"
+    assert overlay["patterns"][0]["enabled"] is False

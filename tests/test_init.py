@@ -819,3 +819,42 @@ def test_ansi_fallback_hook_survives_broken_helper(init_register, monkeypatch):
     assert working["rule_key"] == approved["rule_key"]
 
     assert hook("terminal", {"command": "ls -la"}) is None
+
+
+# ---------------------------------------------------------------------------
+# Optional trailing wildcard boundaries: rule identity (plan 054)
+# ---------------------------------------------------------------------------
+
+# Baseline keys recorded before the repair: unaffected regexes must keep their
+# approval grain byte for byte.
+_OPTIONAL_BOUNDARY_STABLE_KEYS = [
+    (r"\becho(?!/)\s+hello\b", "cdp:471ec8e86567"),
+    (r"\becho(?!/)\s+hello(?:\s+.*)?", "cdp:c4638b0b4722"),
+    (r"\baz(?!/)\s+account\s+list\b", "cdp:2960e201b944"),
+]
+
+
+@pytest.mark.parametrize(("regex", "expected_key"), _OPTIONAL_BOUNDARY_STABLE_KEYS)
+def test_optional_boundary_unaffected_rule_key_unchanged(init_register, regex, expected_key):
+    """Unchanged regexes keep their permanent-approval key."""
+    assert init_register._rule_key_for(regex) == expected_key
+
+
+def test_optional_boundary_az_rule_key_changes(init_register):
+    """The repaired az glob is a new identity: existing approvals do not carry."""
+    assert init_register._rule_key_for(r"\baz(?!/)(?:\s+.*)?") == "cdp:5ef22831b191"
+    assert init_register._rule_key_for(r"\baz\b(?!/)(?:\s+.*)?") == "cdp:24e6213235fe"
+
+
+def test_optional_boundary_hook_matches_az_not_azureedge(init_register):
+    """End to end: the hook gates az but not a longer Azure word."""
+    az_regex = init_register.patterns.glob_to_regex("az **")
+    config = {
+        "patterns": [{"pattern": az_regex, "description": "Azure CLI"}],
+        "allow_patterns": [],
+        "deny_patterns": [],
+    }
+    hook = _hook(init_register, config)
+
+    assert hook("terminal", {"command": "az account list"}) is not None
+    assert hook("terminal", {"command": "azureedge list"}) is None

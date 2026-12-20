@@ -518,6 +518,9 @@ def glob_to_regex(glob_str: str) -> str:
           preventing the command name from matching directory components
           (e.g. ``aws **`` matches ``/opt/bin/aws --help`` but not
           ``/opt/aws/command``).
+        - ``\\b`` after that first token when the glob is exactly two tokens
+          and the second is a standalone ``*``/``**``: the separator is
+          optional there, so without it ``az **`` matches ``azureedge``.
         - ``\\b`` at end if last token ends with alphanumeric
 
     Brace expansion (``{a,b}``) creates regex alternation: ``{a,b}`` becomes
@@ -632,10 +635,24 @@ def glob_to_regex(glob_str: str) -> str:
     # and special chars like * or ? are handled correctly.
     if tokens and tokens[0] and tokens[0][0].isalnum():
         first_re = _process_token(tokens[0])
+        # A two-token glob whose final token is a standalone wildcard makes the
+        # separator after the command OPTIONAL (see the ``(?:...)?`` suffix
+        # above). Without a right-hand boundary the command prefix matches
+        # longer words -- ``az **`` fired on ``azureedge``. The boundary is
+        # needed only there: when more tokens precede the wildcard the
+        # separator is mandatory, and appending it unconditionally would
+        # change the regex (and therefore the approval key) of unaffected
+        # rules. This is a lexical word boundary, not shell command parsing.
+        optional_tail = (
+            len(tokens) == 2
+            and tokens[1] in ("*", "**")
+            and tokens[0][-1].isalnum()
+        )
+        prefix = first_re + (r"\b" if optional_tail else "")
         # Insert (?!/) after the first token so the command name matches
         # when followed by whitespace but NOT by '/' — prevents matching
         # directory components like /opt/aws/command (vs /opt/bin/aws --help).
-        regex_body = first_re + r"(?!/)" + regex_body[len(first_re) :]
+        regex_body = prefix + r"(?!/)" + regex_body[len(first_re) :]
         regex_body = r"\b" + regex_body
     if tokens and tokens[-1] and tokens[-1][-1].isalnum():
         regex_body = regex_body + r"\b"
