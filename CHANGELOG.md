@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The `rich` upper bound is now `<16` instead of `<14`, so the plugin can be
+  admitted alongside Hermes cores that pin `rich` 14 (3.14+) or 15. The code
+  already ran on `rich` 15 in development; the old cap made `hermes plugins
+  enable` fail dependency resolution on hosts where Hermes pins `rich==14.3.4`.
 - `info` now reports activation freshness: every live process that loaded the
   plugin self-reports its policy revision, so a stale gateway, worker, CLI or
   TUI is visible before you trust it. `info --check` exits `0` (all current),
