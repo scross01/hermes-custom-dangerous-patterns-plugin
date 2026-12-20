@@ -157,7 +157,7 @@ def cmd_test(
     command: str,
     verbose: bool = False,
     skip_builtins: bool = False,
-) -> tuple[str, int]:
+) -> tuple[str | Text, int]:
     """Test a command against all pattern types and show the result.
 
     Simulates the exact evaluation order used at runtime:
@@ -177,20 +177,50 @@ def cmd_test(
     Allow patterns are RETIRED and are not referenced anywhere in the output:
     reporting "ALLOW" would be a lie, and documenting a gate that no longer
     exists is noise.
+
+    Returns a Rich ``Text`` payload when Rich is available -- styles are
+    carried structurally and user data is never markup-parsed -- and an
+    already-plain string when it is not. Both keep the two-tuple shape.
     """
     from .config import load_config, resolve_config_path
-    from .display import _s, literal, muted, result_panel, section
+    from .display import result_panel
     from .messages import approval_message, deny_block_message
     from .patterns import (
         _normalized_variants,
         builtin_overlaps,
         compile_all,
+        find_block_match,
         get_block_patterns,
         is_deny_pattern,
     )
 
+    # Output fragments as ``(text, Rich style)`` pairs. Formatting is carried
+    # as styles and user data is appended as literal text, so a bracketed
+    # command, description, regex or path is never parsed as markup.
+    pieces: list[tuple[Any, str | None]] = []
+
+    def add(text: str, style: str | None = None) -> None:
+        pieces.append((text, style))
+
+    def add_rendered(text: str) -> None:
+        """Append console-rendered text, keeping its colours as styles.
+
+        ``result_panel`` returns text captured from the Console; on a TTY its
+        ANSI codes must become Text styles instead of being printed as escape
+        characters. Only this fixed, plugin-authored fragment is ANSI-parsed --
+        never user data.
+        """
+        try:
+            from rich.text import Text
+        except ImportError:
+            pieces.append((text, None))
+            return
+        pieces.append((Text.from_ansi(text), None))
+
     if not command or not command.strip():
-        return ("[error]✗[/error] Error: command must not be empty.\n", 1)
+        add("✗ ", "error")
+        add("Error: command must not be empty.\n")
+        return _assemble_test_output(pieces), 1
 
     config = load_config(force=True, integrity_check=False)
     compile_all(config)
@@ -208,19 +238,28 @@ def cmd_test(
     deny_match = is_deny_pattern(command)
 
     # Step 2: block patterns (only while deny has not already decided).
+    #
+    # Two views, deliberately: ``authoritative`` is the runtime's own choice
+    # (variant-first, then rule order) and is what the Presented section
+    # shows; ``block_matches`` is the all-match diagnostic list behind the
+    # Checks row. They share one variant collection -- it used to be
+    # recomputed for every rule.
     block_matches: list[tuple[str, str]] = []
+    authoritative: tuple[str, str] | None = None
     deferred = False
     if deny_match is None:
+        variants = _normalized_variants(command)
         for regex_obj, desc in get_block_patterns():
-            if any(regex_obj.search(v) for v in _normalized_variants(command)):
+            if any(regex_obj.search(v) for v in variants):
                 block_matches.append((regex_obj.pattern, desc))
+        authoritative = find_block_match(command)
         # A block match that Hermes's own gate would flag anyway DEFERDS to
         # the built-in gate rather than prompting separately: the prompt the
         # user actually sees shows the BUILT-IN description, not this rule's,
         # so reporting a bare hit would overstate what happens. This probe is
         # exact -- unlike the startup overlap report, it asks Hermes about
         # this specific command.
-        if block_matches:
+        if authoritative is not None:
             deferred = builtin_overlaps(command)
 
     # Step 3: built-in patterns.
@@ -235,46 +274,38 @@ def cmd_test(
     # "Hermes's table could not be read" (PASS would be an overclaim).
     builtins_unavailable = not skip_builtins and builtin_matches is None
 
-    def _field(label: str, value: str) -> str:
-        """One ``Label: value`` row; keys are padded so values line up."""
-        return f"[label]{(label + ':'):<9}[/label]{value}"
-
-    def _gate(label: str, hit: bool, detail: str = "") -> str:
-        """``label ✗`` (miss, dim) or ``label ⚠ detail`` (hit, flagged)."""
-        mark = _s("[warning]⚠[/warning]", "⚠") if hit else _s("[muted]✗[/muted]", "✗")
-        return f"{label} {mark}" + (f" {detail}" if detail else "")
-
-    lines: list[str] = []
-
     # ── Presented: the exact text the surfaces will show ────────────────────
     #
-    # Built by the same builders the runtime hook returns (messages.py) —
-    # sharing them is what keeps this preview honest (AGENTS.md: share the
-    # code, or the CLI lies). Emitted verbatim and unindented so the builders'
-    # output can be asserted as an exact substring — byte-exact on non-TTY
-    # (what the tests assert); on a TTY literal() escapes brackets first, so
-    # only the rendered text matches there.
+    # Built by the same builders the runtime hook returns (messages.py) and
+    # selected by the runtime's own matcher, so this preview cannot drift from
+    # what the user is shown. Every dynamic value is a literal fragment; only
+    # fixed labels carry styles.
     if deny_match is not None:
-        lines.append(section("Presented — block message (tool result)"))
-        lines.append(literal(deny_block_message(deny_match, command)))
-    elif block_matches:
+        add("Presented — block message (tool result)", "section")
+        add("\n")
+        add(deny_block_message(deny_match, command))
+        add("\n")
+    elif authoritative is not None:
         if deferred:
-            lines.append(section("Presented — built-in approval prompt"))
-            lines.append(
-                muted(
-                    "This plugin's message is NOT shown: the command is gated "
-                    "by Hermes's own prompt (see the Checks row below)."
-                )
+            add("Presented — built-in approval prompt", "section")
+            add("\n")
+            add(
+                "This plugin's message is NOT shown: the command is gated "
+                "by Hermes's own prompt (see the Checks row below).",
+                "muted",
             )
+            add("\n")
         else:
-            lines.append(section("Presented — approval reason"))
-            lines.append(literal(approval_message(block_matches[0][1], command)))
-            lines.append(
-                muted(
-                    "+ harness adds '<terminal> (plugin approval rule)' and the "
-                    "approval actions"
-                )
+            add("Presented — approval reason", "section")
+            add("\n")
+            add(approval_message(authoritative[0], command))
+            add("\n")
+            add(
+                "+ harness adds '<terminal> (plugin approval rule)' and the "
+                "approval actions",
+                "muted",
             )
+            add("\n")
 
     # ── Verdict: follows the text it is judging ─────────────────────────────
     #
@@ -283,18 +314,12 @@ def cmd_test(
     # because the command is no longer exempt. When there is presented content
     # above, one blank line separates it from the panel; PASS and UNKNOWN have
     # none, so the panel then leads the output on its own.
-    if lines:
-        lines.append("")
+    if deny_match is not None or authoritative is not None:
+        add("\n")
     if deny_match is not None:
-        lines.append(
-            result_panel(
-                "DENY",
-                "command BLOCKED immediately, no prompt shown",
-                "red",
-            )
-        )
-    elif block_matches or builtin_matches:
-        lines.append(
+        add_rendered(result_panel("DENY", "command BLOCKED immediately, no prompt shown", "red"))
+    elif authoritative is not None or builtin_matches:
+        add_rendered(
             result_panel(
                 "APPROVAL PROMPT",
                 (
@@ -310,7 +335,7 @@ def cmd_test(
     elif builtins_unavailable:
         # Built-ins were in scope but could not be read. Saying PASS here would
         # assert we checked and found nothing, when we never managed to look.
-        lines.append(
+        add_rendered(
             result_panel(
                 "UNKNOWN",
                 "custom patterns did not match, but Hermes's built-in patterns "
@@ -320,63 +345,110 @@ def cmd_test(
             )
         )
     else:
-        lines.append(
-            result_panel(
-                "PASS",
-                "no patterns matched. Command would run normally",
-                "green",
-            )
+        add_rendered(
+            result_panel("PASS", "no patterns matched. Command would run normally", "green")
         )
 
     # ── Checks: every gate, evaluation order, one row ───────────────────────
-    gates: list[str] = []
+    #
+    # Each gate is a fragment list so marks can be styled while matched
+    # descriptions and regexes stay literal.
+    gates: list[list[tuple[str, str | None]]] = []
+
+    def gate(
+        label: str,
+        hit: bool,
+        detail: list[tuple[str, str | None]] | None = None,
+    ) -> None:
+        """``label ✗`` (miss, dim) or ``label ⚠ detail`` (hit, flagged)."""
+        fragments: list[tuple[str, str | None]] = [
+            (f"{label} ", None),
+            ("⚠", "warning") if hit else ("✗", "muted"),
+        ]
+        if detail:
+            fragments.append((" ", None))
+            fragments.extend(detail)
+        gates.append(fragments)
+
     if deny_match is not None:
-        gates.append(_gate("deny", True, literal(deny_match)))
-    else:
-        gates.append(_gate("deny", False))
-    if deny_match is not None:
-        gates.append(
-            "block "
-            + _s("[muted]skipped (deny wins)[/muted]", "skipped (deny wins)")
-        )
+        gate("deny", True, [(deny_match, None)])
+        gates.append([("block ", None), ("skipped (deny wins)", "muted")])
     elif block_matches:
-        detail = ", ".join(
-            literal(desc) + (f" [{literal(pattern)}]" if verbose else "")
-            for pattern, desc in block_matches
-        )
+        detail: list[tuple[str, str | None]] = []
+        for position, (pattern, desc) in enumerate(block_matches):
+            if position:
+                detail.append((", ", None))
+            detail.append((desc, None))
+            if verbose:
+                detail.append((f" [{pattern}]", None))
+        if len(block_matches) > 1:
+            detail.insert(0, ("all matches: ", None))
         if deferred:
-            detail += " (defers to built-in gate)"
-        gates.append(_gate("block", True, detail))
+            detail.append((" (defers to built-in gate)", None))
+        gate("block", True, detail)
     else:
-        gates.append(_gate("block", False))
+        gate("block", False)
     if skip_builtins:
-        gates.append(
-            "built-in "
-            + _s(
-                "[muted]skipped (--skip-builtins)[/muted]",
-                "skipped (--skip-builtins)",
-            )
-        )
+        gates.append([("built-in ", None), ("skipped (--skip-builtins)", "muted")])
     elif builtin_matches is None:
         # Never rendered as "no match": the table could not be read at all.
         gates.append(
-            _s(
-                "[warning]built-in patterns unavailable[/warning] (run inside Hermes)",
-                "built-in patterns unavailable (run inside Hermes)",
-            )
+            [
+                ("built-in patterns unavailable", "warning"),
+                (" (run inside Hermes)", None),
+            ]
         )
     elif builtin_matches:
-        gates.append(
-            _gate("built-in", True, ", ".join(literal(m) for m in builtin_matches))
-        )
+        detail = []
+        for position, match in enumerate(builtin_matches):
+            if position:
+                detail.append((", ", None))
+            detail.append((match, None))
+        gate("built-in", True, detail)
     else:
-        gates.append(_gate("built-in", False))
+        gate("built-in", False)
 
-    lines.append("")
-    lines.append(_field("Checks", " · ".join(gates)))
-    lines.append(_field("Config", _s(f"[path]{path_display}[/path]", path_display)))
+    add("\n")
+    add("\n")
+    add(f"{'Checks:':<9}", "label")
+    for position, fragments in enumerate(gates):
+        if position:
+            add(" · ")
+        for text, style in fragments:
+            add(text, style)
+    add("\n")
+    add(f"{'Config:':<9}", "label")
+    add(path_display, "path")
+    add("\n")
 
-    return ("\n".join(lines) + "\n", 0)
+    return _assemble_test_output(pieces), 0
+
+
+def _assemble_test_output(pieces: list[tuple[Any, str | None]]) -> str | Text:
+    """Join ``(text, style)`` fragments into cmd_test's output payload.
+
+    Returns a Rich ``Text`` when Rich is importable: styles are carried
+    structurally and literal values are never markup-parsed, so brackets in a
+    command, description, regex or path survive every rendering pass. Without
+    Rich it returns the already-plain joined string, which ``_emit`` writes
+    verbatim (no second markup-stripping pass).
+    """
+    try:
+        from rich.text import Text
+    except ImportError:
+        return "".join(
+            fragment if isinstance(fragment, str) else fragment.plain
+            for fragment, _style in pieces
+        )
+
+    output = Text()
+    for fragment, style in pieces:
+        if isinstance(fragment, str):
+            output.append(fragment, style=style)
+        else:
+            # Already styled (console-rendered panel): never re-parse it.
+            output.append_text(fragment)
+    return output
 
 
 def _check_builtins_for_test(
@@ -2175,7 +2247,9 @@ def _handle_test(args: Any) -> None:
         verbose=getattr(args, "verbose", False),
         skip_builtins=getattr(args, "skip_builtins", False),
     )
-    _emit(output, exit_code)
+    # cmd_test returns structured Text when Rich is present; its string form
+    # exists only in the no-Rich fallback and is already plain text.
+    _emit(output, exit_code, plain=isinstance(output, str))
 
 
 def _handle_init(args: Any) -> None:
@@ -2255,7 +2329,7 @@ def _handle_remove(args: Any) -> None:
     _emit(output, exit_code)
 
 
-def _emit(output, exit_code: int, footer: str = "") -> None:
+def _emit(output, exit_code: int, footer: str = "", plain: bool = False) -> None:
     """Print output and exit with the given code.
 
     Renders Rich markup through the display module's Console so that
@@ -2266,6 +2340,10 @@ def _emit(output, exit_code: int, footer: str = "") -> None:
     directly (no markup re-parsing), preserving literal brackets.
     The optional *footer* string is printed afterwards via normal
     Rich markup rendering.
+
+    When *plain* is true the output is already plain text and is written
+    verbatim, with no markup-stripping pass. The ``test`` command's no-Rich
+    fallback uses this so literal brackets in user data survive.
     """
     if output:
         try:
@@ -2279,6 +2357,8 @@ def _emit(output, exit_code: int, footer: str = "") -> None:
             from .display import _console
 
             _console.print(output)
+        elif plain:
+            sys.stdout.write(output)
         else:
             from .display import render_and_print
 

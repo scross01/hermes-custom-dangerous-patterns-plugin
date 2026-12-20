@@ -65,6 +65,11 @@ def cli_module(monkeypatch):
     return cli_mod
 
 
+def _plain(output):
+    """Plain text of a cmd_test payload (Rich Text with Rich, str without)."""
+    return output.plain if hasattr(output, "plain") else output
+
+
 # ---------------------------------------------------------------------------
 # cmd_list tests
 # ---------------------------------------------------------------------------
@@ -399,6 +404,7 @@ def test_global_index_enumerator_tolerates_missing_sections(cli_module):
 def test_cmd_test_empty_command(monkeypatch, cli_module):
     """cmd_test with empty string returns error."""
     output, exit_code = cli_module.cmd_test("")
+    output = _plain(output)
     assert exit_code == 1
     assert "must not be empty" in output
 
@@ -444,6 +450,8 @@ def test_cmd_test_no_patterns(monkeypatch, cli_module, tmp_path):
     )
 
     output, exit_code = cli_module.cmd_test("echo hello")
+
+    output = _plain(output)
     assert exit_code == 0
     assert "PASS" in output
     assert "UNKNOWN" not in output
@@ -482,6 +490,8 @@ def test_cmd_test_deny_match(monkeypatch, cli_module, tmp_path):
     )
 
     output, exit_code = cli_module.cmd_test("git push --force")
+
+    output = _plain(output)
     assert exit_code == 0
     assert "DENY" in output
     assert "Force git push" in output
@@ -516,10 +526,19 @@ def _stub_test_command(monkeypatch, cli_module, *, allow=None, block=None, deny=
         "is_allow_pattern",
         lambda cmd: allow[1] if allow else None,
     )
+    block_patterns = []
+    if block:
+        compiled = re.compile(block[0], re.IGNORECASE | re.DOTALL)
+        block_patterns = [(compiled, block[1])]
     monkeypatch.setattr(
         sys.modules["hermes_plugins.patterns"],
         "get_block_patterns",
-        lambda: [(re.compile(block[0], re.IGNORECASE | re.DOTALL), block[1])] if block else [],
+        lambda: block_patterns,
+    )
+    # find_block_match is the runtime's authoritative selection; give it the
+    # same compiled rules instead of replacing it with all-match data.
+    monkeypatch.setattr(
+        sys.modules["hermes_plugins.patterns"], "_block_compiled", block_patterns
     )
 
 
@@ -534,6 +553,8 @@ def test_cmd_test_never_reports_allow_verdict(monkeypatch, cli_module, tmp_path)
     )
 
     output, exit_code = cli_module.cmd_test("vultr account info")
+
+    output = _plain(output)
     assert exit_code == 0
     assert "command runs immediately" not in output
     # What must never appear is an ALLOW VERDICT...
@@ -556,6 +577,8 @@ def test_cmd_test_reports_block_verdict_despite_allow_match(monkeypatch, cli_mod
     )
 
     output, exit_code = cli_module.cmd_test("vultr account info")
+
+    output = _plain(output)
     assert exit_code == 0
     assert "APPROVAL PROMPT" in output
     assert not re.search(r"^\s*ALLOW\s*$", output, re.MULTILINE)
@@ -568,6 +591,8 @@ def test_cmd_test_reports_pass_despite_allow_match(monkeypatch, cli_module, tmp_
     )
 
     output, exit_code = cli_module.cmd_test("vultr account info", skip_builtins=True)
+
+    output = _plain(output)
     assert exit_code == 0
     assert "PASS" in output
     assert not re.search(r"^\s*ALLOW\s*$", output, re.MULTILINE)
@@ -610,8 +635,15 @@ def test_cmd_test_approval_prompt(monkeypatch, cli_module, tmp_path):
         "get_block_patterns",
         lambda: [(compiled_re, "Vultr CLI")],
     )
+    monkeypatch.setattr(
+        sys.modules["hermes_plugins.patterns"],
+        "_block_compiled",
+        [(compiled_re, "Vultr CLI")],
+    )
 
     output, exit_code = cli_module.cmd_test("vultr instance delete")
+
+    output = _plain(output)
     assert exit_code == 0
     assert "APPROVAL PROMPT" in output
     assert "Vultr CLI" in output
@@ -624,6 +656,8 @@ def test_cmd_test_deny_shows_presented_block_message(monkeypatch, cli_module):
     _stub_test_command(monkeypatch, cli_module, deny=(r"\bgit\s+push\b", "Force git push"))
 
     output, exit_code = cli_module.cmd_test("git push --force")
+
+    output = _plain(output)
     messages_mod = importlib.import_module("hermes_plugins.messages")
     assert exit_code == 0
     assert "Presented — block message (tool result)" in output
@@ -638,6 +672,8 @@ def test_cmd_test_block_shows_presented_approval_message(monkeypatch, cli_module
     _stub_test_command(monkeypatch, cli_module, block=(r"\bvultr\b", "Vultr CLI"))
 
     output, exit_code = cli_module.cmd_test("vultr instance delete")
+
+    output = _plain(output)
     messages_mod = importlib.import_module("hermes_plugins.messages")
     assert exit_code == 0
     assert "Presented — approval reason" in output
@@ -661,6 +697,8 @@ def test_cmd_test_deferred_block_shows_no_custom_message(monkeypatch, cli_module
     )
 
     output, exit_code = cli_module.cmd_test("vultr instance delete")
+
+    output = _plain(output)
     assert exit_code == 0
     assert "Presented — built-in approval prompt" in output
     assert "NOT shown" in output
@@ -681,6 +719,8 @@ def test_cmd_test_presented_output_uses_shared_builders(monkeypatch, cli_module)
     )
 
     output, _ = cli_module.cmd_test("vultr instance delete")
+
+    output = _plain(output)
     assert "SENTINEL-APPROVAL" in output
 
 
@@ -717,6 +757,8 @@ def test_cmd_test_skip_builtins(monkeypatch, cli_module, tmp_path):
     )
 
     output, exit_code = cli_module.cmd_test("echo hello", skip_builtins=True)
+
+    output = _plain(output)
     assert exit_code == 0
     assert "BUILT-IN patterns" not in output
 
@@ -1791,8 +1833,15 @@ def _wire_cmd_test(monkeypatch, cli_module, block_pattern=r"\bvultr\b"):
     monkeypatch.setattr(sys.modules["hermes_plugins.patterns"], "is_allow_pattern",
                         lambda cmd: None)
     compiled = _re.compile(block_pattern, _re.IGNORECASE | _re.DOTALL)
-    monkeypatch.setattr(sys.modules["hermes_plugins.patterns"], "get_block_patterns",
-                        lambda: [(compiled, "Vultr CLI")])
+    monkeypatch.setattr(
+        sys.modules["hermes_plugins.patterns"],
+        "get_block_patterns",
+        lambda: [(compiled, "Vultr CLI")],
+    )
+    # The authoritative matcher must see the same rules as the diagnostic list.
+    monkeypatch.setattr(
+        sys.modules["hermes_plugins.patterns"], "_block_compiled", [(compiled, "Vultr CLI")]
+    )
 
 
 def test_cmd_test_reports_unknown_when_builtins_unreadable(
@@ -1812,6 +1861,8 @@ def test_cmd_test_reports_unknown_when_builtins_unreadable(
 
     output, _rc = cli_module.cmd_test("rm -rf /")
 
+    output = _plain(output)
+
     assert "UNKNOWN" in output
     assert "no patterns matched" not in output, (
         "must not claim PASS when the built-in table could not be read"
@@ -1829,6 +1880,8 @@ def test_cmd_test_still_reports_block_match_without_builtins(
 
     output, _rc = cli_module.cmd_test("vultr instance delete")
 
+    output = _plain(output)
+
     assert "APPROVAL PROMPT" in output
     assert "UNKNOWN" not in output
 
@@ -1845,6 +1898,8 @@ def test_cmd_test_skip_builtins_still_reports_pass(monkeypatch, cli_module, tmp_
                         lambda command, verbose: ["Recursive delete"])
 
     output, _rc = cli_module.cmd_test("echo hi", skip_builtins=True)
+
+    output = _plain(output)
 
     assert "PASS" in output
     assert "UNKNOWN" not in output
@@ -2303,3 +2358,275 @@ def test_atomic_persistence_init_writers_use_primitive(
     assert copied
     assert len(seen) == 1 + len(copied)
     assert all(path.parent == tmp_path / "policy" for path in seen[1:])
+
+
+# ---------------------------------------------------------------------------
+# Preview parity: runtime selection and literal transport (plan 046)
+# ---------------------------------------------------------------------------
+
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _visible(text: str) -> str:
+    """Rendered text with ANSI colour codes removed."""
+    return _ANSI_ESCAPE.sub("", text)
+
+
+def _capture_test_console(monkeypatch, terminal: bool):
+    """Route display's Console into a StringIO for final-emission assertions."""
+    import io
+
+    from rich.console import Console
+
+    display = importlib.import_module("hermes_plugins.display")
+    stream = io.StringIO()
+    console = Console(
+        file=stream,
+        force_terminal=terminal,
+        width=200,
+        theme=display._HERMES_THEME,
+        highlight=False,
+    )
+    monkeypatch.setattr(display, "_console", console)
+    return stream
+
+
+def _neutral_test_environment(monkeypatch, cli_module, config_path):
+    """No config, no deny, no block rules, no built-ins, no overlap."""
+    patterns_mod = sys.modules["hermes_plugins.patterns"]
+    monkeypatch.setattr(
+        sys.modules["hermes_plugins.config"],
+        "load_config",
+        lambda force=False, integrity_check=True: {
+            "patterns": [],
+            "allow_patterns": [],
+            "deny_patterns": [],
+        },
+    )
+    monkeypatch.setattr(
+        sys.modules["hermes_plugins.config"],
+        "resolve_config_path",
+        lambda: config_path,
+    )
+    monkeypatch.setattr(patterns_mod, "compile_all", lambda config: None)
+    monkeypatch.setattr(patterns_mod, "is_deny_pattern", lambda cmd: None)
+    monkeypatch.setattr(patterns_mod, "is_allow_pattern", lambda cmd: None)
+    monkeypatch.setattr(patterns_mod, "get_block_patterns", lambda: [])
+    monkeypatch.setattr(patterns_mod, "_block_compiled", [])
+    monkeypatch.setattr(patterns_mod, "builtin_overlaps", lambda cmd: False)
+    monkeypatch.setattr(cli_module, "_check_builtins_for_test", lambda command, verbose: [])
+    return patterns_mod
+
+
+def _compiled(source: str):
+    return re.compile(source, re.IGNORECASE | re.DOTALL)
+
+
+@pytest.mark.parametrize(
+    ("rule_order", "variant_order", "expected"),
+    [
+        (("normalized", "raw"), ("raw", "normalized"), "Rule B"),
+        (("raw", "normalized"), ("normalized", "raw"), "Rule A"),
+    ],
+    ids=["raw-variant-first", "normalized-variant-first"],
+)
+def test_preview_parity_first_match_is_variant_first(
+    monkeypatch, cli_module, tmp_path, rule_order, variant_order, expected
+):
+    """The presented rule follows the runtime's variant-first scan.
+
+    Rule A matches only the normalized variant and Rule B only the raw one, so
+    a rule-first scan (the former implementation) disagrees with the runtime
+    whenever the second-listed rule matches the first variant.
+    """
+    patterns_mod = _neutral_test_environment(monkeypatch, cli_module, tmp_path)
+    rules = {
+        "normalized": (_compiled("normalized-only"), "Rule A"),
+        "raw": (_compiled("raw-only"), "Rule B"),
+    }
+    ordered = [rules[name] for name in rule_order]
+    variants = [
+        "raw-only" if name == "raw" else "normalized-only" for name in variant_order
+    ]
+    monkeypatch.setattr(patterns_mod, "get_block_patterns", lambda: ordered)
+    monkeypatch.setattr(patterns_mod, "_block_compiled", ordered)
+    monkeypatch.setattr(patterns_mod, "_normalized_variants", lambda command: variants)
+
+    output, _ = cli_module.cmd_test("benign command")
+    plain = _plain(output)
+
+    assert f"{expected} (custom-dangerous-patterns)" in plain
+    other = "Rule A" if expected == "Rule B" else "Rule B"
+    assert f"{other} (custom-dangerous-patterns)" not in plain, (
+        "presented rule must be the runtime hit, not the first rule in file order"
+    )
+
+    # The case is only meaningful if the former rule-first scan would have
+    # disagreed: assert that it picks the other rule.
+    rule_first = next(
+        desc for regex, desc in ordered if any(regex.search(v) for v in variants)
+    )
+    assert rule_first == other
+
+
+def test_preview_parity_all_match_diagnostics_are_labeled(
+    monkeypatch, cli_module, tmp_path
+):
+    """The Checks row still reports every match and labels the list as such."""
+    patterns_mod = _neutral_test_environment(monkeypatch, cli_module, tmp_path)
+    rule_a = (_compiled("normalized-only"), "Rule A")
+    rule_b = (_compiled("raw-only"), "Rule B")
+    ordered = [rule_a, rule_b]
+    monkeypatch.setattr(patterns_mod, "get_block_patterns", lambda: ordered)
+    monkeypatch.setattr(patterns_mod, "_block_compiled", ordered)
+    monkeypatch.setattr(
+        patterns_mod, "_normalized_variants", lambda command: ["raw-only", "normalized-only"]
+    )
+
+    output, _ = cli_module.cmd_test("benign command")
+    plain = _plain(output)
+
+    assert "all matches: Rule A, Rule B" in plain
+    assert "Rule B (custom-dangerous-patterns)" in plain
+
+
+_BRACKET_BLOCK = {
+    "pattern": r"\[prod\]\s+echo",
+    "description": "[prod] block rule",
+}
+
+
+def _wire_bracket_block(monkeypatch, cli_module, config_path):
+    """One block rule whose description, command, regex and path carry brackets."""
+    config_mod = sys.modules["hermes_plugins.config"]
+    patterns_mod = sys.modules["hermes_plugins.patterns"]
+    rule = (_compiled(_BRACKET_BLOCK["pattern"]), _BRACKET_BLOCK["description"])
+    monkeypatch.setattr(
+        config_mod,
+        "load_config",
+        lambda force=False, integrity_check=True: {
+            "patterns": [dict(_BRACKET_BLOCK)],
+            "allow_patterns": [],
+            "deny_patterns": [],
+        },
+    )
+    monkeypatch.setattr(config_mod, "resolve_config_path", lambda: config_path)
+    monkeypatch.setattr(patterns_mod, "compile_all", lambda config: None)
+    monkeypatch.setattr(patterns_mod, "is_deny_pattern", lambda cmd: None)
+    monkeypatch.setattr(patterns_mod, "is_allow_pattern", lambda cmd: None)
+    monkeypatch.setattr(patterns_mod, "get_block_patterns", lambda: [rule])
+    monkeypatch.setattr(patterns_mod, "_block_compiled", [rule])
+    monkeypatch.setattr(patterns_mod, "builtin_overlaps", lambda cmd: False)
+    monkeypatch.setattr(cli_module, "_check_builtins_for_test", lambda command, verbose: [])
+
+
+@pytest.mark.parametrize("mode", ["non-tty", "tty", "no-rich"])
+def test_preview_parity_literal_brackets_survive_final_emission(
+    monkeypatch, cli_module, tmp_path, capsys, mode
+):
+    """Bracketed user data reaches the final sink verbatim in every mode.
+
+    The markup stripper cannot tell ``[prod]`` from a Rich tag, so the preview
+    carries literals as structured text instead of a markup-filled string.
+    """
+    config_path = tmp_path / "[prod]-policy"
+    config_path.mkdir()
+    _wire_bracket_block(monkeypatch, cli_module, config_path)
+
+    if mode == "no-rich":
+        display = importlib.import_module("hermes_plugins.display")
+        monkeypatch.setattr(display, "_has_rich", False)
+        monkeypatch.setitem(sys.modules, "rich.text", None)
+        fallback, _code = cli_module.cmd_test("[prod] echo secret", verbose=True)
+        assert isinstance(fallback, str), "no-Rich fallback must be plain text"
+        _dispatch(cli_module, ["test", "[prod] echo secret", "--verbose"])
+        emitted = capsys.readouterr().out
+    else:
+        stream = _capture_test_console(monkeypatch, terminal=(mode == "tty"))
+        _dispatch(cli_module, ["test", "[prod] echo secret", "--verbose"])
+        emitted = _visible(stream.getvalue())
+
+    assert "[prod] block rule" in emitted
+    assert "[prod] echo secret" in emitted
+    assert r"[\[prod\]\s+echo]" in emitted
+    assert "[prod]-policy" in emitted
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected"),
+    [
+        ("deny", "DENY"),
+        ("block", "APPROVAL PROMPT"),
+        ("no-match", "PASS"),
+        ("native-deferral", "APPROVAL PROMPT"),
+        ("unknown-builtins", "UNKNOWN"),
+    ],
+)
+def test_preview_parity_verdict_scenarios(
+    monkeypatch, cli_module, tmp_path, scenario, expected
+):
+    """Parser-to-stdout verdicts for every gate combination."""
+    patterns_mod = _neutral_test_environment(monkeypatch, cli_module, tmp_path)
+    command = "benign command"
+    if scenario == "deny":
+        monkeypatch.setattr(patterns_mod, "is_deny_pattern", lambda cmd: "Deny rule")
+    elif scenario in ("block", "native-deferral"):
+        rule = (_compiled(r"\bbenign\b"), "Block rule")
+        monkeypatch.setattr(patterns_mod, "get_block_patterns", lambda: [rule])
+        monkeypatch.setattr(patterns_mod, "_block_compiled", [rule])
+        if scenario == "native-deferral":
+            monkeypatch.setattr(patterns_mod, "builtin_overlaps", lambda cmd: True)
+    elif scenario == "unknown-builtins":
+        monkeypatch.setattr(cli_module, "_check_builtins_for_test", lambda command, verbose: None)
+
+    stream = _capture_test_console(monkeypatch, terminal=False)
+    _dispatch(cli_module, ["test", command])
+    emitted = _visible(stream.getvalue())
+
+    assert expected in emitted
+    if scenario == "native-deferral":
+        assert "Presented — built-in approval prompt" in emitted
+        assert "Presented — approval reason" not in emitted
+    if scenario == "block":
+        assert "Presented — approval reason" in emitted
+
+
+def test_preview_parity_hook_message_matches_emitted(
+    monkeypatch, cli_module, tmp_path
+):
+    """The emitted Presented text is exactly the hook directive's message."""
+    command = "benign command"
+    patterns_mod = _neutral_test_environment(monkeypatch, cli_module, tmp_path)
+    rule = (_compiled(r"\bbenign\b"), "Block rule")
+    monkeypatch.setattr(patterns_mod, "get_block_patterns", lambda: [rule])
+    monkeypatch.setattr(patterns_mod, "_block_compiled", [rule])
+
+    # Load __init__ against the same package modules the CLI resolves, then
+    # build the real hook and compare its directive with the CLI preview.
+    plugin_dir = Path(__file__).resolve().parent.parent
+    loader = importlib.machinery.SourceFileLoader(
+        "hermes_plugins._init_", str(plugin_dir / "__init__.py")
+    )
+    spec = importlib.machinery.ModuleSpec("hermes_plugins._init_", loader)
+    init_mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "hermes_plugins._init_", init_mod)
+    spec.loader.exec_module(init_mod)
+    logfile = sys.modules.get("hermes_plugins.logfile")
+    if logfile is not None:
+        monkeypatch.setattr(logfile, "_LOG_DIR", tmp_path / "logs")
+        monkeypatch.setattr(
+            logfile, "_LOG_FILE", tmp_path / "logs" / "custom-dangerous-patterns.log"
+        )
+
+    hook = init_mod._make_policy_hook(
+        patterns_mod.find_block_match, patterns_mod.find_deny_match
+    )
+    directive = hook("terminal", {"command": command})
+    assert directive is not None
+    assert directive["action"] == "approve"
+
+    stream = _capture_test_console(monkeypatch, terminal=False)
+    _dispatch(cli_module, ["test", command])
+    emitted = _visible(stream.getvalue())
+
+    assert directive["message"] in emitted
