@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import logging
+import os
 import re
 import sys
 import types
@@ -71,6 +72,14 @@ def _hook_from_register(ctx):
     ]
     assert len(calls) == 1, f"expected exactly one pre_tool_call registration, got {calls}"
     return calls[0].args[1]
+
+
+@pytest.fixture
+def activation_module(init_register):
+    """Import activation against the fixture's package, then detach it."""
+    module = importlib.import_module("hermes_plugins.activation")
+    yield module
+    sys.modules.pop("hermes_plugins.activation", None)
 
 
 # ---------------------------------------------------------------------------
@@ -165,6 +174,80 @@ def test_register_is_idle_without_patterns(monkeypatch, tmp_path, init_register)
 
     assert any("no active patterns" in m for m in messages)
     assert ctx.register_hook.call_count == 1
+
+
+def test_register_count_logs_are_process_scoped(
+    monkeypatch, tmp_path, init_register, activation_module
+):
+    """The activation line pins revision, pid and the process-scope warning.
+
+    Issue #8: an operator read "N deny patterns will block" as a global
+    protection claim while an already-running process kept its old policy.
+    """
+    monkeypatch.setattr(init_register.config, "load_config", lambda: dict(BOTH_CONFIG))
+    messages: list[str] = []
+
+    class Handler(logging.Handler):
+        def emit(self, record):
+            messages.append(record.getMessage())
+
+    log = logging.getLogger("hermes_plugins._init_")
+    handler = Handler()
+    log.addHandler(handler)
+    try:
+        log.setLevel(logging.INFO)
+        init_register.register(MagicMock())
+    finally:
+        log.removeHandler(handler)
+
+    expected = activation_module.policy_identities(
+        init_register.patterns.get_block_patterns(),
+        init_register.patterns.get_deny_patterns(),
+    )["revision"]
+    line = next(m for m in messages if "active in this process" in m)
+    assert f"policy {expected.removeprefix('policy:')} active" in line
+    assert f"pid {os.getpid()}" in line
+    assert "1 block, 1 deny" in line
+    assert "Other running Hermes processes may hold older policy until restarted." in line
+
+
+def test_register_writes_activation_record(
+    monkeypatch, tmp_path, init_register, activation_module
+):
+    """Registration records this process's loaded policy beside the config."""
+    config_dir = tmp_path / "policy"
+    config_dir.mkdir()
+    monkeypatch.setattr(init_register.config, "load_config", lambda: dict(BLOCK_CONFIG))
+    monkeypatch.setattr(init_register.config, "resolve_config_path", lambda: config_dir)
+
+    init_register.register(MagicMock())
+
+    records = activation_module.read_activation_records(config_dir)
+    mine = [record for record in records if record["pid"] == os.getpid()]
+    assert len(mine) == 1
+    expected = activation_module.policy_identities(
+        init_register.patterns.get_block_patterns(),
+        init_register.patterns.get_deny_patterns(),
+    )["revision"]
+    assert mine[0]["revision"] == expected
+
+
+def test_register_survives_unwritable_activation_dir(
+    monkeypatch, tmp_path, init_register, caplog
+):
+    """A record write failure is a warning, never a failed registration."""
+    config_dir = tmp_path / "policy"
+    config_dir.mkdir()
+    (config_dir / "activation").write_text("not a directory", encoding="utf-8")
+    monkeypatch.setattr(init_register.config, "load_config", lambda: dict(BLOCK_CONFIG))
+    monkeypatch.setattr(init_register.config, "resolve_config_path", lambda: config_dir)
+    ctx = MagicMock()
+
+    with caplog.at_level(logging.WARNING):
+        init_register.register(ctx)
+
+    assert ctx.register_hook.call_count == 1
+    assert any("could not record" in message for message in caplog.messages)
 
 
 # ---------------------------------------------------------------------------

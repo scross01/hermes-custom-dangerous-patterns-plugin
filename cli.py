@@ -18,7 +18,7 @@ import hashlib
 import os
 import re
 import sys
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -152,7 +152,11 @@ def cmd_list(
         lines.append(Output())
         lines.extend(_format_builtins(search_term=search))
 
-    return Output().extend_lines(lines).render(), 0
+    result = Output().extend_lines(lines)
+    notice = _activation_notice(config_path, config)
+    if notice is not None:
+        result.extend(notice).add("\n")
+    return result.render(), 0
 
 
 def cmd_test(
@@ -423,6 +427,11 @@ def cmd_test(
     add(path_display, "path")
     add("\n")
 
+    notice = _test_activation_notice(config_path, config)
+    if notice:
+        add(notice, "muted")
+        add("\n")
+
     return _assemble_test_output(pieces), 0
 
 
@@ -647,6 +656,9 @@ def cmd_init(
         .extend(bold("hermes custom-dangerous-patterns add")),
         Output().add("  4. Restart Hermes for changes to take effect"),
     ]
+    stale = _stale_activation_note(config_path)
+    if stale is not None:
+        lines.append(stale)
     return Output().extend_lines(lines).render(), 0
 
 
@@ -1277,7 +1289,11 @@ def cmd_validate(
             .add(" — fix the reported errors before restarting Hermes")
         )
 
-    return Output().extend_lines(lines).render(), exit_code
+    result = Output().extend_lines(lines)
+    notice = _activation_notice(config_path, inspection.config)
+    if notice is not None:
+        result.extend(notice).add("\n")
+    return result.render(), exit_code
 
 
 def _config_content_files(config_path: Path) -> list[Path]:
@@ -1295,8 +1311,21 @@ def _config_content_files(config_path: Path) -> list[Path]:
     return files or [config_path]
 
 
-def cmd_info() -> tuple[str | Text, int]:
-    """Show plugin configuration dashboard."""
+def cmd_info(check: bool = False) -> tuple[str | Text, int]:
+    """Show plugin configuration dashboard.
+
+    ``check`` changes only the exit code, for scripts:
+
+    - 0: at least one live activation record, all matching the disk policy,
+      none unverified.
+    - 1: any verified live process holds a different policy (stale wins over
+      unknown).
+    - 2: unknown -- no live record, or any unverified record (an unverified
+      record is never evaluated for staleness: its revision cannot be
+      attributed to a live process incarnation), or no config.
+
+    Human output is identical with or without it.
+    """
     from .config import (
         _load_hash_data,
         _load_raw_config_text,
@@ -1305,7 +1334,8 @@ def cmd_info() -> tuple[str | Text, int]:
         load_config,
         resolve_config_path,
     )
-    from .display import Output, check, cross, muted, path_info, warn_mark
+    from .display import Output, cross, muted, path_info, warn_mark
+    from .display import check as check_mark
 
     config_path = resolve_config_path()
 
@@ -1316,7 +1346,7 @@ def cmd_info() -> tuple[str | Text, int]:
         lines.append(
             muted("  Run `hermes custom-dangerous-patterns init` to create a starter config.")
         )
-        return Output().extend_lines(lines).render(), 0
+        return Output().extend_lines(lines).render(), (2 if check else 0)
 
     path_display = get_config_path_display()
     lines.append(path_info("Config", path_display))
@@ -1337,9 +1367,19 @@ def cmd_info() -> tuple[str | Text, int]:
                 if raw_text:
                     current_hash = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
                     if current_hash == prev_hash:
-                        lines.append(check("Integrity: hash matches previous session"))
+                        lines.append(
+                            check_mark(
+                                "Integrity: hash matches the last recorded runtime "
+                                "load (not current activation)"
+                            )
+                        )
                     else:
-                        lines.append(warn_mark("Integrity: hash changed since last session"))
+                        lines.append(
+                            warn_mark(
+                                "Integrity: hash changed since the last recorded "
+                                "runtime load (not current activation)"
+                            )
+                        )
             # Last-changed time: newest constituent file for a directory
             # (content edits), the file itself otherwise. Combined-mode
             # sibling included so edits there are reflected too.
@@ -1394,7 +1434,7 @@ def cmd_info() -> tuple[str | Text, int]:
         )
         for entry in protected_entries:
             if entry.get("enabled", True):
-                lines.append(check(f"  {entry['description']}"))
+                lines.append(check_mark(f"  {entry['description']}"))
             else:
                 lines.append(cross(f"  {entry['description']}"))
 
@@ -1425,7 +1465,97 @@ def cmd_info() -> tuple[str | Text, int]:
                 .add(f"({stats['active']} active{extra})", "dim")
             )
 
-    return Output().extend_lines(lines).render(), 0
+    # Activation freshness. The disk policy is compiled once through the same
+    # path the runtime uses, then compared with every live self-reported
+    # record. A record proves what was LOADED, never what is enforced, and a
+    # process that never loaded the plugin has no record at all.
+    from .activation import (
+        activation_exit_code,
+        classify_activation_records,
+        policy_identities,
+    )
+    from .patterns import compile_all, get_block_patterns, get_deny_patterns
+
+    compile_all(config)
+    disk = policy_identities(get_block_patterns(), get_deny_patterns())
+    classified = classify_activation_records(config_path, disk)
+    activation_exit = activation_exit_code(classified)
+
+    lines.append(Output())
+    lines.append(Output().add("◆ Activation", "subheading"))
+    if not classified:
+        lines.append(Output().add("  ? ", "muted").add("Activation: unknown", "warning"))
+        lines.append(
+            muted("    No live process has recorded loading this policy.")
+        )
+    else:
+        order = {"current": 0, "stale": 1, "unverified": 2}
+        for record in sorted(classified, key=lambda r: (order[r["state"]], r["pid"])):
+            clock = _started_clock(record.get("started_at"))
+            if record["state"] == "current":
+                line = Output().add("  ✓ ", "success")
+                line.add(f"pid {record['pid']} ({record['profile']})")
+                if clock:
+                    line.add(f"  started {clock}", "muted")
+                line.add(f"  loaded {record['revision']}", "muted")
+                lines.append(line)
+            elif record["state"] == "stale":
+                line = Output().add("  ! ", "warning")
+                line.add(f"pid {record['pid']} ({record['profile']})")
+                if clock:
+                    line.add(f"  started {clock}", "muted")
+                line.add(f"  loaded {record['revision']}", "muted")
+                lines.append(line)
+                if record["missing"]:
+                    lines.append(
+                        Output().add(
+                            f"      does not enforce {record['missing']} rule(s) "
+                            "present on disk",
+                            "warning",
+                        )
+                    )
+                if record["extra"]:
+                    lines.append(
+                        Output().add(
+                            f"      still enforces {record['extra']} rule(s) "
+                            "removed from disk",
+                            "muted",
+                        )
+                    )
+                lines.append(
+                    muted("      Restart the gateway and any active CLI/TUI sessions.")
+                )
+            else:
+                line = Output().add("  ? ", "muted")
+                line.add(f"pid {record['pid']} ({record['profile']})")
+                line.add("  liveness unverified", "muted")
+                line.add(f"  loaded {record['revision']}", "muted")
+                lines.append(line)
+        lines.append(
+            muted(
+                "  ? other processes: unknown (a process that never loaded "
+                "this policy has no record)"
+            )
+        )
+
+    return Output().extend_lines(lines).render(), (activation_exit if check else 0)
+
+
+def _started_clock(started_at: str | None) -> str | None:
+    """Local ``HH:MM`` for a stored UTC start time, or None when unparseable.
+
+    Records store UTC; the operator compares this with local process listings,
+    so it is converted to the machine's timezone. An unparseable value is
+    dropped rather than echoed: it comes from a record file and would
+    otherwise carry arbitrary text into the terminal.
+    """
+    if not started_at:
+        return None
+    try:
+        parsed = datetime.strptime(started_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+    except ValueError:
+        return None
+    return parsed.astimezone().strftime("%H:%M")
 
 
 def cmd_logs(
@@ -1495,9 +1625,17 @@ def cmd_logs(
         source_parts.append(f"{len(log_files)} log file(s) ({file_list})")
     if has_match_log:
         source_parts.append(f"match log ({match_log.name})")
-    footer: str | Text = ""
+    footer_out = Output()
     if source_parts:
-        footer = Output().add(f"Sources: {'; '.join(source_parts)}", "muted").render()
+        footer_out.add(f"Sources: {'; '.join(source_parts)}", "muted")
+    from .config import resolve_config_path
+
+    notice = _activation_notice(resolve_config_path())
+    if notice is not None:
+        if source_parts:
+            footer_out.add("\n")
+        footer_out.extend(notice)
+    footer: str | Text = footer_out.render() if source_parts or notice is not None else ""
     # Return Text lines and footer separately
     from rich.text import Text as _Text
 
@@ -2550,7 +2688,7 @@ def _handle_validate(args: Any) -> None:
 
 
 def _handle_info(args: Any) -> None:
-    output, exit_code = cmd_info()
+    output, exit_code = cmd_info(check=getattr(args, "check", False))
     _emit(output, exit_code)
 
 
@@ -2739,11 +2877,126 @@ def _section_label(section_key: str) -> str:
     )
 
 
+# ---------------------------------------------------------------------------
+# Activation freshness (plan 062)
+# ---------------------------------------------------------------------------
+#
+# These helpers only READ activation records: read-only CLI commands never
+# write or prune them. Every one is contained -- a broken record or an
+# unreadable directory must degrade a notice, never a command.
+
+
+def _activation_snapshot(
+    config_path: Path,
+    policy: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """Return ``(disk identities, classified live records)``.
+
+    ``policy`` is the already-loaded config when the caller has one; otherwise
+    the path is inspected directly. ``(None, [])`` means the snapshot itself
+    failed and the caller should say "unknown" rather than claim a state.
+    """
+    try:
+        from .activation import classify_activation_records, identities_for_config
+
+        if policy is None:
+            from .config import inspect_config
+
+            policy = inspect_config(config_path).config
+        disk = identities_for_config(policy)
+        return disk, classify_activation_records(config_path, disk)
+    except Exception:
+        return None, []
+
+
+def _activation_notice(
+    config_path: Path,
+    policy: dict[str, Any] | None = None,
+) -> Output | None:
+    """One footer line when a live process holds a different policy, else None.
+
+    Used by ``list``, ``validate`` and ``logs``: silent when current or
+    unknown, so it never becomes noise. Never writes or prunes.
+    """
+    from .display import Output
+
+    disk, classified = _activation_snapshot(config_path, policy)
+    if disk is None:
+        return None
+    stale = [record for record in classified if record["state"] == "stale"]
+    if not stale:
+        return None
+    from .activation import short_revision
+
+    return (
+        Output()
+        .add("! ", "warning")
+        .add(
+            f"Policy {short_revision(disk['revision'])} differs from "
+            f"{len(stale)} running process(es). "
+        )
+        .add("Restart the gateway and active sessions.")
+    )
+
+
+def _test_activation_notice(
+    config_path: Path,
+    policy: dict[str, Any],
+) -> str | None:
+    """Disk-only warning for ``test``, the command mistaken for proof.
+
+    Shown when a live process is stale or when nothing is known (no record, or
+    only unverified ones); silent only when every live record matches disk.
+    """
+    disk, classified = _activation_snapshot(config_path, policy)
+    if disk is None:
+        return None
+    stale = [record for record in classified if record["state"] == "stale"]
+    unverified = [record for record in classified if record["state"] == "unverified"]
+    if classified and not stale and not unverified:
+        return None
+
+    from .activation import short_revision
+
+    line = (
+        f"Preview uses disk policy {short_revision(disk['revision'])} only; "
+        "running processes are not checked."
+    )
+    if stale:
+        line += f" {len(stale)} running process(es) hold older policy."
+    return line
+
+
+def _stale_activation_note(config_path: Path | None = None) -> Output | None:
+    """``<n> running process(es) still hold policy <rev>.`` for write commands."""
+    from .display import Output
+
+    if config_path is None:
+        from .config import resolve_config_path
+
+        config_path = resolve_config_path()
+    disk, classified = _activation_snapshot(config_path)
+    if disk is None:
+        return None
+    stale = [record for record in classified if record["state"] == "stale"]
+    if not stale:
+        return None
+
+    from .activation import short_revision
+
+    revisions = ", ".join(
+        sorted({short_revision(record["revision"]) for record in stale})
+    )
+    return Output().add(
+        f"{len(stale)} running process(es) still hold policy {revisions}.", "warning"
+    )
+
+
 def _config_update_reminder() -> Output:
     """Return the standard reminder for config changes as literal fragments."""
     from .display import Output
 
-    return (
+    reminder = (
         Output()
         .add("\n")
         .add(
@@ -2752,6 +3005,10 @@ def _config_update_reminder() -> Output:
         )
         .add("for changes to take effect.", "dim")
     )
+    stale = _stale_activation_note()
+    if stale is not None:
+        reminder.add("\n").extend(stale)
+    return reminder
 
 
 # NOTE: the allow-shadowing diagnostics that used to live here were deleted with
@@ -2893,6 +3150,13 @@ def register_cli(subparser: argparse.ArgumentParser) -> None:
 
     # -- info --
     info_p = subs.add_parser("info", help="Show plugin state dashboard")
+    info_p.add_argument(
+        "--check",
+        action="store_true",
+        help="Exit 0 when every live process matches disk policy, 1 when any "
+        "verified process is stale, 2 when unknown (no record, or any "
+        "unverified record)",
+    )
     info_p.set_defaults(func=_handle_info)
 
     # -- logs --

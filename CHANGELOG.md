@@ -1,5 +1,15 @@
 # Change Log
 
+## Unreleased
+
+- `info` now reports activation freshness: every live process that loaded the
+  plugin self-reports its policy revision, so a stale gateway, worker, CLI or
+  TUI is visible before you trust it. `info --check` exits `0` (all current),
+  `1` (any stale) or `2` (unknown). `list`, `validate`, `logs`, `test` and the
+  write commands add short notices when a running process holds older policy.
+  Records are per-process evidence, not proof of enforcement, and this does not
+  fix issue #8: restarting remains the only reliable remedy.
+
 ## 0.6.0
 
 **Breaking.** The config directory is now the only supported configuration

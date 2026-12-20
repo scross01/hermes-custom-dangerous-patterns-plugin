@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import importlib.machinery
 import importlib.util
+import os
 import re
 import sys
 import types
@@ -1751,7 +1752,7 @@ def test_cmd_info_integrity_matches_single_file(monkeypatch, cli_module, tmp_pat
 
     output, exit_code = cli_module.cmd_info()
     assert exit_code == 0
-    assert "hash matches previous session" in output
+    assert "hash matches the last recorded runtime load" in output
     assert "Last changed" in output
 
 
@@ -1765,7 +1766,7 @@ def test_cmd_info_integrity_changed_single_file(monkeypatch, cli_module, tmp_pat
     _patch_config_path(monkeypatch, config_path)
 
     output, _ = cli_module.cmd_info()
-    assert "hash changed since last session" in output
+    assert "hash changed since the last recorded runtime load" in output
 
 
 def test_cmd_info_integrity_matches_directory_mode(monkeypatch, cli_module, tmp_path):
@@ -1790,7 +1791,7 @@ def test_cmd_info_integrity_matches_directory_mode(monkeypatch, cli_module, tmp_
 
     output, exit_code = cli_module.cmd_info()
     assert exit_code == 0
-    assert "hash matches previous session" in output
+    assert "hash matches the last recorded runtime load" in output
 
 
 def test_cmd_info_integrity_changed_directory_mode(monkeypatch, cli_module, tmp_path):
@@ -1809,7 +1810,33 @@ def test_cmd_info_integrity_changed_directory_mode(monkeypatch, cli_module, tmp_
     _patch_config_path(monkeypatch, config_dir)
 
     output, _ = cli_module.cmd_info()
-    assert "hash changed since last session" in output
+    assert "hash changed since the last recorded runtime load" in output
+
+
+# _started_clock (local time display)
+
+
+def test_started_clock_converts_utc_to_local(cli_module):
+    import time
+
+    if not hasattr(time, "tzset"):
+        pytest.skip("POSIX timezone support required")
+    original = os.environ.get("TZ")
+    os.environ["TZ"] = "EST5"
+    time.tzset()
+    try:
+        assert cli_module._started_clock("2026-12-20T09:58:12Z") == "04:58"
+    finally:
+        if original is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = original
+        time.tzset()
+
+
+def test_started_clock_drops_unparseable(cli_module):
+    assert cli_module._started_clock("not a date") is None
+    assert cli_module._started_clock(None) is None
 
 
 # _config_content_files (mtime display helper)

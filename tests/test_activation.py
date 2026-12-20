@@ -1,0 +1,478 @@
+"""Unit tests for activation records and policy identity (plan 062).
+
+Everything here uses disposable homes and inert ``echo`` rules: no represented
+command is executed and no approval gate is opened.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+
+@pytest.fixture
+def activation_module(monkeypatch):
+    """Import config, patterns and activation under the plugin package."""
+    plugin_dir = Path(__file__).resolve().parent.parent
+
+    pkg = types.ModuleType("hermes_plugins")
+    pkg.__path__ = [str(plugin_dir)]
+    monkeypatch.setitem(sys.modules, "hermes_plugins", pkg)
+
+    for name in ("config", "patterns", "activation"):
+        spec = importlib.util.spec_from_file_location(
+            f"hermes_plugins.{name}",
+            plugin_dir / f"{name}.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, f"hermes_plugins.{name}", mod)
+        spec.loader.exec_module(mod)
+
+    return sys.modules["hermes_plugins.activation"]
+
+
+def _rules(*items: tuple[str, str]):
+    return [(re.compile(pattern), description) for pattern, description in items]
+
+
+def _config_dir(tmp_path: Path) -> Path:
+    path = tmp_path / "policy"
+    path.mkdir()
+    return path
+
+
+def _identities(activation_module, block=(), deny=()):
+    return activation_module.policy_identities(_rules(*block), _rules(*deny))
+
+
+def _record(
+    pid: int,
+    *,
+    revision: str = "policy:000000000000",
+    block_keys=(),
+    deny_keys=(),
+    start_token="linux:1",
+    started_at="2026-12-20T09:58:12Z",
+    profile="default",
+    schema=1,
+    recorded_at="2026-12-20T10:02:44Z",
+):
+    return {
+        "schema": schema,
+        "pid": pid,
+        "profile": profile,
+        "plugin_version": "test",
+        "revision": revision,
+        "block_keys": list(block_keys),
+        "deny_keys": list(deny_keys),
+        "start_token": start_token,
+        "started_at": started_at,
+        "recorded_at": recorded_at,
+    }
+
+
+def _write_record(activation_module, config_path: Path, record: dict) -> Path:
+    directory = activation_module.activation_dir(config_path)
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / f"{record['pid']}.json"
+    target.write_text(json.dumps(record), encoding="utf-8")
+    return target
+
+
+def _dead_pid() -> int:
+    process = subprocess.Popen([sys.executable, "-c", "pass"])
+    process.wait()
+    return process.pid
+
+
+# ---------------------------------------------------------------------------
+# Policy identity and revision
+# ---------------------------------------------------------------------------
+
+
+def test_revision_stable_across_order_and_duplicates(activation_module):
+    first = _identities(
+        activation_module,
+        block=[(r"\becho\b", "Echo"), (r"\baws\b", "AWS")],
+        deny=[(r"\bruby\b", "Ruby")],
+    )
+    second = _identities(
+        activation_module,
+        block=[(r"\baws\b", "AWS"), (r"\becho\b", "Echo"), (r"\baws\b", "AWS again")],
+        deny=[(r"\bruby\b", "Ruby"), (r"\bruby\b", "Ruby again")],
+    )
+    assert first["revision"] == second["revision"]
+    assert first["block_count"] == 2
+    assert first["deny_count"] == 1
+
+
+def test_revision_changes_when_block_rule_changes(activation_module):
+    before = _identities(activation_module, block=[(r"\becho\b", "Echo")])
+    after = _identities(activation_module, block=[(r"\becho\s+hi\b", "Echo hi")])
+    assert before["revision"] != after["revision"]
+
+
+def test_revision_changes_when_deny_rule_changes(activation_module):
+    before = _identities(activation_module, deny=[(r"\becho\b", "Echo")])
+    after = _identities(activation_module, deny=[(r"\becho\s+deny\b", "Echo deny")])
+    assert before["revision"] != after["revision"]
+
+
+def test_revision_ignores_description_edits(activation_module):
+    before = _identities(activation_module, block=[(r"\becho\b", "Echo")])
+    after = _identities(activation_module, block=[(r"\becho\b", "Renamed label")])
+    assert before["revision"] == after["revision"]
+
+
+def test_revision_keeps_block_and_deny_distinct(activation_module):
+    as_block = _identities(activation_module, block=[(r"\becho\b", "Echo")])
+    as_deny = _identities(activation_module, deny=[(r"\becho\b", "Echo")])
+    assert as_block["revision"] != as_deny["revision"]
+    assert as_block["block_keys"] == as_deny["deny_keys"]
+
+
+def test_revision_ignores_disabled_entries(activation_module):
+    policy = {
+        "patterns": [
+            {"pattern": r"\becho\b", "description": "Echo", "enabled": True},
+            {"pattern": r"\baws\b", "description": "AWS", "enabled": False},
+        ],
+        "deny_patterns": [],
+    }
+    identities = activation_module.identities_for_config(policy)
+    enabled_only = activation_module.identities_for_config(
+        {"patterns": [{"pattern": r"\becho\b", "description": "Echo"}], "deny_patterns": []}
+    )
+    assert identities["revision"] == enabled_only["revision"]
+    assert identities["block_count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Record location, round-trip and rejection
+# ---------------------------------------------------------------------------
+
+
+def test_activation_dir_inside_directory_config(activation_module, tmp_path):
+    config_path = _config_dir(tmp_path)
+    assert activation_module.activation_dir(config_path) == config_path / "activation"
+
+
+def test_activation_dir_beside_legacy_file(activation_module, tmp_path):
+    legacy = tmp_path / "custom-dangerous-patterns.yaml"
+    legacy.write_text("patterns: []\n", encoding="utf-8")
+    assert (
+        activation_module.activation_dir(legacy)
+        == tmp_path / "custom-dangerous-patterns.yaml.activation"
+    )
+
+
+def test_record_round_trip(activation_module, tmp_path):
+    config_path = _config_dir(tmp_path)
+    identities = _identities(activation_module, block=[(r"\becho\b", "Echo")])
+
+    written = activation_module.write_activation_record(config_path, identities, "0.6.0")
+    assert written is not None
+    assert written.name == f"{os.getpid()}.json"
+
+    records = activation_module.read_activation_records(config_path)
+    assert len(records) == 1
+    record = records[0]
+    assert record["pid"] == os.getpid()
+    assert record["revision"] == identities["revision"]
+    assert record["block_keys"] == identities["block_keys"]
+    assert record["plugin_version"] == "0.6.0"
+    assert record["schema"] == 1
+
+
+def test_atomic_replacement_leaves_one_valid_file(activation_module, tmp_path):
+    config_path = _config_dir(tmp_path)
+    identities = _identities(activation_module, block=[(r"\becho\b", "Echo")])
+
+    activation_module.write_activation_record(config_path, identities, "0.6.0")
+    activation_module.write_activation_record(config_path, identities, "0.6.0")
+
+    directory = activation_module.activation_dir(config_path)
+    files = list(directory.iterdir())
+    assert [entry.suffix for entry in files] == [".json"]
+    assert activation_module.read_activation_records(config_path)
+
+
+def test_malformed_record_is_ignored_without_raising(activation_module, tmp_path):
+    config_path = _config_dir(tmp_path)
+    directory = activation_module.activation_dir(config_path)
+    directory.mkdir()
+    (directory / "1.json").write_text("{not json", encoding="utf-8")
+    (directory / "2.json").write_text(json.dumps({"schema": 1}), encoding="utf-8")
+    (directory / "3.json").write_text(json.dumps([1, 2, 3]), encoding="utf-8")
+
+    assert activation_module.read_activation_records(config_path) == []
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"revision": "not-a-revision"},
+        {"block_keys": ["not-a-key"]},
+        {"deny_keys": ["cdp:XYZ"]},
+        {"profile": "bad\nname"},
+        {"profile": ""},
+    ],
+)
+def test_malformed_identity_fields_are_ignored(
+    activation_module, tmp_path, overrides
+):
+    """Identity fields have a canonical grammar; odd text never reaches output."""
+    config_path = _config_dir(tmp_path)
+    _write_record(
+        activation_module, config_path, _record(os.getpid(), **overrides)
+    )
+    assert activation_module.read_activation_records(config_path) == []
+
+
+def test_unknown_schema_is_ignored(activation_module, tmp_path):
+    config_path = _config_dir(tmp_path)
+    _write_record(activation_module, config_path, _record(os.getpid(), schema=2))
+    assert activation_module.read_activation_records(config_path) == []
+
+
+def test_oversized_record_is_ignored(activation_module, tmp_path):
+    config_path = _config_dir(tmp_path)
+    directory = activation_module.activation_dir(config_path)
+    directory.mkdir()
+    (directory / "1.json").write_text(
+        json.dumps(_record(os.getpid(), block_keys=["x" * 100_000])),
+        encoding="utf-8",
+    )
+    assert activation_module.read_activation_records(config_path) == []
+
+
+def test_write_failure_returns_none_and_logs(activation_module, tmp_path, caplog):
+    config_path = _config_dir(tmp_path)
+    # A file where the activation directory belongs makes mkdir fail.
+    (config_path / "activation").write_text("not a directory", encoding="utf-8")
+    identities = _identities(activation_module, block=[(r"\becho\b", "Echo")])
+
+    with caplog.at_level(logging.WARNING):
+        result = activation_module.write_activation_record(config_path, identities, "0.6.0")
+
+    assert result is None
+    assert any("could not record" in message for message in caplog.messages)
+
+
+def test_write_skips_missing_config_path(activation_module, tmp_path):
+    """Creating <config>/activation would make a later init think config exists."""
+    missing = tmp_path / "not-created"
+    identities = _identities(activation_module, block=[(r"\becho\b", "Echo")])
+
+    assert activation_module.write_activation_record(missing, identities, "0.6.0") is None
+    assert not missing.exists()
+
+
+# ---------------------------------------------------------------------------
+# Liveness
+# ---------------------------------------------------------------------------
+
+
+def test_liveness_live_pid_is_verified(activation_module, tmp_path):
+    config_path = _config_dir(tmp_path)
+    identities = _identities(activation_module, block=[(r"\becho\b", "Echo")])
+    token, _started = activation_module.process_start_info(os.getpid())
+    _write_record(
+        activation_module,
+        config_path,
+        _record(
+            os.getpid(),
+            revision=identities["revision"],
+            block_keys=identities["block_keys"],
+            start_token=token,
+        ),
+    )
+
+    classified = activation_module.classify_activation_records(config_path, identities)
+    assert [record["state"] for record in classified] == ["current"]
+
+
+def test_liveness_dead_pid_is_omitted(activation_module, tmp_path):
+    config_path = _config_dir(tmp_path)
+    identities = _identities(activation_module, block=[(r"\becho\b", "Echo")])
+    _write_record(activation_module, config_path, _record(_dead_pid()))
+
+    assert activation_module.classify_activation_records(config_path, identities) == []
+
+
+def test_liveness_pid_reuse_is_omitted(activation_module, tmp_path):
+    config_path = _config_dir(tmp_path)
+    identities = _identities(activation_module, block=[(r"\becho\b", "Echo")])
+    _write_record(
+        activation_module,
+        config_path,
+        _record(os.getpid(), start_token="linux:0"),
+    )
+
+    assert activation_module.classify_activation_records(config_path, identities) == []
+
+
+def test_liveness_missing_token_is_unverified(activation_module, tmp_path):
+    config_path = _config_dir(tmp_path)
+    identities = _identities(activation_module, block=[(r"\becho\b", "Echo")])
+    _write_record(
+        activation_module,
+        config_path,
+        _record(
+            os.getpid(),
+            revision=identities["revision"],
+            block_keys=identities["block_keys"],
+            start_token=None,
+            started_at=None,
+        ),
+    )
+
+    classified = activation_module.classify_activation_records(config_path, identities)
+    assert [record["state"] for record in classified] == ["unverified"]
+
+
+def test_liveness_cross_family_token_is_unverified(activation_module, tmp_path):
+    """A ps-written record read where /proc works cannot prove reuse."""
+    config_path = _config_dir(tmp_path)
+    identities = _identities(activation_module, block=[(r"\becho\b", "Echo")])
+    _write_record(
+        activation_module,
+        config_path,
+        _record(
+            os.getpid(),
+            revision=identities["revision"],
+            block_keys=identities["block_keys"],
+            start_token="ps:some other format",
+        ),
+    )
+
+    classified = activation_module.classify_activation_records(config_path, identities)
+    assert [record["state"] for record in classified] == ["unverified"]
+
+
+def test_out_of_range_pid_is_not_alive_and_ignored(activation_module, tmp_path):
+    """os.kill raises OverflowError for an impossible pid; info must not crash."""
+    assert activation_module.process_is_alive(2**40) is False
+
+    config_path = _config_dir(tmp_path)
+    identities = _identities(activation_module, block=[(r"\becho\b", "Echo")])
+    _write_record(activation_module, config_path, _record(2**40))
+
+    assert activation_module.classify_activation_records(config_path, identities) == []
+
+
+def test_permission_error_means_alive(activation_module, monkeypatch):
+    def deny(_pid, _signal):
+        raise PermissionError
+
+    monkeypatch.setattr(activation_module.os, "kill", deny)
+    assert activation_module.process_is_alive(1234) is True
+
+
+# ---------------------------------------------------------------------------
+# Classification and exit codes
+# ---------------------------------------------------------------------------
+
+
+def test_classification_counts_missing_and_extra(activation_module, tmp_path):
+    config_path = _config_dir(tmp_path)
+    disk = _identities(activation_module, block=[(r"\becho\b", "Echo")])
+    # rule_key_for is imported into activation's namespace.
+    other = activation_module.rule_key_for(r"\baws\b")
+    _write_record(
+        activation_module,
+        config_path,
+        _record(
+            os.getpid(),
+            revision="policy:ffffffffffff",
+            block_keys=[other],
+            start_token=activation_module.process_start_info(os.getpid())[0],
+        ),
+    )
+
+    classified = activation_module.classify_activation_records(config_path, disk)
+    assert classified[0]["state"] == "stale"
+    assert classified[0]["missing"] == 1
+    assert classified[0]["extra"] == 1
+
+
+def test_activation_exit_codes(activation_module):
+    assert activation_module.activation_exit_code([]) == 2
+    assert activation_module.activation_exit_code([{"state": "current"}]) == 0
+    assert activation_module.activation_exit_code(
+        [{"state": "current"}, {"state": "unverified"}]
+    ) == 2
+    assert activation_module.activation_exit_code(
+        [{"state": "unverified"}, {"state": "stale"}]
+    ) == 1
+
+
+# ---------------------------------------------------------------------------
+# Process facts and pruning
+# ---------------------------------------------------------------------------
+
+
+def test_process_start_info_for_this_process(activation_module):
+    token, started_at = activation_module.process_start_info(os.getpid())
+    assert token
+    assert started_at and started_at.endswith("Z")
+
+
+def test_process_profile_is_a_label_not_a_role(activation_module, monkeypatch):
+    monkeypatch.delenv("HERMES_PROFILE_NAME", raising=False)
+    monkeypatch.delenv("HERMES_PROFILE", raising=False)
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    assert activation_module.process_profile() == "default"
+
+    monkeypatch.setenv("HERMES_PROFILE", "work")
+    assert activation_module.process_profile() == "work"
+
+
+def test_process_profile_from_hermes_home(activation_module, monkeypatch, tmp_path):
+    """Without an env pin, the home path names the profile (never a role)."""
+    monkeypatch.delenv("HERMES_PROFILE_NAME", raising=False)
+    monkeypatch.delenv("HERMES_PROFILE", raising=False)
+    home = Path.home()
+
+    monkeypatch.setenv("HERMES_HOME", str(home / ".hermes"))
+    assert activation_module.process_profile() == "default"
+
+    monkeypatch.setenv("HERMES_HOME", str(home / ".hermes" / "profiles" / "work"))
+    assert activation_module.process_profile() == "work"
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "elsewhere"))
+    assert activation_module.process_profile() == "custom"
+
+
+def test_plugin_version_reads_manifest(activation_module):
+    assert re.fullmatch(r"\d+\.\d+\.\d+", activation_module.plugin_version())
+
+
+def test_prune_caps_directory_and_drops_old_dead_records(activation_module, tmp_path):
+    config_path = _config_dir(tmp_path)
+    directory = activation_module.activation_dir(config_path)
+    directory.mkdir()
+
+    dead_pid = _dead_pid()
+    old_record = directory / "999999.json"
+    old_record.write_text(json.dumps(_record(dead_pid)), encoding="utf-8")
+    os.utime(old_record, (0, 0))
+    for index in range(activation_module._MAX_RECORDS + 5):
+        entry = directory / f"8{index:06d}.json"
+        entry.write_text(json.dumps(_record(800000 + index)), encoding="utf-8")
+
+    identities = _identities(activation_module, block=[(r"\becho\b", "Echo")])
+    assert activation_module.write_activation_record(config_path, identities, "0.6.0")
+
+    remaining = list(directory.glob("*.json"))
+    assert len(remaining) <= activation_module._MAX_RECORDS
+    assert not old_record.exists()
