@@ -47,7 +47,8 @@ def logs_modules(monkeypatch, tmp_path):
     # Redirect every module-level path global to the tmp dir.
     monkeypatch.setattr(modules["logfile"], "_LOG_DIR", log_dir)
     monkeypatch.setattr(modules["logfile"], "_LOG_FILE", match_log)
-    monkeypatch.setattr(modules["logs"], "_DEFAULT_LOG_PATH", log_dir)
+    # The shared lazy resolver is what the reader defaults to.
+    monkeypatch.setattr(modules["logfile"], "get_log_directory", lambda: log_dir)
 
     return types.SimpleNamespace(
         logfile=modules["logfile"],
@@ -511,3 +512,400 @@ def test_follow_logs_exits_cleanly_on_interrupt(monkeypatch, tmp_path, capsys):
     logs.follow_logs(log_path=log_dir)
     captured = capsys.readouterr()
     assert "Following" in captured.out
+
+
+# ---------------------------------------------------------------------------
+# Source, format and lifecycle contracts (plan 026)
+# ---------------------------------------------------------------------------
+#
+# Every test uses inert log text in tmp dirs; nothing executes a command and
+# follow mode is driven by a finite monkeypatched sleep, never a real tail.
+
+
+def _append(path: Path, text: str) -> None:
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(text)
+
+
+def _drive_follow(monkeypatch, actions):
+    """Replace time.sleep so each poll is followed by one scripted action.
+
+    ``actions`` is a list of callables; after they are exhausted sleep raises
+    KeyboardInterrupt, which is follow's normal Ctrl-C exit.
+    """
+    remaining = list(actions)
+
+    def fake_sleep(_seconds):
+        if remaining:
+            remaining.pop(0)()
+            return
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("time.sleep", fake_sleep)
+
+
+# --- source isolation ------------------------------------------------------
+
+
+def test_log_source_contract_explicit_dir_ignores_other_match_log(logs_modules, tmp_path):
+    """An explicit log_path never merges another home's match records."""
+    other_dir = tmp_path / "other" / "logs"
+    other_dir.mkdir(parents=True)
+    other_match = other_dir / "custom-dangerous-patterns.log"
+    _write_match_line(other_match, "2026-06-22T09:00:00", command="other-cmd")
+    _write_match_line(logs_modules.match_log, "2026-06-22T10:00:00", command="global-cmd")
+
+    entries = logs_modules.logs.extract_logs(log_path=other_dir)
+
+    assert [e["level"] for e in entries] == ["MATCH"]
+    assert "other-cmd" in entries[0]["message"]
+    assert all("global-cmd" not in e["message"] for e in entries)
+
+
+def test_log_source_contract_default_reads_shared_match_log(logs_modules):
+    """The default path resolves through the shared log-directory helper."""
+    _write_match_line(logs_modules.match_log, "2026-06-22T10:00:00", command="default-cmd")
+
+    entries = logs_modules.logs.extract_logs()
+
+    assert len(entries) == 1
+    assert "default-cmd" in entries[0]["message"]
+
+
+def test_log_source_contract_read_match_entries_explicit_path(logs_modules, tmp_path):
+    """The match reader's optional path selects only that file."""
+    _write_match_line(logs_modules.match_log, "2026-06-22T10:00:00", command="global-cmd")
+    other_match = tmp_path / "elsewhere.log"
+    _write_match_line(other_match, "2026-06-22T11:00:00", command="elsewhere-cmd")
+
+    explicit = logs_modules.logfile.read_match_log_entries(path=other_match)
+
+    assert len(explicit) == 1
+    assert "elsewhere-cmd" in explicit[0]["message"]
+    assert explicit[0]["source"] == "elsewhere.log"
+
+
+def test_log_source_contract_two_homes_stay_separate(logs_modules, tmp_path):
+    """Standard-log entries follow the selected directory too."""
+    home_a = tmp_path / "a"
+    home_b = tmp_path / "b"
+    for home, message in ((home_a, "from-a"), (home_b, "from-b")):
+        home.mkdir()
+        (home / "agent.log").write_text(
+            _plugin_log_line("2026-06-22 10:00:00", "INFO", message) + "\n",
+            encoding="utf-8",
+        )
+
+    entries_a = logs_modules.logs.extract_logs(log_path=home_a)
+    entries_b = logs_modules.logs.extract_logs(log_path=home_b)
+
+    assert [e["message"] for e in entries_a] == ["from-a"]
+    assert [e["message"] for e in entries_b] == ["from-b"]
+
+
+# --- date parsing ----------------------------------------------------------
+
+
+def test_log_source_contract_fractional_timestamp_since(logs_modules):
+    """A millisecond suffix is parsed, not silently exempted from --since."""
+    (logs_modules.log_dir / "agent.log").write_text(
+        _plugin_log_line("2026-06-20 10:00:00,123", "INFO", "old") + "\n"
+        + _plugin_log_line("2026-06-22 10:00:00,456", "INFO", "new") + "\n",
+        encoding="utf-8",
+    )
+
+    entries = logs_modules.logs.extract_logs(
+        log_path=logs_modules.log_dir, since="2026-06-21"
+    )
+
+    assert [e["message"] for e in entries] == ["new"]
+
+
+def test_log_source_contract_invalid_timestamp_not_treated_as_recent(logs_modules):
+    """An unparseable timestamp is dropped by a date filter, never kept as new."""
+    (logs_modules.log_dir / "agent.log").write_text(
+        _plugin_log_line("2026-13-40 10:00:00", "INFO", "broken") + "\n"
+        + _plugin_log_line("2026-06-22 10:00:00", "INFO", "ok") + "\n",
+        encoding="utf-8",
+    )
+
+    entries = logs_modules.logs.extract_logs(
+        log_path=logs_modules.log_dir, since="2026-06-21"
+    )
+
+    assert [e["message"] for e in entries] == ["ok"]
+
+
+def test_log_source_contract_timezone_record_normalized(logs_modules):
+    """A timezone-bearing match record parses and compares on the local clock."""
+    _write_match_line(
+        logs_modules.match_log, "2026-06-22T09:00:00.123456+02:00", command="tz-cmd"
+    )
+
+    included = logs_modules.logfile.read_match_log_entries(
+        since_dt=datetime(2020, 1, 1)
+    )
+    excluded = logs_modules.logfile.read_match_log_entries(
+        since_dt=datetime(2030, 1, 1)
+    )
+
+    assert len(included) == 1
+    assert included[0]["timestamp"].endswith(",123")
+    assert excluded == []
+
+
+# --- limits ----------------------------------------------------------------
+
+
+def test_log_source_contract_limit_zero_returns_none(logs_modules):
+    """limit=0 means no entries, not the whole list."""
+    (logs_modules.log_dir / "agent.log").write_text(
+        _plugin_log_line("2026-06-22 10:00:00", "INFO", "one") + "\n",
+        encoding="utf-8",
+    )
+    _write_match_line(logs_modules.match_log, "2026-06-22T10:00:00")
+
+    assert logs_modules.logs.extract_logs(log_path=logs_modules.log_dir, limit=0) == []
+    assert logs_modules.logfile.read_match_log_entries(limit=0) == []
+
+
+@pytest.mark.parametrize("reader", ["extract", "match"])
+def test_log_source_contract_limit_negative_raises(logs_modules, reader):
+    """A negative limit is a caller error in both reader APIs."""
+    with pytest.raises(ValueError):
+        if reader == "extract":
+            logs_modules.logs.extract_logs(log_path=logs_modules.log_dir, limit=-1)
+        else:
+            logs_modules.logfile.read_match_log_entries(limit=-1)
+
+
+def test_log_source_contract_limit_one_returns_most_recent(logs_modules):
+    """limit=1 keeps exactly the most recent merged entry."""
+    (logs_modules.log_dir / "agent.log").write_text(
+        _plugin_log_line("2026-06-22 10:00:00", "INFO", "early") + "\n"
+        + _plugin_log_line("2026-06-22 12:00:00", "INFO", "late") + "\n",
+        encoding="utf-8",
+    )
+
+    entries = logs_modules.logs.extract_logs(log_path=logs_modules.log_dir, limit=1)
+
+    assert [e["message"] for e in entries] == ["late"]
+
+
+def test_log_source_contract_limit_above_cap_reads_all(logs_modules):
+    """A limit over the 10000 cap is capped, not rejected."""
+    (logs_modules.log_dir / "agent.log").write_text(
+        _plugin_log_line("2026-06-22 10:00:00", "INFO", "a") + "\n"
+        + _plugin_log_line("2026-06-22 10:01:00", "INFO", "b") + "\n",
+        encoding="utf-8",
+    )
+
+    entries = logs_modules.logs.extract_logs(log_path=logs_modules.log_dir, limit=10001)
+
+    assert len(entries) == 2
+
+
+# --- malformed records -----------------------------------------------------
+
+
+def test_log_source_contract_malformed_records_skipped(logs_modules):
+    """Bad JSONL roots, timestamps and nested types are skipped, never shown raw."""
+    good = json.dumps(
+        {
+            "timestamp": "2026-06-01T10:00:00",
+            "type": "block",
+            "command": "good",
+            "pattern": {"description": "d", "regex": "r"},
+        }
+    )
+    logs_modules.match_log.write_text(
+        "not json at all\n"
+        + json.dumps([1, 2, 3]) + "\n"
+        + json.dumps({"timestamp": "2026-06-01T10:00:00", "pattern": "not-a-map"}) + "\n"
+        + json.dumps({"timestamp": "2026-06-01T10:00:00", "type": 5}) + "\n"
+        + json.dumps({"timestamp": "not-a-date", "type": "block"}) + "\n"
+        + good + "\n",
+        encoding="utf-8",
+    )
+
+    entries = logs_modules.logfile.read_match_log_entries()
+
+    assert len(entries) == 1
+    assert "good" in entries[0]["message"]
+    assert "not-a-map" not in entries[0]["message"]
+
+
+# --- mixed sources ---------------------------------------------------------
+
+
+def test_log_source_contract_mixed_sources_sorted(logs_modules):
+    """Standard and match entries merge into one chronological sequence."""
+    (logs_modules.log_dir / "agent.log").write_text(
+        _plugin_log_line("2026-06-22 10:00:00", "INFO", "standard-early") + "\n"
+        + _plugin_log_line("2026-06-22 12:00:00", "INFO", "standard-late") + "\n",
+        encoding="utf-8",
+    )
+    _write_match_line(logs_modules.match_log, "2026-06-22T11:00:00", command="match-mid")
+
+    entries = logs_modules.logs.extract_logs(log_path=logs_modules.log_dir)
+
+    assert [e["level"] for e in entries] == ["INFO", "MATCH", "INFO"]
+    assert "match-mid" in entries[1]["message"]
+
+
+# --- follow ----------------------------------------------------------------
+
+
+def test_log_source_contract_follow_both_formats(logs_modules, monkeypatch, capsys):
+    """Follow prints standard and match entries, including a new match log."""
+    agent = logs_modules.log_dir / "agent.log"
+    agent.write_text("", encoding="utf-8")
+
+    def write_both():
+        _append(agent, _plugin_log_line("2026-06-22 10:00:00", "INFO", "std-msg") + "\n")
+        _write_match_line(logs_modules.match_log, "2026-06-22T11:00:00", command="match-msg")
+
+    _drive_follow(monkeypatch, [write_both])
+
+    logs_modules.logs.follow_logs(log_path=logs_modules.log_dir)
+
+    out = capsys.readouterr().out
+    assert "[Plugin] std-msg" in out
+    assert "[Match]" in out and "match-msg" in out
+
+
+def test_log_source_contract_follow_no_duplicates(logs_modules, monkeypatch, capsys):
+    """A line appended once is printed once, across several polls."""
+    agent = logs_modules.log_dir / "agent.log"
+    agent.write_text("", encoding="utf-8")
+    _drive_follow(
+        monkeypatch,
+        [
+            lambda: _append(agent, _plugin_log_line("2026-06-22 10:00:00", "INFO", "once") + "\n"),
+            lambda: None,
+            lambda: None,
+        ],
+    )
+
+    logs_modules.logs.follow_logs(log_path=logs_modules.log_dir)
+
+    assert capsys.readouterr().out.count("once") == 1
+
+
+def test_log_source_contract_follow_rotation_recreation(logs_modules, monkeypatch, capsys):
+    """A rotated-and-recreated file is read from the start under its new inode."""
+    agent = logs_modules.log_dir / "agent.log"
+    agent.write_text(
+        _plugin_log_line("2026-06-22 09:00:00", "INFO", "before-follow") + "\n",
+        encoding="utf-8",
+    )
+
+    def rotate():
+        agent.rename(logs_modules.log_dir / "agent.log.1")
+        agent.write_text(
+            _plugin_log_line("2026-06-22 10:00:00", "INFO", "after-rotation") + "\n",
+            encoding="utf-8",
+        )
+
+    _drive_follow(monkeypatch, [rotate])
+
+    logs_modules.logs.follow_logs(log_path=logs_modules.log_dir)
+
+    out = capsys.readouterr().out
+    assert "after-rotation" in out
+    assert "before-follow" not in out  # existing content starts at EOF
+
+
+def test_log_source_contract_follow_truncation_resets(logs_modules, monkeypatch, capsys):
+    """An in-place truncation resets the offset instead of stalling."""
+    agent = logs_modules.log_dir / "agent.log"
+    agent.write_text(
+        _plugin_log_line("2026-06-22 09:00:00", "INFO", "old-long-content") + "\n"
+        + _plugin_log_line("2026-06-22 09:01:00", "INFO", "old-more-content") + "\n",
+        encoding="utf-8",
+    )
+
+    def truncate():
+        agent.write_text(
+            _plugin_log_line("2026-06-22 10:00:00", "INFO", "short") + "\n",
+            encoding="utf-8",
+        )
+
+    _drive_follow(monkeypatch, [truncate])
+
+    logs_modules.logs.follow_logs(log_path=logs_modules.log_dir)
+
+    assert "short" in capsys.readouterr().out
+
+
+def test_log_source_contract_follow_partial_line_buffered(logs_modules, monkeypatch, capsys):
+    """A partial final line is held until its newline arrives."""
+    agent = logs_modules.log_dir / "agent.log"
+    agent.write_text("", encoding="utf-8")
+    full = _plugin_log_line("2026-06-22 10:00:00", "INFO", "complete-message")
+    half = len(full) // 2
+
+    _drive_follow(
+        monkeypatch,
+        [
+            lambda: _append(agent, full[:half]),
+            lambda: _append(agent, full[half:] + "\n"),
+        ],
+    )
+
+    logs_modules.logs.follow_logs(log_path=logs_modules.log_dir)
+
+    out = capsys.readouterr().out
+    assert out.count("complete-message") == 1
+    assert "complete-messag" not in out.replace("complete-message", "")
+
+
+def test_log_source_contract_follow_level_filter(logs_modules, monkeypatch, capsys):
+    """Follow applies the standard severity filter to standard records."""
+    agent = logs_modules.log_dir / "agent.log"
+    agent.write_text("", encoding="utf-8")
+
+    def write_levels():
+        _append(agent, _plugin_log_line("2026-06-22 10:00:00", "INFO", "info-msg") + "\n")
+        _append(agent, _plugin_log_line("2026-06-22 10:01:00", "ERROR", "error-msg") + "\n")
+
+    _drive_follow(monkeypatch, [write_levels])
+
+    logs_modules.logs.follow_logs(log_path=logs_modules.log_dir, level="ERROR")
+
+    out = capsys.readouterr().out
+    assert "error-msg" in out
+    assert "info-msg" not in out
+
+
+def test_log_source_contract_follow_since_filter(logs_modules, monkeypatch, capsys):
+    """Follow applies the date filter to both record formats."""
+    agent = logs_modules.log_dir / "agent.log"
+    agent.write_text("", encoding="utf-8")
+
+    def write_dates():
+        _append(agent, _plugin_log_line("2026-06-20 10:00:00", "INFO", "too-old") + "\n")
+        _append(agent, _plugin_log_line("2026-06-22 10:00:00", "INFO", "recent") + "\n")
+        _write_match_line(logs_modules.match_log, "2026-06-20T10:00:00", command="match-old")
+        _write_match_line(logs_modules.match_log, "2026-06-22T10:00:00", command="match-new")
+
+    _drive_follow(monkeypatch, [write_dates])
+
+    logs_modules.logs.follow_logs(log_path=logs_modules.log_dir, since="2026-06-21")
+
+    out = capsys.readouterr().out
+    assert "recent" in out and "match-new" in out
+    assert "too-old" not in out and "match-old" not in out
+
+
+def test_log_source_contract_follow_clean_interrupt(logs_modules, monkeypatch, capsys):
+    """Interrupt exits cleanly and prints nothing after it."""
+    agent = logs_modules.log_dir / "agent.log"
+    agent.write_text("", encoding="utf-8")
+
+    _drive_follow(monkeypatch, [])
+
+    logs_modules.logs.follow_logs(log_path=logs_modules.log_dir)
+
+    out = capsys.readouterr().out
+    assert "Following" in out

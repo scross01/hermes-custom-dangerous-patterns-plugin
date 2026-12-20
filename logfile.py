@@ -31,8 +31,22 @@ def _hermes_home() -> Path:
         return Path.home() / ".hermes"
 
 
-_LOG_DIR = _hermes_home() / "logs"
-_LOG_FILE = _LOG_DIR / "custom-dangerous-patterns.log"
+def get_log_directory() -> Path:
+    """Resolve the Hermes log directory on demand.
+
+    Shared by the match-log writer and the default reader so the two cannot
+    drift: ``hermes_constants.get_hermes_home()`` when importable, otherwise
+    ``Path.home() / '.hermes'``, with ``logs`` appended. Resolution happens per
+    call and is never cached.
+    """
+    return _hermes_home() / "logs"
+
+
+_MATCH_LOG_FILENAME = "custom-dangerous-patterns.log"
+_MAX_LOG_ENTRIES = 10000
+
+_LOG_DIR = get_log_directory()
+_LOG_FILE = _LOG_DIR / _MATCH_LOG_FILENAME
 _MAX_LOG_BYTES = 10 * 1024 * 1024  # 10 MB
 
 
@@ -69,73 +83,142 @@ def _rotate() -> None:
 # ---------------------------------------------------------------------------
 
 
+def _parse_iso_timestamp(raw: Any) -> datetime | None:
+    """Parse an ISO-8601 match-log timestamp, normalized to local naive time.
+
+    Naive values keep the writer's local-time convention; timezone-bearing
+    values (external records) are converted to local time before the tzinfo is
+    dropped, so every comparison uses one consistent clock.
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except (ValueError, TypeError):
+        return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone().replace(tzinfo=None)
+    return parsed
+
+
+def parse_match_log_line(
+    line: str,
+    source: str = "",
+) -> dict[str, Any] | None:
+    """Parse one JSONL match-log line into a display entry, or None.
+
+    Shared by the batch reader and follow mode so both apply the same schema
+    validation. Malformed records -- a non-mapping root, an unparseable
+    timestamp, or a nested field of the wrong type -- are skipped, and a raw
+    record is never displayed.
+
+    The returned entry carries a private ``_dt`` key with the parsed datetime;
+    callers that filter by date pop it, and it never reaches the public API.
+    """
+    line = line.strip()
+    if not line:
+        return None
+    try:
+        data = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    parsed_dt = _parse_iso_timestamp(data.get("timestamp"))
+    if parsed_dt is None:
+        return None
+
+    pattern = data.get("pattern", {})
+    if pattern is None:
+        pattern = {}
+    if not isinstance(pattern, dict):
+        return None
+    description = pattern.get("description", "")
+    regex = pattern.get("regex", "")
+    if not isinstance(description, str) or not isinstance(regex, str):
+        return None
+
+    match_type = data.get("type", "unknown")
+    command = data.get("command", "")
+    if not isinstance(match_type, str) or not isinstance(command, str):
+        return None
+    selection = data.get("user_selection")
+    if selection is not None and not isinstance(selection, str):
+        return None
+    deferred = data.get("deferred", False)
+    if not isinstance(deferred, bool):
+        return None
+
+    ts_str = (
+        parsed_dt.strftime("%Y-%m-%d %H:%M:%S")
+        + f",{parsed_dt.microsecond // 1000:03d}"
+    )
+    parts = [f"[{match_type.upper()}] {command}"]
+    parts.append(f"matched '{description}' ({regex})")
+    if selection:
+        parts.append(f"→ user selection: {selection}")
+    if deferred:
+        parts.append("→ deferred to Hermes built-in gate")
+
+    return {
+        "timestamp": ts_str,
+        "level": "MATCH",
+        "source": source,
+        "message": " ".join(parts),
+        "_dt": parsed_dt,
+    }
+
+
 def read_match_log_entries(
     limit: int = 100,
     since_dt: datetime | None = None,
+    path: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Read and parse entries from the match log file.
+    """Read and parse entries from a match log file.
 
     Returns entries in chronological order (earliest first) with
-    ``timestamp``, ``level``, and ``message`` keys, compatible with
+    ``timestamp``, ``level``, ``message`` and ``source`` keys, compatible with
     the format used by :func:`logs.extract_logs`.
 
     Args:
-        limit: Maximum number of entries to return (most recent).
-        since_dt: If provided, only entries after this datetime.
+        limit: Maximum number of entries to return (most recent). Zero
+            returns none; a negative value raises ValueError; values above
+            10000 are capped.
+        since_dt: If provided, only entries at or after this datetime.
+        path: Match log to read. Defaults to the module's match log; an
+            explicit path selects only that file and never merges this
+            directory's records.
 
     Returns:
         List of dicts with ``timestamp``, ``level``, ``message`` keys.
         Empty list if the file doesn't exist or is unreadable.
+
+    Raises:
+        ValueError: If *limit* is negative.
     """
-    if not _LOG_FILE.is_file():
+    if limit < 0:
+        raise ValueError("limit must be zero or greater")
+    if limit == 0:
+        return []
+    limit = min(limit, _MAX_LOG_ENTRIES)
+
+    log_file = _LOG_FILE if path is None else Path(path)
+    if not log_file.is_file():
         return []
 
     entries: list[dict[str, Any]] = []
 
     try:
-        with open(_LOG_FILE, encoding="utf-8") as f:
+        with open(log_file, encoding="utf-8", errors="replace") as f:
             for line in f:
-                line = line.strip()
-                if not line:
+                entry = parse_match_log_line(line, source=log_file.name)
+                if entry is None:
                     continue
-
-                try:
-                    data = json.loads(line)
-                except json.JSONDecodeError:
+                entry_dt = entry.pop("_dt")
+                if since_dt is not None and entry_dt < since_dt:
                     continue
-
-                # Parse timestamp (ISO-8601) -> YYYY-MM-DD HH:MM:SS
-                raw_ts = data.get("timestamp", "")
-                try:
-                    dt = datetime.fromisoformat(raw_ts)
-                    ts_str = dt.strftime("%Y-%m-%d %H:%M:%S") + f",{dt.microsecond // 1000:03d}"
-                except (ValueError, TypeError):
-                    continue
-
-                # Filter by date
-                if since_dt is not None and dt.replace(tzinfo=None) < since_dt:
-                    continue
-
-                # Build a human-readable message
-                match_type = data.get("type", "unknown")
-                cmd = data.get("command", "")
-                pattern_desc = data.get("pattern", {}).get("description", "")
-                pattern_regex = data.get("pattern", {}).get("regex", "")
-                user_selection = data.get("user_selection")
-
-                parts = [f"[{match_type.upper()}] {cmd}"]
-                parts.append(f"matched '{pattern_desc}' ({pattern_regex})")
-                if user_selection:
-                    parts.append(f"→ user selection: {user_selection}")
-                if data.get("deferred"):
-                    parts.append("→ deferred to Hermes built-in gate")
-
-                entries.append({
-                    "timestamp": ts_str,
-                    "level": "MATCH",
-                    "source": _LOG_FILE.name,
-                    "message": " ".join(parts),
-                })
+                entries.append(entry)
     except OSError:
         return []
 
