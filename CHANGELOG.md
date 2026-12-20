@@ -1,6 +1,6 @@
 # Change Log
 
-## Unreleased
+## 0.6.0
 
 **Breaking.** The config directory is now the only supported configuration
 model. A legacy `~/.hermes/custom-dangerous-patterns.yaml` (or a YAML-shaped
@@ -9,12 +9,79 @@ inside the directory; the original is kept as a `.migrated` backup. Single-file
 writes and combined mode are removed. Duplicate entries with the same pattern
 identity collapse under directory deduplication. If migration cannot complete,
 the legacy file remains readable as a fallback and CLI writes go to
-`99-custom.yaml` without modifying it.
+`99-custom.yaml` without modifying it. The first startup after upgrading may
+log one expected integrity warning while the new baseline is recorded.
 
 - Configuration writes are atomic, preserve comments and unknown metadata in
   `99-custom.yaml`, and report persistence failures instead of claiming success.
+- Write commands refuse to save when any config source changed since it was
+  read (another process, or your own editor), reporting a reload-and-retry
+  error instead of overwriting the newer state. A small race remains between
+  the final comparison and the atomic replacement. Writes are also refused when
+  a source cannot be inspected completely, so rejected content is never erased.
 - `remove` no longer rewrites source files: it writes a disabled delta, and a
-  failed write returns an error instead of a false success.
+  failed write returns an error instead of a false success. An ambiguous
+  description match or a protected entry is refused rather than deleted.
+- `init` bootstraps the resolved config destination instead of always creating
+  `~/.hermes/custom-dangerous-patterns/`. It refuses a destination that is a
+  file, symlink, or missing YAML-suffixed path (even with `--force`), refuses
+  while an un-migrated legacy file sits beside the directory, and reports write
+  failures instead of success.
+- Malformed config sections or entries no longer abort loading: they are
+  skipped with diagnostics while valid entries still load. `validate` reports
+  every rejected entry and unreadable source as an error (exit 1), keeps
+  warnings advisory, and uses exit 2 for a missing path.
+- An entry the regex compiler rejects (syntax, oversized repetition, or deep
+  nesting) is contained to that entry; it can no longer abort plugin
+  registration or discard valid neighbours.
+- Rule identity is the effective regex: a glob-only entry and its regenerated
+  pattern now deduplicate and override consistently, a CLI override replaces
+  the source entry it shadows, and glob-only entries in `99-custom.yaml` gain
+  their generated `pattern` on the next rewrite.
+- `99-custom.yaml` is always read last rather than relying on filename sort,
+  and an unchanged rule is no longer frozen into it as an unnecessary
+  override on save.
+- `list` indices are global and stay stable under filters, matching the
+  numbers accepted by `remove`, `enable` and `disable`. `add` reports the
+  entry's effective index after reload, or says it was shadowed or needs
+  review.
+- Group toggles change only entries whose state actually changes; dry runs
+  predict exactly the real change set, and a mixed group no longer aborts or
+  silently skips members already in the requested state.
+- Protected-pattern tracking uses section-aware, content-based keys, so
+  reordering no longer raises false alarms and equal entries in different
+  sections cannot collide. Legacy integrity metadata is evaluated once and
+  migrated on the next complete load.
+- Corrupt or partial integrity metadata can no longer interrupt config
+  loading. An incomplete read keeps the previous baseline and warns that
+  protected state is unverifiable instead of reporting a false removal.
+- `test` previews the rule the runtime actually selects (same matcher and
+  message builder), lists all matching rules in the Checks row, and preserves
+  literal brackets in commands, descriptions, regexes and paths.
+- CLI output from `list`, `info`, `validate`, `add`, `init`,
+  `enable`/`disable`, `remove` and the `logs` footer is carried as structured
+  text instead of being re-parsed as markup, so bracketed values such as
+  `[prod]` render intact.
+- `logs` reads the match log from the same resolved directory it inspects,
+  parses millisecond timestamps, rejects a negative limit while honoring zero
+  and the 10000 cap, skips malformed match records, and validates `--since`.
+  It also reports a missing log directory cleanly. `--follow` streams every
+  current log plus the match log, survives rotation and truncation without
+  duplicating lines, and honors `--level`/`--since` (`--limit` stays
+  batch-only).
+- Command normalization falls back to the local ANSI stripper when Hermes's
+  optional helper is missing, raises, or returns a non-string, so a broken
+  helper cannot block every terminal call.
+- Two-token globs ending in a standalone `*`/`**` now require a word boundary
+  after the command prefix, so `az **` no longer matches `azureedge`. Affected
+  rules get a new approval key and may prompt once more after upgrading.
+- Repaired bundled example rules that missed their advertised operations
+  (OpenTofu command name, `gh api` method/field option spellings, and
+  redirection-based `.git` truncation).
+- CLI presentation fixes: `NO_COLOR` and dumb terminals disable styling,
+  dividers fit the terminal width, `info` columns align, dry-run toggle output
+  shows the status glyph and group, and grammar, type labels and config-path
+  displays are consistent.
 
 ## 0.5.2
 
