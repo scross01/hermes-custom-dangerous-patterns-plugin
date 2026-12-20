@@ -25,6 +25,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from rich.text import Text
 
+    from .config import ConfigRevision
+
 # ---------------------------------------------------------------------------
 # Command handlers — each returns (output: str, exit_code: int)
 # ---------------------------------------------------------------------------
@@ -454,6 +456,10 @@ def cmd_init(
     YAML-file-shaped). A resolved file destination is refused without
     writing anything; it is never redirected to a sibling directory.
 
+    Init is an explicit overwrite operation, not a merge: it is not guarded by
+    the stale-revision check that protects incremental mutations, and
+    ``--force`` recreates the managed starter/example files by design.
+
     Args:
         with_examples: Copy all bundled example files into the config.
         force: Recreate managed starter/example files in an existing directory.
@@ -692,7 +698,7 @@ def _toggle_patterns(
     When no target, group, or type is specified, launches interactive
     selection automatically.
     """
-    from .config import load_config, resolve_config_path, save_config
+    from .config import load_config_for_write, resolve_config_path, save_config
 
     config_path = resolve_config_path()
     if not config_path.exists():
@@ -702,7 +708,7 @@ def _toggle_patterns(
             1,
         )
 
-    config = load_config(force=True, integrity_check=False)
+    config, revision = load_config_for_write()
     action = "enabled" if enable else "disabled"
     new_state = True if enable else False
 
@@ -718,7 +724,7 @@ def _toggle_patterns(
 
     # With no target/group/type, go interactive by default
     if target is None and group is None and pattern_type is None:
-        return _toggle_interactive(config, config_path, all_entries, enable, dry_run)
+        return _toggle_interactive(config, config_path, all_entries, enable, dry_run, revision)
 
     # Find matching patterns
     matched: list[dict[str, Any]] = []
@@ -760,7 +766,7 @@ def _toggle_patterns(
         if not matched:
             return (f"[warning]⚠[/warning] No patterns matched '[bold]{target}[/bold]'.\n", 1)
     else:
-        return _toggle_interactive(config, config_path, all_entries, enable, dry_run)
+        return _toggle_interactive(config, config_path, all_entries, enable, dry_run, revision)
 
     # Partition once: the same change set drives protection, preview and
     # application, so a dry run can never predict changes the real command
@@ -816,7 +822,7 @@ def _toggle_patterns(
 
     _cleanup_sections(all_entries)
     try:
-        save_config(config, config_path)
+        save_config(config, config_path, expected_revision=revision)
     except OSError as exc:
         return (
             f"[error]✗[/error] Failed to save configuration: {exc}\n",
@@ -838,6 +844,7 @@ def _toggle_interactive(
     all_entries: list[dict[str, Any]],
     enable: bool,
     dry_run: bool,
+    revision: ConfigRevision,
 ) -> tuple[str, int]:
     """Interactive enable/disable with numbered selection."""
     from rich.text import Text
@@ -970,7 +977,7 @@ def _toggle_interactive(
 
     _cleanup_sections(all_entries)
     try:
-        save_config(config, config_path)
+        save_config(config, config_path, expected_revision=revision)
     except OSError as exc:
         return (
             f"[error]✗[/error] Failed to save configuration: {exc}\n",
@@ -1353,7 +1360,7 @@ def cmd_add(
     config. Retired entries still load so ``list``/``remove``/``enable`` can
     report and delete them.
     """
-    from .config import load_config, resolve_config_path
+    from .config import load_config_for_write, resolve_config_path
     from .patterns import EXPECTED_REGEX_ERRORS, glob_to_regex
 
     config_path = resolve_config_path()
@@ -1377,11 +1384,11 @@ def cmd_add(
                 1,
             )
 
-    config = load_config(force=True, integrity_check=False)
+    config, revision = load_config_for_write()
 
     # Go interactive when no type, pattern/glob, or description provided
     if not pattern_type and not pattern and not description and not glob_str and not target_file:
-        return _add_interactive(config, config_path, dry_run, target_file)
+        return _add_interactive(config, config_path, dry_run, target_file, revision)
 
     # Handle --glob (mutually exclusive with --pattern)
     if glob_str and pattern:
@@ -1432,6 +1439,7 @@ def cmd_add(
         dry_run,
         glob_str if glob_str else None,
         target_file,
+        revision,
     )
 
 
@@ -1440,6 +1448,7 @@ def _add_interactive(
     config_path: Path,
     dry_run: bool,
     target_file: str | None = None,
+    revision: ConfigRevision | None = None,
 ) -> tuple[str, int]:
     """Guided interactive pattern entry with glob-to-regex support.
 
@@ -1628,6 +1637,7 @@ def _add_interactive(
         dry_run,
         glob_str if glob_str else None,
         target_file,
+        revision,
     )
 
 
@@ -1742,6 +1752,7 @@ def _add_noninteractive(
     dry_run: bool,
     glob_str: str | None = None,
     target_file: str | None = None,
+    revision: ConfigRevision | None = None,
 ) -> tuple[str, int]:
     """Add a pattern via CLI flags."""
     from .config import append_to_yaml_file, save_config
@@ -1810,7 +1821,9 @@ def _add_noninteractive(
         prior_entries = list(config.get(section_key) or [])
         clean_entry = _clean_for_serialization([entry])[0]
         try:
-            append_to_yaml_file(clean_entry, target_path, section_key)
+            append_to_yaml_file(
+                clean_entry, target_path, section_key, expected_revision=revision
+            )
         except OSError as exc:
             return (
                 f"[error]✗[/error] Failed to write [path]{target_path}[/path]: {exc}\n",
@@ -1821,7 +1834,7 @@ def _add_noninteractive(
         prior_entries = list(config.get(section_key) or [])
         config.setdefault(section_key, []).append(entry)
         try:
-            save_config(config, config_path)
+            save_config(config, config_path, expected_revision=revision)
         except OSError as exc:
             return (
                 f"[error]✗[/error] Failed to save configuration: {exc}\n",
@@ -1866,7 +1879,7 @@ def cmd_remove(
     With no target, launches interactive selection automatically.
     With --force, bypasses the confirmation prompt in non-interactive mode.
     """
-    from .config import load_config, resolve_config_path
+    from .config import load_config_for_write, resolve_config_path
 
     config_path = resolve_config_path()
     if not config_path.exists():
@@ -1876,7 +1889,7 @@ def cmd_remove(
             1,
         )
 
-    config = load_config(force=True, integrity_check=False)
+    config, revision = load_config_for_write()
 
     # Build flat index (add _section to originals for mutation tracking)
     all_entries: list[dict[str, Any]] = []
@@ -1889,9 +1902,11 @@ def cmd_remove(
 
     # Go interactive when no target specified
     if target is None:
-        return _remove_interactive(config, config_path, all_entries, dry_run)
+        return _remove_interactive(config, config_path, all_entries, dry_run, revision)
 
-    return _remove_by_target(config, config_path, all_entries, target, pattern_type, dry_run, force)
+    return _remove_by_target(
+        config, config_path, all_entries, target, pattern_type, dry_run, force, revision
+    )
 
 
 def _remove_interactive(
@@ -1899,6 +1914,7 @@ def _remove_interactive(
     config_path: Path,
     all_entries: list[dict[str, Any]],
     dry_run: bool,
+    revision: ConfigRevision,
 ) -> tuple[str, int]:
     """Interactive pattern removal with numbered selection."""
     from rich.text import Text
@@ -2002,7 +2018,7 @@ def _remove_interactive(
         section = config.get(entry["_section"], [])
         section.pop(section.index(entry))
         _cleanup_sections(all_entries)
-        save_config(config, config_path)
+        save_config(config, config_path, expected_revision=revision)
     except OSError as exc:
         return (f"[error]✗[/error] Failed to remove pattern: {exc}\n", 1)
 
@@ -2022,6 +2038,7 @@ def _remove_by_target(
     pattern_type: str | None,
     dry_run: bool,
     force: bool = False,
+    revision: ConfigRevision | None = None,
 ) -> tuple[str, int]:
     """Non-interactive pattern removal by index or description match.
 
@@ -2120,7 +2137,7 @@ def _remove_by_target(
         section = config.get(entry["_section"], [])
         section.pop(section.index(entry))
         _cleanup_sections(all_entries)
-        save_config(config, config_path)
+        save_config(config, config_path, expected_revision=revision)
     except OSError as exc:
         return (f"[error]✗[/error] Failed to remove pattern: {exc}\n", 1)
 

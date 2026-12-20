@@ -4168,3 +4168,308 @@ def test_legacy_migration_integrity_warns_once_then_quiet(
     with caplog.at_level("WARNING"):
         config.load_config(force=True)
     assert not any("CONFIG CHANGED" in record.message for record in caplog.records)
+
+
+# ---------------------------------------------------------------------------
+# Stale configuration snapshots (plan 056)
+# ---------------------------------------------------------------------------
+#
+# A CLI mutation loads the policy, may wait on a prompt, then writes. These
+# tests pin the revision contract: the writer refuses when any source changed
+# after the load, and a source rewritten with identical bytes is not a change.
+
+
+def _revision_source_dir(tmp_path: Path) -> Path:
+    """A config directory with one readable source for revision tests."""
+    directory = tmp_path / "custom-dangerous-patterns"
+    directory.mkdir()
+    (directory / "00-base.yaml").write_text(
+        "patterns:\n"
+        "  - pattern: '\\becho\\b'\n"
+        "    description: echo\n",
+        encoding="utf-8",
+    )
+    return directory
+
+
+def _add_gcloud(policy: dict) -> dict:
+    """The mutation a stale CLI command submits: one new entry."""
+    policy["patterns"].append(
+        _validated_entry({"pattern": r"\bgcloud\b", "description": "gcp"})
+    )
+    return policy
+
+
+def test_stale_snapshot_unchanged_sources_allow_write(tmp_path):
+    from config import _load_single_yaml, load_config_for_write, save_config
+
+    directory = _revision_source_dir(tmp_path)
+    policy, revision = load_config_for_write(directory)
+    _add_gcloud(policy)
+
+    save_config(policy, directory, expected_revision=revision)
+
+    saved = _load_single_yaml(directory / "99-custom.yaml")
+    assert [e["description"] for e in saved["patterns"]] == ["gcp"]
+
+
+@pytest.mark.parametrize(
+    "kind", ["content-change", "source-addition", "source-deletion", "source-rename"]
+)
+def test_stale_snapshot_source_change_rejects(tmp_path, kind):
+    from config import load_config_for_write, save_config
+
+    directory = _revision_source_dir(tmp_path)
+    policy, revision = load_config_for_write(directory)
+    _add_gcloud(policy)
+
+    source = directory / "00-base.yaml"
+    if kind == "content-change":
+        source.write_text(
+            "patterns:\n  - pattern: '\\bfirewall\\b'\n    description: firewall\n",
+            encoding="utf-8",
+        )
+    elif kind == "source-addition":
+        (directory / "50-new.yaml").write_text("patterns: []\n", encoding="utf-8")
+    elif kind == "source-deletion":
+        source.unlink()
+    else:
+        source.rename(directory / "00-renamed.yaml")
+
+    with pytest.raises(OSError, match="reload and retry"):
+        save_config(policy, directory, expected_revision=revision)
+
+    assert not (directory / "99-custom.yaml").exists()
+
+
+def test_stale_snapshot_identical_bytes_allow_write(tmp_path):
+    from config import load_config_for_write, save_config
+
+    directory = _revision_source_dir(tmp_path)
+    policy, revision = load_config_for_write(directory)
+    _add_gcloud(policy)
+
+    source = directory / "00-base.yaml"
+    data = source.read_bytes()
+    source.write_bytes(data)  # rewritten, same content
+
+    save_config(policy, directory, expected_revision=revision)
+    assert (directory / "99-custom.yaml").is_file()
+
+
+def test_stale_snapshot_created_cli_overlay_rejects(tmp_path):
+    from config import load_config_for_write, save_config
+
+    directory = _revision_source_dir(tmp_path)
+    policy, revision = load_config_for_write(directory)
+    _add_gcloud(policy)
+
+    overlay = directory / "99-custom.yaml"
+    overlay.write_text("patterns: []\n", encoding="utf-8")
+    before = overlay.read_bytes()
+
+    with pytest.raises(OSError, match="reload and retry"):
+        save_config(policy, directory, expected_revision=revision)
+
+    assert overlay.read_bytes() == before
+
+
+def test_stale_snapshot_empty_directory_then_source_created_rejects(tmp_path):
+    from config import load_config_for_write, save_config
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    directory.mkdir()
+    policy, revision = load_config_for_write(directory)
+    _add_gcloud(policy)
+
+    (directory / "00-base.yaml").write_text("patterns: []\n", encoding="utf-8")
+
+    with pytest.raises(OSError, match="reload and retry"):
+        save_config(policy, directory, expected_revision=revision)
+
+    assert not (directory / "99-custom.yaml").exists()
+
+
+def test_stale_snapshot_combined_sibling_change_rejects(tmp_path):
+    from config import load_config_for_write, save_config
+
+    directory = _revision_source_dir(tmp_path)
+    sibling = tmp_path / "custom-dangerous-patterns.yaml"
+    sibling.write_text("patterns: []\n", encoding="utf-8")
+
+    policy, revision = load_config_for_write(directory)
+    _add_gcloud(policy)
+
+    sibling.write_text("patterns: []\n# edited while a prompt was open\n", encoding="utf-8")
+
+    with pytest.raises(OSError, match="reload and retry"):
+        save_config(policy, directory, expected_revision=revision)
+
+    assert not (directory / "99-custom.yaml").exists()
+
+
+def test_stale_snapshot_append_target_created_rejects(tmp_path):
+    from config import append_to_yaml_file, load_config_for_write
+
+    directory = _revision_source_dir(tmp_path)
+    _policy, revision = load_config_for_write(directory)
+
+    target = directory / "50-target.yaml"
+    target.write_text(
+        "patterns:\n  - pattern: '\\bkeep\\b'\n    description: keep\n",
+        encoding="utf-8",
+    )
+    before = target.read_bytes()
+
+    with pytest.raises(OSError, match="reload and retry"):
+        append_to_yaml_file(
+            {"pattern": r"\bnew\b", "description": "new"},
+            target,
+            expected_revision=revision,
+        )
+
+    assert target.read_bytes() == before
+
+
+def test_stale_snapshot_append_rejects_changed_source(tmp_path):
+    from config import append_to_yaml_file, load_config_for_write
+
+    directory = _revision_source_dir(tmp_path)
+    _policy, revision = load_config_for_write(directory)
+    target = directory / "50-target.yaml"
+
+    (directory / "00-base.yaml").write_text("patterns: []\n", encoding="utf-8")
+
+    with pytest.raises(OSError, match="reload and retry"):
+        append_to_yaml_file(
+            {"pattern": r"\bnew\b", "description": "new"},
+            target,
+            expected_revision=revision,
+        )
+
+    assert not target.exists()
+
+
+def test_stale_snapshot_unreadable_source_rejects(tmp_path):
+    import os
+
+    from config import append_to_yaml_file, load_config_for_write
+
+    directory = _revision_source_dir(tmp_path)
+    _policy, revision = load_config_for_write(directory)
+
+    source = directory / "00-base.yaml"
+    source.chmod(0)
+    try:
+        if os.access(source, os.R_OK):
+            pytest.skip("permissions are not enforced in this environment")
+        with pytest.raises(OSError, match="reload and retry"):
+            append_to_yaml_file(
+                {"pattern": r"\bnew\b", "description": "new"},
+                directory / "50-target.yaml",
+                expected_revision=revision,
+            )
+    finally:
+        source.chmod(0o600)
+
+    assert not (directory / "50-target.yaml").exists()
+
+
+def test_stale_snapshot_remove_helper_rejects_changed_source(tmp_path):
+    from config import load_config_for_write, remove_entry_from_file
+
+    directory = _revision_source_dir(tmp_path)
+    policy, revision = load_config_for_write(directory)
+    entry = dict(policy["patterns"][0])
+
+    source = directory / "00-base.yaml"
+    changed = (
+        "patterns:\n"
+        "  - pattern: '\\becho\\b'\n"
+        "    description: echo\n"
+        "  - pattern: '\\bfirewall\\b'\n"
+        "    description: firewall\n"
+    )
+    source.write_text(changed, encoding="utf-8")
+
+    with pytest.raises(OSError, match="reload and retry"):
+        remove_entry_from_file(entry, directory, expected_revision=revision)
+
+    assert source.read_text(encoding="utf-8") == changed
+
+
+def test_stale_snapshot_conflict_makes_no_write(tmp_path, monkeypatch):
+    import config
+    from config import load_config_for_write
+
+    directory = _revision_source_dir(tmp_path)
+    policy, revision = load_config_for_write(directory)
+    _add_gcloud(policy)
+    (directory / "00-base.yaml").write_text("patterns: []\n", encoding="utf-8")
+
+    writes = []
+    monkeypatch.setattr(config, "_atomic_write_text", lambda *a, **k: writes.append(a))
+
+    with pytest.raises(OSError, match="reload and retry"):
+        config.save_config(policy, directory, expected_revision=revision)
+
+    assert writes == []
+
+
+def test_stale_snapshot_success_preserves_comments_and_flags(tmp_path):
+    from config import load_config_for_write, save_config
+
+    directory = _revision_source_dir(tmp_path)
+    overlay = directory / "99-custom.yaml"
+    overlay.write_text(
+        "# keep this comment\n"
+        "patterns:\n"
+        "  - pattern: '\\bmanual\\b'\n"
+        "    description: manual\n"
+        "    enabled: false\n",
+        encoding="utf-8",
+    )
+
+    policy, revision = load_config_for_write(directory)
+    _add_gcloud(policy)
+
+    save_config(policy, directory, expected_revision=revision)
+
+    text = overlay.read_text(encoding="utf-8")
+    assert "# keep this comment" in text
+    assert "enabled: false" in text
+    assert "gcp" in text
+
+
+def test_stale_snapshot_revision_stays_out_of_cache_and_yaml(tmp_path, monkeypatch):
+    import config
+
+    directory = _revision_source_dir(tmp_path)
+    cached = {"patterns": [], "allow_patterns": [], "deny_patterns": []}
+    monkeypatch.setattr(config, "_config_cache", cached)
+
+    policy, revision = config.load_config_for_write(directory)
+    _add_gcloud(policy)
+    config.save_config(policy, directory, expected_revision=revision)
+
+    assert config._config_cache is cached
+    assert isinstance(revision, tuple)
+    assert "revision" not in (directory / "99-custom.yaml").read_text(encoding="utf-8")
+
+
+def test_stale_snapshot_crlf_source_is_not_a_false_conflict(tmp_path):
+    """Newline translation must not make an unchanged CRLF source look edited."""
+    from config import load_config_for_write, save_config
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    directory.mkdir()
+    (directory / "00-base.yaml").write_bytes(
+        b"patterns:\r\n  - pattern: '\\becho\\b'\r\n    description: echo\r\n"
+    )
+
+    policy, revision = load_config_for_write(directory)
+    _add_gcloud(policy)
+
+    save_config(policy, directory, expected_revision=revision)
+
+    assert (directory / "99-custom.yaml").is_file()
