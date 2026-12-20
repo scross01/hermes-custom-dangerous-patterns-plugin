@@ -672,8 +672,8 @@ def test_dependency_contract_pyproject_matches_plugin_manifest():
 
     Hermes enforces plugin.yaml's python_dependencies at install time; a
     looser pyproject range lets a dev environment resolve versions the
-    deployed plugin can never run with (Rich 15 was installed exactly that
-    way and masked the mismatch).
+    deployed plugin can never run with, and a tighter upper bound than
+    Hermes's own pin makes the plugin unadmittable.
     """
     import tomllib
 

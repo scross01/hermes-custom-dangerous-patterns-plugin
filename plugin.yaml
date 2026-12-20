@@ -20,4 +20,4 @@ author: Stephen Cross
 license: MIT
 python_dependencies:
   - "ruamel.yaml>=0.18,<0.20"
-  - "rich>=13.0.0,<14"
+  - "rich>=13.0.0,<16"
