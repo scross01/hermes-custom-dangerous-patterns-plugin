@@ -46,6 +46,11 @@ _migration_result: Path | None = None
 
 _KNOWN_SECTIONS = ("patterns", "allow_patterns", "deny_patterns")
 
+# One configuration revision: ordered ``(source, digest)`` pairs captured from
+# the exact reads that produced a loaded config. ``None`` means the source
+# could not be read. Kept out of the serialized policy and the runtime cache.
+ConfigRevision = tuple[tuple[Path, str | None], ...]
+
 
 # ---------------------------------------------------------------------------
 # Inspection report
@@ -78,13 +83,15 @@ class ConfigInspection:
     ``config`` is the validated three-section policy (valid survivors only),
     ``raw`` the merged raw mapping kept for compatibility, ``diagnostics``
     every rejected source or entry, and ``complete`` is False whenever a
-    source could not be read or a schema error was reported.
+    source could not be read or a schema error was reported. ``revision``
+    records the ordered sources and their content digests exactly as read.
     """
 
     config: dict[str, Any]
     raw: dict[str, Any] | None
     diagnostics: list[ConfigDiagnostic]
     complete: bool
+    revision: ConfigRevision = ()
 
 
 # ---------------------------------------------------------------------------
@@ -415,11 +422,17 @@ def _diagnostics_complete(diagnostics: list[ConfigDiagnostic]) -> bool:
     return not any(d.severity == "error" for d in diagnostics)
 
 
-def _read_yaml_source(path: Path) -> tuple[dict[str, Any] | None, list[ConfigDiagnostic]]:
+def _read_yaml_source(
+    path: Path,
+    revision: list[tuple[Path, str | None]] | None = None,
+) -> tuple[dict[str, Any] | None, list[ConfigDiagnostic]]:
     """Read one YAML file, returning its mapping (or None) plus diagnostics.
 
     This is the internal reader used by :func:`inspect_config`; it never
-    recurses back through :func:`_load_single_yaml`.
+    recurses back through :func:`_load_single_yaml`. When *revision* is given,
+    the content digest of this exact read is appended to it (``None`` when the
+    source could not be read), so a caller can later prove the file did not
+    change between parsing and writing.
     """
     diagnostics: list[ConfigDiagnostic] = []
 
@@ -434,6 +447,8 @@ def _read_yaml_source(path: Path) -> tuple[dict[str, Any] | None, list[ConfigDia
             "source-missing",
             "configuration source not found",
         )
+        if revision is not None:
+            revision.append((path, None))
         return None, diagnostics
 
     try:
@@ -455,7 +470,8 @@ def _read_yaml_source(path: Path) -> tuple[dict[str, Any] | None, list[ConfigDia
         return None, diagnostics
 
     try:
-        text = path.read_text(encoding="utf-8")
+        data = path.read_bytes()
+        text = data.decode("utf-8")
     except (OSError, UnicodeError) as exc:
         logger.warning(
             "custom-dangerous-patterns: failed to read config at %s: %s",
@@ -471,7 +487,14 @@ def _read_yaml_source(path: Path) -> tuple[dict[str, Any] | None, list[ConfigDia
             "source-unreadable",
             f"configuration source could not be read ({type(exc).__name__})",
         )
+        if revision is not None:
+            revision.append((path, None))
         return None, diagnostics
+
+    if revision is not None:
+        # Digest the exact bytes, not the decoded text: text newline
+        # translation would make an unchanged CRLF file look modified.
+        revision.append((path, _bytes_digest(data)))
 
     try:
         yaml = YAML(typ="safe")
@@ -568,6 +591,85 @@ def _config_source_files(
     return sources
 
 
+# ---------------------------------------------------------------------------
+# Source revisions (read/write race detection)
+# ---------------------------------------------------------------------------
+
+
+def _bytes_digest(data: bytes) -> str:
+    """Content digest of bytes already read from a source."""
+    return hashlib.sha256(data).hexdigest()
+
+
+def _file_digest(path: Path) -> str | None:
+    """Content digest of *path* now, or None when it cannot be read."""
+    try:
+        return _bytes_digest(path.read_bytes())
+    except OSError:
+        return None
+
+
+def _current_source_revision(path: Path) -> ConfigRevision:
+    """Enumerate *path*'s sources now and digest their current bytes.
+
+    Uses the same source order as loading, so a created, removed, renamed or
+    rewritten source always changes the tuple. Unreadable sources are recorded
+    as ``None`` instead of aborting: the comparison reports a conflict and the
+    caller's normal error handling decides what to do.
+    """
+    path = Path(path)
+    if path.is_dir():
+        sources = _config_source_files(path)
+    elif path.is_file():
+        sources = [path]
+    else:
+        return ()
+    return tuple((source, _file_digest(source)) for source in sources)
+
+
+_ABSENT_SOURCE = object()
+
+
+def _describe_revision_change(expected: ConfigRevision, current: ConfigRevision) -> str:
+    """Human-readable list of source changes between two revisions."""
+    before = dict(expected)
+    after = dict(current)
+    changes = []
+    for source in sorted(before.keys() | after.keys(), key=str):
+        old = before.get(source, _ABSENT_SOURCE)
+        new = after.get(source, _ABSENT_SOURCE)
+        if old == new:
+            continue
+        if old is _ABSENT_SOURCE:
+            changes.append(f"created {source}")
+        elif new is _ABSENT_SOURCE:
+            changes.append(f"removed {source}")
+        elif new is None:
+            changes.append(f"unreadable {source}")
+        elif old is None:
+            changes.append(f"readable {source}")
+        else:
+            changes.append(f"modified {source}")
+    return ", ".join(changes) or "source order differs"
+
+
+def _verify_config_revision(expected: ConfigRevision, path: Path) -> None:
+    """Refuse to write when sources changed since *expected* was captured.
+
+    The comparison is content-based: a source rewritten with identical bytes
+    is not a conflict. It narrows, but cannot close, the window between this
+    comparison and the atomic replacement -- two writers can still race after
+    both comparisons pass.
+    """
+    current = _current_source_revision(path)
+    if current == expected:
+        return
+    raise OSError(
+        "refusing to write: configuration changed since it was loaded "
+        f"({_describe_revision_change(expected, current)}); reload and retry"
+    )
+
+
 def inspect_config(path: Path | None = None) -> ConfigInspection:
     """Inspect every configuration source for *path* without writing anything.
 
@@ -595,6 +697,7 @@ def _inspect_config(
     path = Path(path)
 
     diagnostics: list[ConfigDiagnostic] = []
+    revision: list[tuple[Path, str | None]] = []
 
     if path.is_dir():
         directory_mode = True
@@ -608,7 +711,7 @@ def _inspect_config(
                 "custom-dangerous-patterns: no *.yaml files in directory %s",
                 path,
             )
-            return ConfigInspection(_empty_config(), None, diagnostics, True)
+            return ConfigInspection(_empty_config(), None, diagnostics, True, ())
     elif path.is_file():
         directory_mode = False
         sources = _config_source_files(path, exclude_filename)
@@ -623,12 +726,12 @@ def _inspect_config(
             "source-missing",
             "configuration source not found",
         )
-        return ConfigInspection(_empty_config(), None, diagnostics, False)
+        return ConfigInspection(_empty_config(), None, diagnostics, False, ())
 
     merged: dict[str, Any] = {}
     loaded_any = False
     for source in sources:
-        raw, source_diagnostics = _read_yaml_source(source)
+        raw, source_diagnostics = _read_yaml_source(source, revision)
         diagnostics.extend(source_diagnostics)
         if raw is None:
             continue
@@ -682,6 +785,7 @@ def _inspect_config(
                 None,
                 diagnostics,
                 _diagnostics_complete(diagnostics),
+                tuple(revision),
             )
         # Ensure sections exist even if neither the sibling nor any file had them
         for key in _KNOWN_SECTIONS:
@@ -716,6 +820,7 @@ def _inspect_config(
         raw=raw_out,
         diagnostics=diagnostics,
         complete=_diagnostics_complete(diagnostics),
+        revision=tuple(revision),
     )
 
 
@@ -1246,7 +1351,11 @@ def _overlay_cli_delta(
     return output
 
 
-def save_config(config_dict: dict[str, Any], path: Path | None = None) -> Path:
+def save_config(
+    config_dict: dict[str, Any],
+    path: Path | None = None,
+    expected_revision: ConfigRevision | None = None,
+) -> Path:
     """Serialize the config dict back to YAML and write to disk.
 
     Uses ruamel.yaml for comment-preserving round-trips. Only a config
@@ -1256,10 +1365,17 @@ def save_config(config_dict: dict[str, Any], path: Path | None = None) -> Path:
     ``99-custom.yaml`` file that sorts last in the merge order — user-created
     files are never touched and pattern duplication on reload is avoided.
 
+    When *expected_revision* is given (CLI mutations pass the revision from
+    :func:`load_config_for_write`), all sources are re-enumerated and compared
+    immediately before the write. A source changed while the command was
+    waiting on input raises OSError instead of being silently overwritten.
+
     Args:
         config_dict: The validated config dict with 'patterns',
                      'allow_patterns', and 'deny_patterns' keys.
         path: Target path. If None, uses the default resolved config path.
+        expected_revision: The source revision the caller loaded
+                     *config_dict* from, or None to skip the stale check.
 
     Returns:
         The path that was written to.
@@ -1267,9 +1383,10 @@ def save_config(config_dict: dict[str, Any], path: Path | None = None) -> Path:
     Raises:
         ImportError: If ruamel.yaml is not installed.
         OSError: If a configuration source cannot be inspected completely,
-            if the existing CLI file cannot be read or normalized, or if the
-            file cannot be written. A malformed source or ``99-custom.yaml``
-            is refused rather than silently discarded.
+            if the existing CLI file cannot be read or normalized, if the
+            sources changed since *expected_revision*, or if the file cannot
+            be written. A malformed source or ``99-custom.yaml`` is refused
+            rather than silently discarded.
     """
     if path is None:
         path = _resolve_config_path()
@@ -1310,6 +1427,12 @@ def save_config(config_dict: dict[str, Any], path: Path | None = None) -> Path:
         # their comments and unknown metadata instead of being reconstructed
         # from the normalized projection.
         output = _overlay_cli_delta(existing_cli, delta)
+
+        # Last check before the first write: the revision covers every source
+        # (sibling, user files and the CLI overlay), so an edit made while the
+        # caller was waiting on input is refused rather than overwritten.
+        if expected_revision is not None:
+            _verify_config_revision(expected_revision, path)
 
         _write_yaml(output, target)
         logger.info(
@@ -1677,6 +1800,7 @@ def append_to_yaml_file(
     entry: dict[str, Any],
     file_path: Path,
     section_key: str = "patterns",
+    expected_revision: ConfigRevision | None = None,
 ) -> None:
     """Append a single pattern entry to a specific YAML file.
 
@@ -1687,6 +1811,10 @@ def append_to_yaml_file(
 
     Used by ``add --target <filename>`` to write directly to a named file
     in the config directory instead of going through ``save_config``.
+
+    When *expected_revision* is given, the config directory is compared to it
+    immediately before the write; a source changed since it was loaded raises
+    OSError rather than being overwritten.
     """
     from ruamel.yaml import YAML
 
@@ -1706,6 +1834,8 @@ def append_to_yaml_file(
             raw[section_key] = []
 
         raw[section_key].append(entry)
+        if expected_revision is not None:
+            _verify_config_revision(expected_revision, file_path.parent)
         _atomic_write_text(file_path, _serialize_yaml(raw))
     except OSError:
         raise
@@ -1713,7 +1843,11 @@ def append_to_yaml_file(
         raise OSError(f"Failed to write to {file_path}: {exc}") from exc
 
 
-def remove_entry_from_file(entry: dict[str, Any], config_path: Path) -> bool:
+def remove_entry_from_file(
+    entry: dict[str, Any],
+    config_path: Path,
+    expected_revision: ConfigRevision | None = None,
+) -> bool:
     """Delete exactly one pattern entry from a config directory.
 
     Scans every YAML file in the directory, matching by canonical
@@ -1721,6 +1855,10 @@ def remove_entry_from_file(entry: dict[str, Any], config_path: Path) -> bool:
     regex. The selected document is rewritten atomically with ruamel.yaml
     round-trip loading, preserving comments and formatting. A legacy
     single-file path is refused: directory delta writes own mutation.
+
+    When *expected_revision* is given, the directory is compared to it
+    immediately before the write; a source changed since it was loaded raises
+    OSError rather than being overwritten.
 
     Returns True only after a successful write, and False only when no
     matching entry exists. Ambiguous identity, a protected duplicate that
@@ -1792,6 +1930,8 @@ def remove_entry_from_file(entry: dict[str, Any], config_path: Path) -> bool:
         )
 
     del section[index]
+    if expected_revision is not None:
+        _verify_config_revision(expected_revision, config_path)
     _atomic_write_text(yf, _serialize_yaml(raw))
     logger.info(
         "custom-dangerous-patterns: deleted pattern %r from %s",
@@ -2375,6 +2515,23 @@ def allow_pattern_retirement_notice(config: dict[str, Any], config_path: Path) -
             "(exact command text or a shell glob) instead of a regex exemption.",
         ]
     )
+
+
+def load_config_for_write(
+    path: Path | None = None,
+) -> tuple[dict[str, Any], ConfigRevision]:
+    """Load the effective config together with the revision it was read from.
+
+    CLI mutations use this instead of :func:`load_config` so the writer can
+    prove no source changed while a prompt was open. It always reads from
+    disk (no runtime cache) and updates neither the cache nor the integrity
+    baseline, matching the CLI's existing ``force=True,
+    integrity_check=False`` behavior.
+    """
+    if path is None:
+        path = _resolve_config_path()
+    inspection = inspect_config(path)
+    return inspection.config, inspection.revision
 
 
 def load_config(force: bool = False, integrity_check: bool = True) -> dict[str, Any]:

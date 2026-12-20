@@ -1158,3 +1158,195 @@ class TestGroupToggles:
         assert len(delta["patterns"]) == 1
         assert delta["patterns"][0]["description"] == "One"
         assert delta["patterns"][0]["enabled"] is False
+
+
+# ---------------------------------------------------------------------------
+# Stale configuration snapshots (plan 056)
+# ---------------------------------------------------------------------------
+#
+# Plan 056 was written before plan 060 made the config directory the only
+# writable model. Single-file mode is now a read-only fallback, so the write
+# paths covered here are directory mode and combined mode (directory plus its
+# sibling .yaml file). The interleaving is forced through the confirmation
+# prompt: a second writer edits a source while the first waits on input.
+
+
+def _append_independent_rule(path: Path, description: str = "Second rule") -> None:
+    """Simulate a second writer adding a rule to *path* between load and save."""
+    data = _read_yaml(path)
+    data.setdefault("patterns", []).append(
+        {
+            "pattern": r"\bsecond\b",
+            "description": description,
+            "enabled": True,
+            "group": "",
+            "protected": False,
+        }
+    )
+    _write_yaml(path, data)
+
+
+def _input_with_edit(monkeypatch, answers, edit_at, edit) -> None:
+    """Feed *answers* to input(), running *edit* once before answer *edit_at*."""
+    state = {"calls": 0}
+
+    def fake_input(prompt=""):
+        index = state["calls"]
+        state["calls"] += 1
+        if index == edit_at:
+            edit()
+        return answers[index]
+
+    monkeypatch.setattr("builtins.input", fake_input)
+
+
+class TestStaleSnapshot:
+    """A CLI mutation must never erase an edit made while it waited on input."""
+
+    @staticmethod
+    def dir_path(hermes_home: Path) -> Path:
+        return hermes_home / "custom-dangerous-patterns"
+
+    def setup_dir(self, hermes_home: Path, config: dict[str, Any]) -> Path:
+        directory = self.dir_path(hermes_home)
+        directory.mkdir(parents=True, exist_ok=True)
+        source = directory / "00-test.yaml"
+        _write_yaml(source, config)
+        return source
+
+    def test_stale_snapshot_toggle_interactive_rejects_edit_during_confirmation(
+        self, cli_module, hermes_home, monkeypatch
+    ):
+        source = self.setup_dir(hermes_home, _config(SIMPLE_BLOCK_PATTERNS))
+        _input_with_edit(
+            monkeypatch,
+            ["1", "y"],
+            edit_at=1,
+            edit=lambda: _append_independent_rule(source),
+        )
+
+        output, exit_code = cli_module.cmd_disable()
+
+        assert exit_code == 1
+        assert "reload and retry" in output
+        assert "Second rule" in _pattern_descriptions(_read_yaml(source)["patterns"])
+        assert not (self.dir_path(hermes_home) / "99-custom.yaml").exists()
+
+    def test_stale_snapshot_remove_interactive_rejects_edit_during_confirmation(
+        self, cli_module, hermes_home, monkeypatch
+    ):
+        source = self.setup_dir(hermes_home, _config(SIMPLE_BLOCK_PATTERNS))
+        _input_with_edit(
+            monkeypatch,
+            ["1", "y"],
+            edit_at=1,
+            edit=lambda: _append_independent_rule(source),
+        )
+
+        output, exit_code = cli_module.cmd_remove()
+
+        assert exit_code == 1
+        assert "reload and retry" in output
+        assert "Second rule" in _pattern_descriptions(_read_yaml(source)["patterns"])
+        assert not (self.dir_path(hermes_home) / "99-custom.yaml").exists()
+
+    def test_stale_snapshot_remove_by_target_rejects_edit_during_confirmation(
+        self, cli_module, hermes_home, monkeypatch
+    ):
+        source = self.setup_dir(hermes_home, _config(SIMPLE_BLOCK_PATTERNS))
+        _input_with_edit(
+            monkeypatch,
+            ["y"],
+            edit_at=0,
+            edit=lambda: _append_independent_rule(source),
+        )
+
+        output, exit_code = cli_module.cmd_remove(target="1")
+
+        assert exit_code == 1
+        assert "reload and retry" in output
+        assert "Second rule" in _pattern_descriptions(_read_yaml(source)["patterns"])
+        assert not (self.dir_path(hermes_home) / "99-custom.yaml").exists()
+
+    def test_stale_snapshot_add_target_rejects_created_target(
+        self, cli_module, hermes_home
+    ):
+        config_module = sys.modules["hermes_plugins.config"]
+        directory = self.dir_path(hermes_home)
+        directory.mkdir(parents=True)
+        _write_yaml(directory / "00-test.yaml", _config())
+
+        policy, revision = config_module.load_config_for_write(directory)
+
+        target = directory / "50-target.yaml"
+        _write_yaml(target, _config(SIMPLE_BLOCK_PATTERNS))
+        before = target.read_bytes()
+
+        output, exit_code = cli_module._add_noninteractive(
+            policy,
+            directory,
+            "block",
+            r"\bnew\b",
+            "New rule",
+            "",
+            [],
+            True,
+            False,
+            False,
+            None,
+            "50-target.yaml",
+            revision,
+        )
+
+        assert exit_code == 1
+        assert "reload and retry" in output
+        assert target.read_bytes() == before
+
+    def test_stale_snapshot_combined_sibling_edit_rejects_add(
+        self, cli_module, hermes_home
+    ):
+        config_module = sys.modules["hermes_plugins.config"]
+        directory = self.dir_path(hermes_home)
+        directory.mkdir(parents=True)
+        _write_yaml(directory / "00-test.yaml", _config(SIMPLE_BLOCK_PATTERNS))
+        sibling = hermes_home / "custom-dangerous-patterns.yaml"
+        _write_yaml(sibling, _config())
+
+        policy, revision = config_module.load_config_for_write(directory)
+
+        sibling.write_text(
+            sibling.read_text(encoding="utf-8") + "# edited while a prompt was open\n",
+            encoding="utf-8",
+        )
+
+        output, exit_code = cli_module._add_noninteractive(
+            policy,
+            directory,
+            "block",
+            r"\bnew\b",
+            "New rule",
+            "",
+            [],
+            True,
+            False,
+            False,
+            None,
+            None,
+            revision,
+        )
+
+        assert exit_code == 1
+        assert "reload and retry" in output
+        assert not (directory / "99-custom.yaml").exists()
+
+    def test_stale_snapshot_unchanged_sources_allow_toggle(
+        self, cli_module, hermes_home
+    ):
+        self.setup_dir(hermes_home, _config(SIMPLE_BLOCK_PATTERNS))
+
+        output, exit_code = cli_module.cmd_disable(target="1")
+
+        assert exit_code == 0
+        overlay = _read_yaml(self.dir_path(hermes_home) / "99-custom.yaml")
+        assert overlay["patterns"][0]["description"] == "Vultr CLI"
+        assert overlay["patterns"][0]["enabled"] is False
