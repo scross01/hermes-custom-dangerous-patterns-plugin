@@ -26,6 +26,7 @@ The product mechanism a neighboring approach could not truthfully copy: it **esc
 - Patterns are matched against Hermes's `_command_detection_variants` (not raw text), so obfuscation (`rm \-rf`, `${IFS}`, line continuations) is caught.
 - Config is cached at startup; mid-session edits are ignored until restart. Integrity: SHA-256 config hash tracked in `~/.hermes/.custom-patterns-hash`; protected patterns integrity-checked across sessions.
 - Match log: `~/.hermes/logs/custom-dangerous-patterns.log` (JSONL, full command text — treat as sensitive).
+- Activation evidence is bounded by the host: `info` reports loaded policy and local diagnostics, but the plugin cannot certify runtime propagation to workers or every backend, and it adds no host endpoint, listener, or heartbeat.
 
 ## Capabilities and Constraints
 
@@ -43,7 +44,7 @@ Durable constraints (must preserve):
 - `__init__.py` must stay importable as a bare top-level module (deferred relative imports).
 - Only declare manifest fields Hermes parses (`provides_hooks`; no `provides_cli_commands`).
 - Relative imports everywhere (`from .x import y`).
-- Config cached at startup; `force=True` only for tests/CLI.
+- Config cached at startup for the running agent; CLI mutations read fresh from disk, and a write is refused when sources changed since that read (no automatic retry).
 
 Undecided / open:
 - No graphical UI surface; CLI output formatting is the only presentation layer.

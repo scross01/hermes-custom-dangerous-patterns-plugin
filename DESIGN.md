@@ -91,7 +91,9 @@ The palette is Hermes's terminal palette: named ANSI colors rendered by the user
 
 **The One Voice Rule.** Cyan is the only structural color. Status colors (green/red/yellow) appear only on glyphs and result panels, never on headings or borders. If a screen has more than a few colored glyphs, the output is probably too noisy.
 
-**The Plain-Text Parity Rule.** Every styled string has a stripped fallback. No information may exist only in color or markup; non-TTY output must be fully intelligible.
+**The Plain-Text Parity Rule.** Every styled string has a plain equivalent. No information may exist only in color or markup; non-TTY output must be fully intelligible.
+
+**The Literal Transport Rule.** User-supplied data (descriptions, regexes, paths, commands) travels as literal text segments — a Rich `Text` payload, or an already-plain string when Rich is unavailable — and is never re-parsed as markup. Markup is reserved for fixed, plugin-authored fragments. Verification happens at the final sink: tests assert emitted output, not handler return strings.
 
 ## Typography
 
@@ -159,14 +161,14 @@ Square everywhere. Terminal character cells are inherently rectangular and `box.
 ### Result Panels
 
 - **Shape:** `box.SQUARE`, colored border (`red`/`yellow`/`green`), padding `(0, 1)`, `expand=False`.
-- **Content:** title in `bold <colour>`, subtitle in `dim`.
+- **Content:** title in `bold <colour>`, subtitle in `dim`. Console-rendered panel strings are converted ANSI-aware into `Text`, so captured colour codes become styles rather than literal escape text.
 - **Usage:** verdicts (`DENY`, `APPROVAL PROMPT`, `PASS`, `UNKNOWN`).
 - **Plain-text fallback:** `─` rule + indented title/subtitle.
 
 ### Pattern Entries
 
 - **Shape:** flat text line, 2-space indent.
-- **Content:** `[index]` (dim cyan), status glyph (`✓` green / `✗` red), description (escaped for Rich), optional type label (dim), optional group (muted).
+- **Content:** `[index]` (dim cyan), status glyph (`✓` green / `✗` red), description (literal text; escaped only when embedded in a fixed markup fragment), optional type label (dim), optional group (muted).
 - **Usage:** `list`, interactive `enable`/`disable`/`remove` menus.
 
 ### Status Glyphs
@@ -198,13 +200,13 @@ Square everywhere. Terminal character cells are inherently rectangular and `box.
 - **Do** provide a stripped plain-text fallback for every styled string (`_s`/`styled`).
 - **Do** use color only for meaning: status (green/red/yellow), structure (cyan), or muted secondary (dim).
 - **Do** keep output compact and aligned; pad labels to fixed widths.
-- **Do** escape user-supplied text (descriptions, patterns) before Rich rendering.
+- **Do** escape user-supplied text only inside fixed markup fragments; otherwise pass it as literal segments.
 
 ### Don't:
 
 - **Don't** introduce new colors, fonts, or decorative elements not present in Hermes's own CLI output.
 - **Don't** use rounded corners or shadows — terminals have none.
-- **Don't** let Rich markup leak into non-TTY output (pipes/tests).
+- **Don't** parse user data as markup, or let markup syntax reach non-TTY output (pipes/tests).
 - **Don't** put information only in color; always include a glyph or text equivalent.
 - **Don't** expand panels to full terminal width; keep them content-sized.
 - **Don't** add web/CSS assumptions (responsive breakpoints, hover states, focus rings) to terminal output.
