@@ -342,6 +342,7 @@ The plugin tracks the integrity of your configuration across sessions:
 
 - **Config hash tracking:** A SHA-256 hash of your full config YAML is stored in `.custom-patterns-hash` next to the config directory (`~/.hermes/.custom-patterns-hash` by default). If the config changes between sessions, a `WARNING` is logged with the old and new pattern counts. Older hash files with legacy fields remain readable; malformed fields are dropped with a warning while valid ones are kept.
 - **Protected patterns:** Patterns with `protected: true` have their individual regex SHA-256 hashed and tracked. If a protected pattern is **modified** or **removed**, a `CRITICAL` security warning is logged at startup.
+- **Protected-rule guard on `add`:** Adding a rule that would replace a protected entry is refused when the replacement would drop `protected: true` or disable it. Metadata-only changes (for example a rename with `--protected`) are allowed. `add --force` overrides the guard with a warning; direct YAML edits remain detectable-only.
 - **Built-in overlap disclosure:** For each block pattern that also matches a Hermes built-in dangerous pattern, a `WARNING` is logged at startup naming both descriptions, because such matches defer to the built-in gate rather than prompting separately.
 - **Retired allow entries:** Any `allow_patterns` left in your config produce a `CRITICAL` startup log and are reported as inert by `list`, `info`, and `validate`, so they can be reviewed and removed.
 - **Match log contents:** every block and deny match is appended as JSONL to `<hermes home>/logs/custom-dangerous-patterns.log` **including the full command text** that matched. Deferred block matches carry an extra `"deferred": true` field. Allow patterns are retired and are never logged. Treat that file as sensitive if your commands may contain secrets (tokens in URLs, inline passwords, etc.).
@@ -644,6 +645,7 @@ hermes custom-dangerous-patterns add --type block \
 | `--examples` | One or more example commands |
 | `--disabled` | Add as disabled (default: enabled) |
 | `--protected` | Mark as protected (integrity tracked across sessions) |
+| `--force` | Override the protected-rule guard (may drop protection or disable a protected rule) |
 | `--dry-run` | Preview without saving |
 | `--target FILENAME` | Write to a specific `.yaml` file in the config directory (requires directory mode) |
 

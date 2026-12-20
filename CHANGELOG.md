@@ -52,6 +52,9 @@ log one expected integrity warning while the new baseline is recorded.
   reordering no longer raises false alarms and equal entries in different
   sections cannot collide. Legacy integrity metadata is evaluated once and
   migrated on the next complete load.
+- `add` refuses to replace a protected rule with one that drops protection or
+  disables it; `add --force` overrides with a warning. Metadata-only changes
+  that keep protection and activation are allowed.
 - Corrupt or partial integrity metadata can no longer interrupt config
   loading. An incomplete read keeps the previous baseline and warns that
   protected state is unverifiable instead of reporting a false removal.
