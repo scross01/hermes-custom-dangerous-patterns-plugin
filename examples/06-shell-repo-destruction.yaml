@@ -45,7 +45,7 @@ deny_patterns:
   - description: '[REPO_DESTROY] Deny truncation of .git internal files'
     enabled: true
     group: REPO_DESTROY
-    pattern: '\b(?:>|>>|truncate|dd\b)[^\n]*\.git\/(?:refs|objects|index|HEAD|FETCH_HEAD|MERGE_HEAD|ORIG_HEAD|packed-refs)\b'
+    pattern: '(?:>>?|\btruncate\b|\bdd\b)[^\n]*\.git\/(?:refs|objects|index|HEAD|FETCH_HEAD|MERGE_HEAD|ORIG_HEAD|packed-refs)\b'
   
   - description: '[REPO_DESTROY] Deny dd if=/dev/zero into tracked files'
     enabled: true

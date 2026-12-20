@@ -10,6 +10,7 @@ import re
 import time
 from pathlib import Path
 
+import pytest
 from ruamel.yaml import YAML
 
 import patterns
@@ -507,3 +508,138 @@ def test_split_subcommand_rules_still_cover_every_subcommand():
             verb = "should have matched" if should_match else "should NOT have matched"
             failures.append(f"{filename} :: {description!r}: {verb} {command!r}")
     assert not failures, "split-rule coverage regressions:\n  " + "\n  ".join(failures)
+
+
+# ---------------------------------------------------------------------------
+# Plan 044 -- shipped example rules that miss operations they advertise
+# ---------------------------------------------------------------------------
+#
+# Every command string is regex input only and is never executed. Rows assert
+# the NAMED rule's own result; the first-match test below asserts that a
+# matching row is actually won by that rule in the shipped load order.
+
+TOFU_RULE = "tofu apply/destroy (infrastructure changes)"
+TRUNCATION_RULE = "[REPO_DESTROY] Deny truncation of .git internal files"
+GH_METHOD_RULE = "[GH_WRITE] Deny gh API modifications (POST, PUT, PATCH, DELETE)"
+GH_FIELD_RULE = "[GH_WRITE] Deny gh api implicit-POST via field flags"
+
+# ``(filename, description, command, should_match)``. Rows that already match
+# today are controls: they keep a dead matcher or an empty rule list from
+# satisfying the suite. The remaining True rows are the advertised operations
+# that were silently uncovered.
+EXAMPLE_COVERAGE_CASES = [
+    # OpenTofu installs `tofu`; the product name is not an executable alias.
+    ("02-infra.yaml", TOFU_RULE, "tofu apply", True),
+    ("02-infra.yaml", TOFU_RULE, "tofu destroy", True),
+    ("02-infra.yaml", TOFU_RULE, "tofu import null_resource.web 123456", True),
+    ("02-infra.yaml", TOFU_RULE, "tofu state rm null_resource.web", True),
+    ("02-infra.yaml", TOFU_RULE, "tofu plan", False),
+    ("02-infra.yaml", TOFU_RULE, "tofu init", False),
+    # `>` is punctuation: a leading `\b` only matches it when it is attached to
+    # a preceding word character, so command-start and space-separated forms
+    # were missed while `echo x>.git/HEAD` matched.
+    ("06-shell-repo-destruction.yaml", TRUNCATION_RULE, "> .git/HEAD", True),
+    ("06-shell-repo-destruction.yaml", TRUNCATION_RULE, "> .git/index", True),
+    ("06-shell-repo-destruction.yaml", TRUNCATION_RULE, "echo x > .git/HEAD", True),
+    ("06-shell-repo-destruction.yaml", TRUNCATION_RULE, "echo x >> .git/packed-refs", True),
+    ("06-shell-repo-destruction.yaml", TRUNCATION_RULE, "echo x>.git/HEAD", True),
+    ("06-shell-repo-destruction.yaml", TRUNCATION_RULE, "truncate -s 0 .git/HEAD", True),
+    (
+        "06-shell-repo-destruction.yaml",
+        TRUNCATION_RULE,
+        "dd if=/dev/zero of=.git/HEAD bs=1 count=0",
+        True,
+    ),
+    ("06-shell-repo-destruction.yaml", TRUNCATION_RULE, "cat .git/HEAD", False),
+    # .git/config is not a tracked-internals path the rule claims.
+    ("06-shell-repo-destruction.yaml", TRUNCATION_RULE, "echo x > .git/config", False),
+    ("06-shell-repo-destruction.yaml", TRUNCATION_RULE, "echo x > notes.txt", False),
+    # gh accepts `--method=POST`, `-XPOST` and `-X=POST` besides the spaced
+    # forms; the value separator is not always whitespace.
+    ("05-git-write.yaml", GH_METHOD_RULE, "gh api -X POST /repos/o/r/issues", True),
+    ("05-git-write.yaml", GH_METHOD_RULE, "gh api --method POST /repos/o/r/issues", True),
+    ("05-git-write.yaml", GH_METHOD_RULE, "gh api --method=POST /repos/o/r/issues", True),
+    ("05-git-write.yaml", GH_METHOD_RULE, "gh api -XPOST /repos/o/r/issues", True),
+    ("05-git-write.yaml", GH_METHOD_RULE, "gh api -X=PUT /repos/o/r/pulls/1", True),
+    ("05-git-write.yaml", GH_METHOD_RULE, "gh api -X PATCH /repos/o/r/issues/1", True),
+    ("05-git-write.yaml", GH_METHOD_RULE, "gh api --method DELETE /repos/o/r/issues/1", True),
+    ("05-git-write.yaml", GH_METHOD_RULE, "gh api /repos/o/r/issues", False),
+    ("05-git-write.yaml", GH_METHOD_RULE, "gh api -X GET /repos/o/r/issues", False),
+    ("05-git-write.yaml", GH_METHOD_RULE, "gh api --method=GET /repos/o/r/issues", False),
+    # Short flags accept attached values; `-F/--field` is the typed field flag
+    # (the flag list used to omit it and the trailing `\b` rejected attached
+    # values).
+    ("05-git-write.yaml", GH_FIELD_RULE, "gh api -f key=value /repos/o/r/issues", True),
+    ("05-git-write.yaml", GH_FIELD_RULE, "gh api -fkey=value /repos/o/r/issues", True),
+    ("05-git-write.yaml", GH_FIELD_RULE, "gh api -F key=value /repos/o/r/issues", True),
+    ("05-git-write.yaml", GH_FIELD_RULE, "gh api -Fkey=value /repos/o/r/issues", True),
+    ("05-git-write.yaml", GH_FIELD_RULE, "gh api --field=key=value /repos/o/r/issues", True),
+    ("05-git-write.yaml", GH_FIELD_RULE, "gh api --raw-field=key=value /repos/o/r/issues", True),
+    ("05-git-write.yaml", GH_FIELD_RULE, "gh api --input=payload.json /repos/o/r/issues", True),
+    ("05-git-write.yaml", GH_FIELD_RULE, "gh api --field key=value /repos/o/r/issues", True),
+    (
+        "05-git-write.yaml",
+        GH_FIELD_RULE,
+        "gh api -H 'Accept: application/json' /repos/o/r/issues",
+        False,
+    ),
+    ("05-git-write.yaml", GH_FIELD_RULE, "gh api --paginate /repos/o/r/issues", False),
+]
+
+
+def _rules_by_name():
+    """``(filename, description) -> compiled regex``, first loaded wins.
+
+    Deny rules come first because they are evaluated first at runtime.
+    """
+    rules = {}
+    for filename, _index, description, regex in load_deny_rules():
+        rules.setdefault((filename, description), regex)
+    for filename, description, source in load_block_rules():
+        rules.setdefault((filename, description), re.compile(source, _RE_FLAGS))
+    return rules
+
+
+def _first_effective_match(command):
+    """The winning rule for ``command``: deny before block, first match wins."""
+    for filename, _index, description, regex in load_deny_rules():
+        if regex.search(command):
+            return filename, description
+    for filename, description, source in load_block_rules():
+        if re.search(source, command, _RE_FLAGS):
+            return filename, description
+    return None
+
+
+@pytest.mark.parametrize(
+    ("filename", "description", "command", "should_match"),
+    EXAMPLE_COVERAGE_CASES,
+    ids=[f"{i:02d}-{case[2]}" for i, case in enumerate(EXAMPLE_COVERAGE_CASES)],
+)
+def test_example_coverage_repair_named_rule_matches(
+    filename, description, command, should_match
+):
+    """Each repaired rule matches the advertised operation -- and only it."""
+    regex = _rules_by_name().get((filename, description))
+    assert regex is not None, f"{filename} :: {description!r} not found"
+    matched = bool(regex.search(command))
+    verb = "should have matched" if should_match else "should NOT have matched"
+    assert matched is should_match, f"{filename} :: {description!r}: {verb} {command!r}"
+
+
+@pytest.mark.parametrize(
+    ("filename", "description", "command", "should_match"),
+    [case for case in EXAMPLE_COVERAGE_CASES if case[3]],
+    ids=[
+        f"{i:02d}-{case[2]}"
+        for i, case in enumerate(case for case in EXAMPLE_COVERAGE_CASES if case[3])
+    ],
+)
+def test_example_coverage_repair_first_effective_rule(filename, description, command, should_match):
+    """A matching operation is actually won by the rule that advertises it.
+
+    Deny rules are evaluated before block rules, first match wins in sorted
+    filename order; an earlier unrelated rule stealing the command would leave
+    the repaired rule unreachable no matter what its own regex does.
+    """
+    assert _first_effective_match(command) == (filename, description)
