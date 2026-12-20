@@ -1353,6 +1353,388 @@ class TestStaleSnapshot:
 
 
 # ---------------------------------------------------------------------------
+# Protected-rule guard on add (plans 057/061)
+# ---------------------------------------------------------------------------
+
+
+PROTECTED_ECHO = r"\becho\s+hello\b"
+
+
+def _protected_rule(
+    description: str = "Protected echo",
+    enabled: bool = True,
+    protected: bool = True,
+) -> dict[str, Any]:
+    return {
+        "pattern": PROTECTED_ECHO,
+        "description": description,
+        "enabled": enabled,
+        "group": "",
+        "protected": protected,
+    }
+
+
+class TestAddProtectedGuard:
+    """`add` refuses to weaken an effective protected rule unless --force."""
+
+    @staticmethod
+    def dir_path(hermes_home: Path) -> Path:
+        return hermes_home / "custom-dangerous-patterns"
+
+    def setup_dir(self, hermes_home: Path, config: dict[str, Any]) -> Path:
+        directory = self.dir_path(hermes_home)
+        directory.mkdir(parents=True, exist_ok=True)
+        _write_yaml(directory / "00-test.yaml", config)
+        return directory
+
+    @staticmethod
+    def snapshot(directory: Path) -> dict[str, bytes]:
+        return {p.name: p.read_bytes() for p in sorted(directory.glob("*.yaml"))}
+
+    @staticmethod
+    def effective(section: str = "patterns") -> list[dict[str, Any]]:
+        config_module = sys.modules["hermes_plugins.config"]
+        policy = config_module.load_config(force=True, integrity_check=False)
+        return policy.get(section, [])
+
+    def test_add_protected_same_identity_unprotected_refused(
+        self, cli_module, hermes_home
+    ):
+        directory = self.setup_dir(hermes_home, _config([_protected_rule()]))
+        before = self.snapshot(directory)
+
+        output, exit_code = cli_module.cmd_add(
+            pattern_type="block",
+            pattern=PROTECTED_ECHO,
+            description="Replacement",
+        )
+
+        assert exit_code == 1
+        assert "Refusing" in output
+        assert "Protected echo" in output
+        assert self.snapshot(directory) == before
+
+    def test_add_protected_same_identity_disabled_refused(
+        self, cli_module, hermes_home
+    ):
+        directory = self.setup_dir(hermes_home, _config([_protected_rule()]))
+        before = self.snapshot(directory)
+
+        output, exit_code = cli_module.cmd_add(
+            pattern_type="block",
+            pattern=PROTECTED_ECHO,
+            description="Disabled replacement",
+            enabled_flag=False,
+            protected=True,
+        )
+
+        assert exit_code == 1
+        assert "would disable" in output
+        assert self.snapshot(directory) == before
+
+    def test_add_protected_same_identity_disabled_unprotected_refused(
+        self, cli_module, hermes_home
+    ):
+        directory = self.setup_dir(hermes_home, _config([_protected_rule()]))
+        before = self.snapshot(directory)
+
+        output, exit_code = cli_module.cmd_add(
+            pattern_type="block",
+            pattern=PROTECTED_ECHO,
+            description="Disabled unprotected replacement",
+            enabled_flag=False,
+        )
+
+        assert exit_code == 1
+        assert self.snapshot(directory) == before
+
+    def test_add_protected_force_overrides_protection_loss(
+        self, cli_module, hermes_home
+    ):
+        directory = self.setup_dir(hermes_home, _config([_protected_rule()]))
+
+        output, exit_code = cli_module.cmd_add(
+            pattern_type="block",
+            pattern=PROTECTED_ECHO,
+            description="Forced replacement",
+            force=True,
+        )
+
+        assert exit_code == 0
+        assert "Overriding protected-rule guard" in output
+        overlay = _read_yaml(directory / "99-custom.yaml")
+        added = overlay["patterns"][-1]
+        assert added["description"] == "Forced replacement"
+        assert added.get("protected", False) is False
+
+    def test_add_protected_force_overrides_disable(self, cli_module, hermes_home):
+        directory = self.setup_dir(hermes_home, _config([_protected_rule()]))
+
+        output, exit_code = cli_module.cmd_add(
+            pattern_type="block",
+            pattern=PROTECTED_ECHO,
+            description="Forced disabled",
+            enabled_flag=False,
+            protected=True,
+            force=True,
+        )
+
+        assert exit_code == 0
+        assert "Overriding protected-rule guard" in output
+        overlay = _read_yaml(directory / "99-custom.yaml")
+        added = overlay["patterns"][-1]
+        assert added["enabled"] is False
+        assert added["protected"] is True
+
+    def test_add_protected_force_overrides_disabled_unprotected(
+        self, cli_module, hermes_home
+    ):
+        directory = self.setup_dir(hermes_home, _config([_protected_rule()]))
+
+        output, exit_code = cli_module.cmd_add(
+            pattern_type="block",
+            pattern=PROTECTED_ECHO,
+            description="Forced disabled unprotected",
+            enabled_flag=False,
+            force=True,
+        )
+
+        assert exit_code == 0
+        assert "Overriding protected-rule guard" in output
+        added = _read_yaml(directory / "99-custom.yaml")["patterns"][-1]
+        assert added["enabled"] is False
+        assert added.get("protected", False) is False
+
+    def test_add_protected_metadata_only_rename_allowed(
+        self, cli_module, hermes_home
+    ):
+        directory = self.setup_dir(hermes_home, _config([_protected_rule()]))
+
+        output, exit_code = cli_module.cmd_add(
+            pattern_type="block",
+            pattern=PROTECTED_ECHO,
+            description="Renamed protected",
+            protected=True,
+        )
+
+        assert exit_code == 0
+        assert "Overriding" not in output
+        overlay = _read_yaml(directory / "99-custom.yaml")
+        assert overlay["patterns"][-1]["protected"] is True
+        assert overlay["patterns"][-1]["description"] == "Renamed protected"
+
+    def test_add_protected_glob_equivalent_refused(self, cli_module, hermes_home):
+        patterns_module = sys.modules["hermes_plugins.patterns"]
+        generated = patterns_module.glob_to_regex("echo hello")
+        directory = self.setup_dir(
+            hermes_home,
+            _config(
+                [
+                    {
+                        "pattern": generated,
+                        "description": "Protected glob",
+                        "enabled": True,
+                        "group": "",
+                        "protected": True,
+                    }
+                ]
+            ),
+        )
+        before = self.snapshot(directory)
+
+        output, exit_code = cli_module.cmd_add(
+            pattern_type="block",
+            glob_str="echo hello",
+            description="Glob replacement",
+        )
+
+        assert exit_code == 1
+        assert self.snapshot(directory) == before
+
+    def test_add_protected_sections_are_independent(self, cli_module, hermes_home):
+        directory = self.setup_dir(
+            hermes_home, _config(deny=[_protected_rule("Protected deny")])
+        )
+        deny_before = (directory / "00-test.yaml").read_bytes()
+
+        output, exit_code = cli_module.cmd_add(
+            pattern_type="block",
+            pattern=PROTECTED_ECHO,
+            description="Block twin",
+        )
+        assert exit_code == 0
+
+        output, exit_code = cli_module.cmd_add(
+            pattern_type="deny",
+            pattern=PROTECTED_ECHO,
+            description="Deny replacement",
+        )
+        assert exit_code == 1
+        assert "Protected deny" in output
+        assert (directory / "00-test.yaml").read_bytes() == deny_before
+
+        output, exit_code = cli_module.cmd_add(
+            pattern_type="deny",
+            pattern=PROTECTED_ECHO,
+            description="Deny replacement",
+            force=True,
+        )
+        assert exit_code == 0
+        assert "Overriding protected-rule guard" in output
+        assert any(
+            entry.get("description") == "Block twin"
+            for entry in self.effective("patterns")
+        )
+        deny_overlay = _read_yaml(directory / "99-custom.yaml").get(
+            "deny_patterns", []
+        )
+        assert any(
+            entry.get("description") == "Deny replacement"
+            for entry in deny_overlay
+        )
+
+    def test_add_protected_shadowed_target_allowed(self, cli_module, hermes_home):
+        directory = self.setup_dir(
+            hermes_home, _config([_protected_rule("Base protected")])
+        )
+        _write_yaml(
+            directory / "99-custom.yaml", _config([_protected_rule("Later protected")])
+        )
+
+        output, exit_code = cli_module.cmd_add(
+            pattern_type="block",
+            pattern=PROTECTED_ECHO,
+            description="Shadowed add",
+            target_file="20-mid.yaml",
+        )
+
+        assert exit_code == 0
+        assert "shadows it" in output
+        winners = [
+            entry
+            for entry in self.effective()
+            if entry.get("description") == "Later protected"
+        ]
+        assert winners and winners[0]["protected"] is True
+
+    def test_add_protected_target_winner_refused(self, cli_module, hermes_home):
+        directory = self.setup_dir(hermes_home, _config([_protected_rule()]))
+        before = self.snapshot(directory)
+
+        output, exit_code = cli_module.cmd_add(
+            pattern_type="block",
+            pattern=PROTECTED_ECHO,
+            description="Reserved target",
+            target_file="99-custom.yaml",
+        )
+
+        assert exit_code == 1
+        assert self.snapshot(directory) == before
+
+    def test_add_protected_missing_later_target_wins_refused(
+        self, cli_module, hermes_home
+    ):
+        directory = self.setup_dir(hermes_home, _config([_protected_rule()]))
+        before = self.snapshot(directory)
+
+        output, exit_code = cli_module.cmd_add(
+            pattern_type="block",
+            pattern=PROTECTED_ECHO,
+            description="New later file",
+            target_file="50-later.yaml",
+        )
+
+        assert exit_code == 1
+        assert self.snapshot(directory) == before
+
+    def test_add_protected_same_file_target_refused(self, cli_module, hermes_home):
+        directory = self.setup_dir(hermes_home, _config([_protected_rule()]))
+        before = self.snapshot(directory)
+
+        output, exit_code = cli_module.cmd_add(
+            pattern_type="block",
+            pattern=PROTECTED_ECHO,
+            description="Appended to the winner",
+            target_file="00-test.yaml",
+        )
+
+        assert exit_code == 1
+        assert self.snapshot(directory) == before
+
+    def test_add_protected_dry_run_parity(self, cli_module, hermes_home):
+        directory = self.setup_dir(hermes_home, _config([_protected_rule()]))
+        before = self.snapshot(directory)
+
+        output, exit_code = cli_module.cmd_add(
+            pattern_type="block",
+            pattern=PROTECTED_ECHO,
+            description="Dry refusal",
+            dry_run=True,
+        )
+        assert exit_code == 1
+        assert "Refusing" in output
+        assert self.snapshot(directory) == before
+
+        output, exit_code = cli_module.cmd_add(
+            pattern_type="block",
+            pattern=PROTECTED_ECHO,
+            description="Dry forced",
+            dry_run=True,
+            force=True,
+        )
+        assert exit_code == 0
+        assert "Overriding protected-rule guard" in output
+        assert self.snapshot(directory) == before
+
+    def test_add_protected_interactive_refusal_points_to_force(
+        self, cli_module, hermes_home, monkeypatch
+    ):
+        self.setup_dir(hermes_home, _config([_protected_rule()]))
+        answers = iter(
+            ["1", "", PROTECTED_ECHO, "", "Interactive replacement", "", "", ""]
+        )
+        monkeypatch.setattr("builtins.input", lambda *args: next(answers))
+
+        output, exit_code = cli_module.cmd_add()
+
+        assert exit_code == 1
+        assert "--force" in output
+
+    def test_add_protected_unprotected_control_allowed(
+        self, cli_module, hermes_home
+    ):
+        directory = self.setup_dir(
+            hermes_home, _config([_protected_rule(protected=False, description="Unprotected")])
+        )
+
+        output, exit_code = cli_module.cmd_add(
+            pattern_type="block",
+            pattern=PROTECTED_ECHO,
+            description="Disabled duplicate",
+            enabled_flag=False,
+        )
+
+        assert exit_code == 0
+        assert "Overriding" not in output
+        overlay = _read_yaml(directory / "99-custom.yaml")
+        assert overlay["patterns"][-1]["enabled"] is False
+
+    def test_add_protected_identical_readd_allowed(self, cli_module, hermes_home):
+        directory = self.setup_dir(hermes_home, _config([_protected_rule()]))
+        before = self.snapshot(directory)
+
+        output, exit_code = cli_module.cmd_add(
+            pattern_type="block",
+            pattern=PROTECTED_ECHO,
+            description="Protected echo",
+            protected=True,
+        )
+
+        assert exit_code == 0
+        assert self.snapshot(directory) == before
+
+
+# ---------------------------------------------------------------------------
 # Optional trailing wildcard boundaries (plan 054)
 # ---------------------------------------------------------------------------
 

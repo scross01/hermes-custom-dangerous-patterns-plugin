@@ -1307,6 +1307,31 @@ def test_validate_report_positional_path_dispatch(cli_module, tmp_path):
     assert args.func is cli_module._handle_validate
 
 
+def test_add_force_flag_parses(cli_module):
+    """The add subparser exposes --force and routes it to the add handler."""
+    parser = argparse.ArgumentParser()
+    groups = parser.add_subparsers(dest="group")
+    group = groups.add_parser("custom-dangerous-patterns")
+    cli_module.register_cli(group)
+
+    args = parser.parse_args(
+        [
+            "custom-dangerous-patterns",
+            "add",
+            "--type",
+            "block",
+            "--pattern",
+            r"\becho\b",
+            "--description",
+            "Echo",
+            "--force",
+        ]
+    )
+
+    assert args.force is True
+    assert args.func is cli_module._handle_add
+
+
 def test_validate_report_writes_nothing(cli_module, tmp_path):
     """Validation never rewrites config, creates files, or touches hash state."""
     path = tmp_path / "config.yaml"

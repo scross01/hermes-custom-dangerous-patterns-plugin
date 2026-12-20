@@ -1516,6 +1516,7 @@ def cmd_add(
     dry_run: bool = False,
     glob_str: str | None = None,
     target_file: str | None = None,
+    force: bool = False,
 ) -> tuple[Rendered, int]:
     """Add a custom pattern via interactive prompts or CLI flags.
 
@@ -1528,6 +1529,10 @@ def cmd_add(
     approval gate, so a new allow entry would be dead weight in the user's
     config. Retired entries still load so ``list``/``remove``/``enable`` can
     report and delete them.
+
+    ``force`` overrides the protected-rule guard: without it, an add that would
+    drop ``protected: true`` or disable an effectively protected rule is
+    refused before any write.
     """
     from .config import load_config_for_write, resolve_config_path
     from .patterns import EXPECTED_REGEX_ERRORS, glob_to_regex
@@ -1610,6 +1615,7 @@ def cmd_add(
         glob_str if glob_str else None,
         target_file,
         revision,
+        force,
     )
 
 
@@ -1916,6 +1922,112 @@ def _locate_effective_add(
     return (index, "effective") if index is not None else (None, "review")
 
 
+def _protected_add_conflict(
+    config: dict[str, Any],
+    config_path: Path,
+    section_key: str,
+    entry: dict[str, Any],
+    target_file: str | None,
+) -> str | None:
+    """Describe how an add would weaken an effective protected rule.
+
+    Returns a short reason when the entry about to be written would become the
+    effective winner and lose ``protected: true`` or become disabled while the
+    current winner was protected and enabled. Returns None when nothing
+    protected is at risk, when the change preserves protection and activation,
+    or when the target is shadowed by a later source (the effective state does
+    not change).
+
+    Identity and source order come from config's own helpers, so this answer
+    cannot drift from what ``load_config`` resolves.
+    """
+    from .config import (
+        _config_source_files,
+        _entry_identity,
+        _load_single_yaml,
+        _pattern_key,
+    )
+
+    # The directory is the only writable model (plan 060). A legacy single file
+    # is a read-only fallback; let its write-path refusal speak for itself.
+    if not config_path.is_dir():
+        return None
+
+    identity = _pattern_key(entry)
+    if not identity:
+        return None
+    current = next(
+        (
+            candidate
+            for candidate in config.get(section_key) or []
+            if _pattern_key(candidate) == identity
+        ),
+        None,
+    )
+    if current is None:
+        return None
+    if not (current.get("protected") and current.get("enabled", True)):
+        return None
+    if entry.get("protected") and entry.get("enabled", True):
+        return None
+
+    if target_file is None:
+        # The delta goes to 99-custom.yaml, enumerated last: it wins.
+        wins = True
+    else:
+        sources = _config_source_files(config_path)
+        target = config_path / target_file
+        target_exists = target in sources
+        if target_exists:
+            target_position = sources.index(target)
+        else:
+            # Predict the new file's position under the same source order.
+            # A missing file is INSERTED at this index, so every later source
+            # shifts down by one (handled by the strict comparison below).
+            target_position = len(sources)
+            if target_file != "99-custom.yaml":
+                for position, source in enumerate(sources):
+                    if source.parent != config_path:
+                        continue
+                    if source.name == "99-custom.yaml" or source.name > target_file:
+                        target_position = position
+                        break
+
+        last_position = -1
+        for position, source in enumerate(sources):
+            raw = _load_single_yaml(source)
+            if raw is None:
+                # Unreadable or malformed: never claim it cannot hold the
+                # rule. A conservative answer may refuse an add that would
+                # have been safe, never the reverse.
+                last_position = max(last_position, position)
+                continue
+            section = raw.get(section_key)
+            if not isinstance(section, list):
+                continue
+            if any(
+                isinstance(item, dict) and _entry_identity(item) == identity
+                for item in section
+            ):
+                last_position = position
+        # A protected winner exists, so an unlocatable source is not assumed
+        # harmless. An existing target is appended last within its own file; a
+        # missing target is inserted before the source at target_position.
+        if last_position < 0:
+            wins = True
+        elif target_exists:
+            wins = target_position >= last_position
+        else:
+            wins = target_position > last_position
+
+    if not wins:
+        return None
+    description = current.get("description", "")
+    if not entry.get("enabled", True):
+        return f'would disable protected rule "{description}"'
+    return f'would drop protected: true from "{description}"'
+
+
 def _add_noninteractive(
     config: dict[str, Any],
     config_path: Path,
@@ -1930,6 +2042,7 @@ def _add_noninteractive(
     glob_str: str | None = None,
     target_file: str | None = None,
     revision: ConfigRevision | None = None,
+    force: bool = False,
 ) -> tuple[Rendered, int]:
     """Add a pattern via CLI flags."""
     from .config import append_to_yaml_file, save_config
@@ -1971,6 +2084,24 @@ def _add_noninteractive(
     # Resolve target file path for display in dry-run / success output
     target_path = (config_path / target_file) if target_file else None
 
+    # Protected-rule guard (plan 057/061): evaluate before any write, including
+    # dry run, so the preview can never promise a write the real command
+    # refuses. --force is the only override.
+    conflict = _protected_add_conflict(
+        config, config_path, section_key, entry, target_file
+    )
+    if conflict and not force:
+        from .display import Output
+
+        out = Output().add("✗ ", "error")
+        out.add("Refusing to add ")
+        out.add(f"{_section_label(section_key).lower()} pattern ", "bold")
+        out.add(f'"{description}": {conflict}.\n')
+        out.add("Use the flag form with ")
+        out.add("--force", "bold")
+        out.add(" to override, or edit the config file directly.\n")
+        return out.render(), 1
+
     if dry_run:
         from .display import Output
 
@@ -1985,6 +2116,13 @@ def _add_noninteractive(
         lines.append(Output().add("  Group: ", "bold").add(group or "(none)"))
         lines.append(Output().add("  Enabled: ", "bold").add(str(enabled_flag)))
         lines.append(Output().add("  Protected: ", "bold").add(str(protected)))
+        if conflict and force:
+            lines.append(
+                Output()
+                .add("⚠ ", "warning")
+                .add("Overriding protected-rule guard: ", "bold")
+                .add(conflict)
+            )
         return Output().extend_lines(lines).render(), 0
 
     if target_file:
@@ -2042,6 +2180,10 @@ def _add_noninteractive(
         out.add("  ").add(f"File: {target_file}", "dim").add("\n")
     out.add("✓ ", "success").add(f"Added {pattern_type} pattern: ")
     out.add(f'"{description}"', "bold").add("\n")
+    if conflict and force:
+        out.add("⚠ ", "warning")
+        out.add("Overriding protected-rule guard: ", "bold")
+        out.add(conflict).add("\n")
     out.extend(index_line)
     out.extend(_config_update_reminder())
     return out.render(), 0
@@ -2434,6 +2576,7 @@ def _handle_add(args: Any) -> None:
         dry_run=getattr(args, "dry_run", False),
         glob_str=getattr(args, "glob", None),
         target_file=getattr(args, "target", None),
+        force=getattr(args, "force", False),
     )
     _emit(output, exit_code)
 
@@ -2817,6 +2960,12 @@ def register_cli(subparser: argparse.ArgumentParser) -> None:
         "--protected",
         action="store_true",
         help="Protect pattern from enable/disable/remove",
+    )
+    add_p.add_argument(
+        "--force",
+        action="store_true",
+        help="Override the protected-rule guard (may drop protection or "
+        "disable a protected rule)",
     )
     add_p.add_argument(
         "--dry-run",
