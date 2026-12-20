@@ -7,6 +7,11 @@ for color, panels, and layout.
 Auto-degrades to plain text when stdout is not a TTY (tests, pipes) by
 stripping Rich markup tags. This ensures tests get clean output without
 needing to call _emit().
+
+Structured output (:class:`Output`) carries styles separately from the
+text, so literal user data is never markup-parsed in the first place. Its
+plain form is an already-plain :class:`PlainText` that the emitter writes
+verbatim, bypassing markup removal even when Rich is unavailable.
 """
 
 from __future__ import annotations
@@ -110,6 +115,87 @@ def styled(text: str, fallback: str | None = None) -> str:
 _s = styled
 
 
+# ── Structured output (literal transport) ───────────────────────────────
+
+class PlainText(str):
+    """Already-plain output: written verbatim, never markup-stripped.
+
+    Signals that every fragment was appended as literal data, so a second
+    markup-removal pass would only damage it (``[prod]`` is data, not a tag).
+    """
+
+
+class Output:
+    """Ordered ``(literal text, style)`` fragments for one CLI payload.
+
+    Styles are attached structurally instead of being encoded as Rich
+    markup, so bracketed user data (descriptions, groups, regexes, paths)
+    is never parsed as a tag. ``render()`` returns a Rich ``Text`` when
+    styling can be shown (Rich available and stdout is a styled terminal)
+    and an already-plain :class:`PlainText` otherwise; the emitter writes
+    the latter verbatim.
+    """
+
+    def __init__(self) -> None:
+        self._fragments: list[tuple[str, str | None]] = []
+
+    def add(self, text: str, style: str | None = None) -> Output:
+        """Append *text* as literal data, optionally carrying a style."""
+        if text:
+            self._fragments.append((text, style))
+        return self
+
+    def extend(self, other: Output) -> Output:
+        """Append every fragment of *other*, preserving order."""
+        self._fragments.extend(other._fragments)
+        return self
+
+    def extend_lines(self, lines: list[Output]) -> Output:
+        """Join rendered lines with newlines and end with one, as str.join did."""
+        for position, line in enumerate(lines):
+            if position:
+                self.add("\n")
+            self.extend(line)
+        self.add("\n")
+        return self
+
+    def render(self) -> Any:
+        """Return a Rich ``Text`` or an already-plain :class:`PlainText`."""
+        if _has_rich and not should_strip():
+            rendered = Text()
+            for text, style in self._fragments:
+                rendered.append(text, style=style)
+            return rendered
+        return PlainText("".join(text for text, _style in self._fragments))
+
+
+def write_output(output: Any, plain: bool = False) -> None:
+    """Write a CLI payload without re-parsing or stripping literal text.
+
+    ``PlainText`` goes straight to stdout; a Rich ``Text`` is printed through
+    the themed Console; *plain* strings are written verbatim; anything else
+    keeps the legacy markup-rendering path.
+    """
+    if isinstance(output, PlainText):
+        sys.stdout.write(str(output))
+    elif _has_rich and isinstance(output, Text):
+        _console.print(output)
+    elif plain:
+        sys.stdout.write(output)
+    else:
+        render_and_print(output)
+
+
+def print_output(output: Output) -> None:
+    """Print a structured payload with exactly one trailing newline."""
+    rendered = output.render()
+    if isinstance(rendered, PlainText):
+        write_output(PlainText(str(rendered).rstrip("\n") + "\n"))
+    else:
+        rendered.rstrip()
+        write_output(rendered)
+
+
 # ── Headings ─────────────────────────────────────────────────────────────
 
 def heading(title: str, subtitle: str | None = None) -> str:
@@ -157,38 +243,35 @@ def section(text: str) -> str:
 
 # ── Status indicators ────────────────────────────────────────────────────
 
-def success(text: str) -> str:
-    return _s(f"  [success]✓[/success] {text}", f"  ✓ {text}")
+def success(text: str) -> Output:
+    return Output().add("  ✓ ", "success").add(text)
 
 
-def error(text: str) -> str:
-    return _s(f"  [error]✗[/error] {text}", f"  ✗ {text}")
+def error(text: str) -> Output:
+    return Output().add("  ✗ ", "error").add(text)
 
 
-def warning(text: str) -> str:
-    return _s(f"  [warning]⚠[/warning] {text}", f"  ⚠ {text}")
+def warning(text: str) -> Output:
+    return Output().add("  ⚠ ", "warning").add(text)
 
 
-def check(text: str) -> str:
-    return _s(f"[success]✓[/success] {text}", f"✓ {text}")
+def check(text: str) -> Output:
+    return Output().add("✓ ", "success").add(text)
 
 
-def cross(text: str) -> str:
-    return _s(f"[error]✗[/error] {text}", f"✗ {text}")
+def cross(text: str) -> Output:
+    return Output().add("✗ ", "error").add(text)
 
 
-def warn_mark(text: str) -> str:
-    return _s(f"[warning]⚠[/warning] {text}", f"⚠ {text}")
+def warn_mark(text: str) -> Output:
+    return Output().add("⚠ ", "warning").add(text)
 
 
 # ── Content formatting ───────────────────────────────────────────────────
 
-def key_value(key: str, value: str, indent: int = 2) -> str:
+def key_value(key: str, value: str, indent: int = 2) -> Output:
     space = " " * indent
-    return _s(
-        f"{space}[label]{key}:[/label] {value}",
-        f"{space}{key}: {value}",
-    )
+    return Output().add(f"{space}{key}: ", "label").add(value)
 
 
 def pattern_entry(
@@ -198,59 +281,48 @@ def pattern_entry(
     group: str = "",
     type_label: str = "",
     indent: int = 2,
-) -> str:
-    """Return a formatted pattern entry line."""
+) -> Output:
+    """Return a formatted pattern entry line as literal fragments."""
     space = " " * indent
+    entry = Output().add(f"{space}[{index}] ")
     if enabled:
-        status = _s("[success]✓[/success]", "✓")
+        entry.add("✓", "success")
     else:
-        status = _s("[error]✗[/error]", "✗")
-
-    # Escape user data that might contain Rich-tag-like brackets (e.g. [TEST])
-    if _has_rich and not should_strip():
-        from rich.markup import escape as _rich_escape
-        desc_safe = _rich_escape(description)
-        grp_safe = _rich_escape(group) if group else ""
-    else:
-        desc_safe = description
-        grp_safe = group
-
-    parts = [f"{space}[{index}]", status, desc_safe]
+        entry.add("✗", "error")
+    entry.add(f" {description}")
     if type_label:
-        parts.append(_s(f"[dim]({type_label})[/dim]", f"({type_label})"))
-    if grp_safe:
-        parts.append(_s(f"[muted]group: {grp_safe}[/muted]", f"group: {grp_safe}"))
-
-    return " ".join(parts)
-
-
-def muted(text: str) -> str:
-    return _s(f"[muted]{text}[/muted]", text)
+        entry.add(f" ({type_label})", "dim")
+    if group:
+        entry.add(f" group: {group}", "muted")
+    return entry
 
 
-def bold(text: str) -> str:
-    return _s(f"[bold]{text}[/bold]", text)
+def muted(text: str) -> Output:
+    return Output().add(text, "muted")
 
 
-def dim(text: str) -> str:
-    return _s(f"[dim]{text}[/dim]", text)
+def bold(text: str) -> Output:
+    return Output().add(text, "bold")
 
 
-def path(text: str) -> str:
-    return _s(f"[path]{text}[/path]", text)
+def dim(text: str) -> Output:
+    return Output().add(text, "dim")
 
 
-def label(text: str) -> str:
-    return _s(f"[label]{text}[/label]", text)
+def path(text: str) -> Output:
+    return Output().add(text, "path")
+
+
+def label(text: str) -> Output:
+    return Output().add(text, "label")
 
 
 def literal(text: str) -> str:
-    """Escape dynamic text for Rich-markup output so it renders verbatim.
+    """Escape dynamic text for a Rich-markup string sink (legacy helper).
 
-    Payload text like the plugin's approval message contains literal brackets
-    (``[custom-dangerous-patterns]``) that Rich would parse as tags. Same
-    treatment as pattern_entry's user data: escaped on TTY, raw elsewhere
-    (markup stripping never touches those brackets — see ``_strip_markup``).
+    Escapes only on a styled terminal; the plain path still runs markup
+    removal, so a markup string sink cannot carry literal brackets. Prefer
+    :class:`Output`, which appends literals as data and needs no escaping.
     """
     if _has_rich and not should_strip():
         from rich.markup import escape as _rich_escape
@@ -302,11 +374,8 @@ def divider() -> str:
 
 # ── Config path display ──────────────────────────────────────────────────
 
-def path_info(label: str, path: str) -> str:
-    return _s(
-        f"  [label]{label}:[/label] [path]{path}[/path]",
-        f"  {label}: {path}",
-    )
+def path_info(label: str, path: str) -> Output:
+    return Output().add(f"  {label}: ", "label").add(path, "path")
 
 
 # ── Internal rendering ───────────────────────────────────────────────────

@@ -1571,7 +1571,7 @@ def test_cli_result_contract_validate_adapter(cli_module, tmp_path, capsys):
 
 def test_config_update_reminder(cli_module):
     """_config_update_reminder mentions restart."""
-    reminder = cli_module._config_update_reminder()
+    reminder = str(cli_module._config_update_reminder().render())
     assert "restart" in reminder.lower()
     assert "Hermes" in reminder
 
@@ -1590,12 +1590,17 @@ def _stub_builtins():
     ]
 
 
+def _rendered(lines) -> list[str]:
+    """Plain text of structured display lines."""
+    return [str(line.render()) for line in lines]
+
+
 def test_format_builtins_smoke(cli_module, monkeypatch):
     """_format_builtins returns a list with header."""
     monkeypatch.setattr(cli_module, "_get_builtin_patterns", _stub_builtins)
     lines = cli_module._format_builtins()
     assert len(lines) > 1
-    assert "BUILT-IN patterns" in lines[0]
+    assert "BUILT-IN patterns" in _rendered(lines)[0]
 
 
 def test_format_builtins_with_search(cli_module, monkeypatch):
@@ -1604,7 +1609,7 @@ def test_format_builtins_with_search(cli_module, monkeypatch):
     lines_all = cli_module._format_builtins()
     lines_filtered = cli_module._format_builtins(search_term="git")
     assert len(lines_filtered) < len(lines_all)
-    assert any("git" in line.lower() for line in lines_filtered)
+    assert any("git" in line.lower() for line in _rendered(lines_filtered))
 
 
 def test_get_builtin_patterns_returns_full_table(cli_module, monkeypatch):
@@ -1646,11 +1651,11 @@ def test_get_builtin_patterns_none_when_unavailable(cli_module, monkeypatch):
 def test_format_builtins_distinguishes_unavailable_from_empty(cli_module, monkeypatch):
     """"Unavailable" and "no patterns match the filter" are different answers."""
     monkeypatch.setattr(cli_module, "_get_builtin_patterns", lambda: None)
-    unavailable = "\n".join(cli_module._format_builtins())
+    unavailable = "\n".join(_rendered(cli_module._format_builtins()))
     assert "unavailable" in unavailable.lower()
 
     monkeypatch.setattr(cli_module, "_get_builtin_patterns", lambda: [])
-    empty = "\n".join(cli_module._format_builtins())
+    empty = "\n".join(_rendered(cli_module._format_builtins()))
     assert "no built-in patterns match the filter" in empty
     assert "unavailable" not in empty.lower()
 
@@ -2684,3 +2689,328 @@ def test_log_source_contract_cli_follow_forwards_filters(monkeypatch, cli_module
     assert exit_code == 0
     assert output == ""
     assert calls == [(log_dir, "ERROR", "2026-06-01")]
+
+
+# ---------------------------------------------------------------------------
+# Literal data through every CLI sink (plan 059)
+# ---------------------------------------------------------------------------
+
+_LITERAL_MODES = ["pipe", "tty", "no-color", "dumb"]
+
+
+def _literal_output(cli_module, monkeypatch, capsys, argv, mode):
+    """Dispatch *argv* and return visible text for the requested sink mode.
+
+    ``tty`` forces a styled terminal and reads the patched Console stream;
+    the other modes leave the default (non-terminal) Console in place and read
+    stdout, so they cover pipes, NO_COLOR, dumb terminals and the no-Rich
+    fallback. ANSI codes are removed before assertions compare visible text.
+    """
+    if mode == "no-rich":
+        display = importlib.import_module("hermes_plugins.display")
+        monkeypatch.setattr(display, "_has_rich", False)
+        monkeypatch.setitem(sys.modules, "rich.text", None)
+        _dispatch(cli_module, argv)
+        return _visible(capsys.readouterr().out)
+
+    if mode == "tty":
+        stream = _capture_test_console(monkeypatch, terminal=True)
+        monkeypatch.delenv("NO_COLOR", raising=False)
+        monkeypatch.setenv("TERM", "xterm")
+        _dispatch(cli_module, argv)
+        return _visible(stream.getvalue())
+
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    if mode == "no-color":
+        monkeypatch.setenv("NO_COLOR", "1")
+    elif mode == "dumb":
+        monkeypatch.setenv("TERM", "dumb")
+    _dispatch(cli_module, argv)
+    return _visible(capsys.readouterr().out)
+
+
+def _literal_policy(tmp_path, patterns, name="[prod]-policy"):
+    """Directory-mode policy containing *patterns*, at a bracketed path."""
+    policy = tmp_path / name
+    policy.mkdir(exist_ok=True)
+    _write_config_yaml(policy, {"patterns": patterns}, "10-rules.yaml")
+    return policy
+
+
+def _literal_entry(
+    description,
+    group="",
+    enabled=False,
+    protected=False,
+    pattern=r"\[prod\]\s+echo",
+):
+    return {
+        "pattern": pattern,
+        "description": description,
+        "group": group,
+        "enabled": enabled,
+        "protected": protected,
+    }
+
+
+@pytest.mark.parametrize("mode", _LITERAL_MODES + ["no-rich"])
+def test_literal_output_list_keeps_tags_groups_and_path(
+    cli_module, monkeypatch, capsys, tmp_path, mode
+):
+    """A [TEST]/[prod] description, [grp] group and bracketed path survive."""
+    policy = _literal_policy(
+        tmp_path, [_literal_entry("[TEST] block [prod]", group="[grp]")]
+    )
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(policy))
+
+    emitted = _literal_output(cli_module, monkeypatch, capsys, ["list"], mode)
+
+    assert "  [1] ✗ [TEST] block [prod] group: [grp]" in emitted
+    assert str(policy) in emitted
+
+
+@pytest.mark.parametrize("mode", ["pipe", "tty"])
+def test_literal_output_list_keeps_unmatched_and_repeated_brackets(
+    cli_module, monkeypatch, capsys, tmp_path, mode
+):
+    """Unmatched closers, doubled brackets and backslashes are data, not markup."""
+    description = r"weird ] tag [[double]] and back\slash"
+    policy = _literal_policy(tmp_path, [_literal_entry(description)])
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(policy))
+
+    emitted = _literal_output(cli_module, monkeypatch, capsys, ["list"], mode)
+
+    assert f"  [1] ✗ {description}" in emitted
+
+
+@pytest.mark.parametrize("mode", ["pipe", "tty"])
+def test_literal_output_info_keeps_group_and_protected_description(
+    cli_module, monkeypatch, capsys, tmp_path, mode
+):
+    """The dashboard's dynamic group and protected labels stay literal."""
+    policy = _literal_policy(
+        tmp_path,
+        [_literal_entry("[TEST] guard", group="[prod]", enabled=True, protected=True)],
+    )
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(policy))
+
+    emitted = _literal_output(cli_module, monkeypatch, capsys, ["info"], mode)
+
+    assert "[prod]" in emitted
+    assert "[TEST] guard" in emitted
+
+
+@pytest.mark.parametrize("mode", ["pipe", "tty"])
+def test_literal_output_validate_keeps_bracketed_source(
+    cli_module, monkeypatch, capsys, tmp_path, mode
+):
+    """A bracketed source filename reaches the report verbatim."""
+    policy = tmp_path / "[prod]-invalid"
+    policy.mkdir()
+    (policy / "[prod].yaml").write_text(
+        "patterns:\n  - pattern: '[unclosed'\n    description: '[TEST] bad [prod]'\n",
+        encoding="utf-8",
+    )
+
+    emitted = _literal_output(
+        cli_module, monkeypatch, capsys, ["validate", str(policy)], mode
+    )
+
+    assert "[prod].yaml" in emitted
+    assert "Result: INVALID" in emitted
+
+
+@pytest.mark.parametrize("mode", ["pipe", "tty", "no-rich"])
+def test_literal_output_add_dry_run_keeps_every_value(
+    cli_module, monkeypatch, capsys, tmp_path, mode
+):
+    """Dry-run echoes description, regex and group without tag interpretation."""
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(tmp_path / "policy"))
+    argv = [
+        "add",
+        "-t",
+        "block",
+        "-p",
+        r"\[prod\][a-z]+\s+echo",
+        "-d",
+        "[TEST] add [prod]",
+        "-g",
+        "[grp]",
+        "--dry-run",
+    ]
+
+    emitted = _literal_output(cli_module, monkeypatch, capsys, argv, mode)
+
+    assert "[TEST] add [prod]" in emitted
+    assert r"\[prod\][a-z]+\s+echo" in emitted
+    assert "[grp]" in emitted
+
+
+@pytest.mark.parametrize("mode", ["pipe", "tty"])
+def test_literal_output_add_success_keeps_description(
+    cli_module, monkeypatch, capsys, tmp_path, mode
+):
+    """The written-entry confirmation quotes the description literally."""
+    policy = tmp_path / "[prod]-add"
+    policy.mkdir()
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(policy))
+    argv = [
+        "add",
+        "-t",
+        "block",
+        "-p",
+        r"\[prod\]\s+echo",
+        "-d",
+        "[TEST] added [prod]",
+    ]
+
+    emitted = _literal_output(cli_module, monkeypatch, capsys, argv, mode)
+
+    assert '"[TEST] added [prod]"' in emitted
+
+
+@pytest.mark.parametrize("mode", ["pipe", "tty"])
+def test_literal_output_toggle_dry_run_keeps_description(
+    cli_module, monkeypatch, capsys, tmp_path, mode
+):
+    """Enable's dry-run preview lists the bracketed description unchanged."""
+    policy = _literal_policy(tmp_path, [_literal_entry("[prod] toggle")])
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(policy))
+
+    emitted = _literal_output(
+        cli_module, monkeypatch, capsys, ["enable", "1", "--dry-run"], mode
+    )
+
+    assert "Would enable the following patterns:" in emitted
+    assert "[prod] toggle" in emitted
+
+
+@pytest.mark.parametrize("mode", ["pipe", "tty"])
+def test_literal_output_toggle_already_keeps_description(
+    cli_module, monkeypatch, capsys, tmp_path, mode
+):
+    """The no-op toggle report keeps the bracketed description."""
+    policy = _literal_policy(tmp_path, [_literal_entry("[prod] toggle")])
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(policy))
+
+    emitted = _literal_output(cli_module, monkeypatch, capsys, ["disable", "1"], mode)
+
+    assert "Pattern(s) already disabled:" in emitted
+    assert "[prod] toggle" in emitted
+
+
+@pytest.mark.parametrize("mode", ["pipe", "tty", "no-rich"])
+def test_literal_output_remove_multiple_matches(
+    cli_module, monkeypatch, capsys, tmp_path, mode
+):
+    """The ambiguity list shows the bracketed target and every description."""
+    policy = _literal_policy(
+        tmp_path,
+        [
+            _literal_entry("[prod] one", pattern=r"\[prod\]\s+one"),
+            _literal_entry("[prod] two", pattern=r"\[prod\]\s+two"),
+        ],
+    )
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(policy))
+
+    emitted = _literal_output(cli_module, monkeypatch, capsys, ["remove", "[prod]"], mode)
+
+    assert "Multiple patterns match '[prod]'" in emitted
+    assert "[prod] one" in emitted
+    assert "[prod] two" in emitted
+
+
+@pytest.mark.parametrize("mode", ["pipe", "tty", "no-rich"])
+def test_literal_output_remove_confirmation_keeps_description_and_writes_nothing(
+    cli_module, monkeypatch, capsys, tmp_path, mode
+):
+    """The confirmation preview is literal and a refusal leaves the file alone."""
+    policy = _literal_policy(tmp_path, [_literal_entry("[prod] remove me")])
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(policy))
+    source = policy / "10-rules.yaml"
+    before = source.read_text(encoding="utf-8")
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "n")
+
+    emitted = _literal_output(cli_module, monkeypatch, capsys, ["remove", "1"], mode)
+
+    assert "Matched pattern: [1] BLOCK: [prod] remove me" in emitted
+    assert "Cancelled." in emitted
+    assert source.read_text(encoding="utf-8") == before
+
+
+@pytest.mark.parametrize("mode", ["pipe", "tty"])
+def test_literal_output_logs_footer_and_body(
+    cli_module, monkeypatch, capsys, tmp_path, mode
+):
+    """A bracketed log filename and message survive body and footer."""
+    logs_mod = importlib.import_module("hermes_plugins.logs")
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / "[prod].log").write_text(
+        "2026-06-22 10:00:00,000 INFO custom-dangerous-patterns: "
+        "[TEST] payload [prod]\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(logs_mod, "get_default_log_path", lambda: log_dir)
+
+    emitted = _literal_output(cli_module, monkeypatch, capsys, ["logs"], mode)
+
+    assert "[TEST] payload [prod]" in emitted
+    assert "[prod].log" in emitted
+
+
+@pytest.mark.parametrize("mode", ["pipe", "tty"])
+def test_literal_output_toggle_menu_keeps_description(
+    cli_module, monkeypatch, capsys, tmp_path, mode
+):
+    """The interactive selection menu lists the bracketed description."""
+    policy = _literal_policy(tmp_path, [_literal_entry("[prod] menu")])
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(policy))
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "0")
+
+    emitted = _literal_output(cli_module, monkeypatch, capsys, ["enable"], mode)
+
+    assert "[prod] menu" in emitted
+    assert "Cancelled." in emitted
+
+
+@pytest.mark.parametrize("mode", ["pipe", "tty"])
+def test_literal_output_remove_menu_keeps_description(
+    cli_module, monkeypatch, capsys, tmp_path, mode
+):
+    """The interactive removal menu lists the bracketed description."""
+    policy = _literal_policy(tmp_path, [_literal_entry("[prod] menu")])
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(policy))
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "0")
+
+    emitted = _literal_output(cli_module, monkeypatch, capsys, ["remove"], mode)
+
+    assert "[prod] menu" in emitted
+    assert "Cancelled." in emitted
+
+
+@pytest.mark.parametrize("mode", ["pipe", "tty"])
+def test_literal_output_init_keeps_destination_path(
+    cli_module, monkeypatch, capsys, tmp_path, mode
+):
+    """Init reports the bracketed destination it actually created."""
+    destination = tmp_path / "[prod]-init"
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(destination))
+
+    emitted = _literal_output(cli_module, monkeypatch, capsys, ["init"], mode)
+
+    assert f"{destination}/" in emitted
+
+
+@pytest.mark.parametrize("mode", ["pipe", "tty"])
+def test_literal_output_validate_missing_path(
+    cli_module, monkeypatch, capsys, tmp_path, mode
+):
+    """A missing bracketed path is reported verbatim, not as a tag."""
+    missing = tmp_path / "[prod]-absent"
+
+    emitted = _literal_output(
+        cli_module, monkeypatch, capsys, ["validate", str(missing)], mode
+    )
+
+    assert str(missing) in emitted

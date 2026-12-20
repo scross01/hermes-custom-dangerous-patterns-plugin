@@ -26,6 +26,11 @@ if TYPE_CHECKING:
     from rich.text import Text
 
     from .config import ConfigRevision
+    from .display import Output
+
+    # CLI payloads are structured Text on styled terminals and plain strings
+    # (PlainText) everywhere else; both keep the two-value tuple shape.
+    Rendered = str | Text
 
 # ---------------------------------------------------------------------------
 # Command handlers — each returns (output: str, exit_code: int)
@@ -39,21 +44,21 @@ def cmd_list(
     disabled: bool = False,
     enabled: bool = False,
     builtins: bool = False,
-) -> tuple[str, int]:
+) -> tuple[str | Text, int]:
     """List all user-defined patterns with their type, status, and description."""
     from .config import load_config, resolve_config_path
 
     config_path = resolve_config_path()
     config = load_config(force=True, integrity_check=False)
 
-    from .display import _s, path_info, pattern_entry
+    from .display import Output, path_info, pattern_entry
 
     if not config_path.exists():
-        return (
-            f"[error]✗[/error] No config found at [path]{config_path}[/path]\n\n"
-            f"Run `hermes custom-dangerous-patterns init` to create a starter config.\n",
-            0,
-        )
+        out = Output()
+        out.add("✗ ", "error").add("No config found at ").add(str(config_path), "path")
+        out.add("\n\n")
+        out.add("Run `hermes custom-dangerous-patterns init` to create a starter config.\n")
+        return out.render(), 0
 
     # Build config path display at start
     if config_path.is_dir():
@@ -62,9 +67,9 @@ def cmd_list(
     else:
         path_display = str(config_path)
 
-    lines: list[str] = []
+    lines: list[Output] = []
     lines.append(path_info("Config", path_display))
-    lines.append("")
+    lines.append(Output())
 
     sections: list[tuple[str, str, bool]] = [
         ("BLOCK", "patterns", False),
@@ -107,22 +112,16 @@ def cmd_list(
         disabled_count = len(indexed) - active_count
 
         colour = section_colours.get(section_label, "white")
-        styled_label = _s(
-            f"[{colour} bold]◆ {section_label}[/{colour} bold]",
-            f"◆ {section_label}",
-        )
-        parts = [f"{styled_label} patterns"]
+        section_line = Output().add(f"◆ {section_label}", f"bold {colour}").add(" patterns")
         if active_count and disabled_count:
-            parts.append(f"[dim]({active_count} active, {disabled_count} disabled)[/dim]")
+            section_line.add(f" ({active_count} active, {disabled_count} disabled)", "dim")
         elif active_count:
-            parts.append(f"[dim]({active_count} active)[/dim]")
+            section_line.add(f" ({active_count} active)", "dim")
         else:
-            parts.append(f"[dim]({disabled_count} disabled)[/dim]")
-
-        lines.append(" ".join(parts))
+            section_line.add(f" ({disabled_count} disabled)", "dim")
         if retired:
-            parts_line = " ".join(parts) + " [dim](retired — no longer enforced)[/dim]"
-            lines[-1] = parts_line
+            section_line.add(" (retired — no longer enforced)", "dim")
+        lines.append(section_line)
 
         for idx, entry in indexed:
             is_enabled = entry.get("enabled", True)
@@ -130,7 +129,7 @@ def cmd_list(
             grp = entry.get("group", "")
             entry_line = pattern_entry(idx, is_enabled, desc, grp)
             if retired:
-                entry_line += " [dim]⚠ INERT[/dim]"
+                entry_line.add(" ⚠ INERT", "dim")
             lines.append(entry_line)
             total_shown += 1
 
@@ -138,19 +137,22 @@ def cmd_list(
         config.get(key) for key in ("patterns", "allow_patterns", "deny_patterns")
     )
     if total_shown == 0:
+        message_line = Output().add("\n")
         if has_any_patterns and (pattern_type or group or search or disabled or enabled):
-            lines.append("\n[muted]No patterns match your filters.[/muted]")
+            message_line.add("No patterns match your filters.", "muted")
         else:
-            lines.append(
-                "\n[muted]No custom patterns defined. "
-                "Edit your config file or use `hermes custom-dangerous-patterns add`.[/muted]"
+            message_line.add(
+                "No custom patterns defined. "
+                "Edit your config file or use `hermes custom-dangerous-patterns add`.",
+                "muted",
             )
+        lines.append(message_line)
 
     if builtins:
-        lines.append("")
+        lines.append(Output())
         lines.extend(_format_builtins(search_term=search))
 
-    return ("\n".join(lines) + "\n", 0)
+    return Output().extend_lines(lines).render(), 0
 
 
 def cmd_test(
@@ -489,34 +491,49 @@ def _check_builtins_for_test(
     return matches
 
 
-def _init_destination_refusal(config_path: Path, detail: str) -> tuple[str, int]:
+def _init_destination_refusal(config_path: Path, detail: str) -> tuple[str | Text, int]:
     """Explain why init will not use *config_path* as its destination.
 
     init only ever creates a policy directory. It must not silently create a
     sibling directory when the configured destination is a file, and --force
     must not turn a file or symlink into a directory.
     """
+    from .display import Output
+
     lines = [
-        f"[error]✗[/error] Config destination cannot be initialized: "
-        f"[path]{config_path}[/path]",
-        f"  {detail}",
-        "",
-        "init only creates a policy directory; it never writes to or replaces a file.",
-        "Even [bold]--force[/bold] will not change a file or symlink into a directory.",
-        "",
-        "To choose a directory:",
-        "  - set [bold]HERMES_CUSTOM_PATTERNS_PATH[/bold] to a directory path, or",
-        "  - move the existing policy into a directory manually.",
-        "",
-        "[dim]Existing single-file configs remain supported for loading and management.[/dim]",
+        Output()
+        .add("✗ ", "error")
+        .add("Config destination cannot be initialized: ")
+        .add(str(config_path), "path"),
+        Output().add(f"  {detail}"),
+        Output(),
+        Output().add(
+            "init only creates a policy directory; it never writes to or replaces a file."
+        ),
+        Output()
+        .add("Even ")
+        .add("--force", "bold")
+        .add(" will not change a file or symlink into a directory."),
+        Output(),
+        Output().add("To choose a directory:"),
+        Output()
+        .add("  - set ")
+        .add("HERMES_CUSTOM_PATTERNS_PATH", "bold")
+        .add(" to a directory path, or"),
+        Output().add("  - move the existing policy into a directory manually."),
+        Output(),
+        Output().add(
+            "Existing single-file configs remain supported for loading and management.",
+            "dim",
+        ),
     ]
-    return ("\n".join(lines) + "\n", 1)
+    return Output().extend_lines(lines).render(), 1
 
 
 def cmd_init(
     with_examples: bool = False,
     force: bool = False,
-) -> tuple[str, int]:
+) -> tuple[Rendered, int]:
     """Create a starter config directory and guide the user.
 
     Creates the directory returned by :func:`resolve_config_path` with
@@ -540,7 +557,7 @@ def cmd_init(
 
     config_path = resolve_config_path()
 
-    from .display import bold, success
+    from .display import Output, bold, success
 
     # Check the actual kind before inferring anything from the name: an
     # existing directory is a directory even when it ends in .yaml, while a
@@ -565,23 +582,24 @@ def cmd_init(
     # init creates a directory: combined loading would otherwise change policy.
     legacy = legacy_config_source(config_path)
     if legacy is not None:
-        return (
-            f"[error]✗[/error] A legacy single-file config still exists at "
-            f"[path]{legacy}[/path]\n"
+        out = Output()
+        out.add("✗ ", "error").add("A legacy single-file config still exists at ")
+        out.add(str(legacy), "path").add("\n")
+        out.add(
             "  It could not be migrated automatically. Merge it into the "
             "directory or fix the\n"
-            "  migration error logged at startup before running init.\n",
-            1,
+            "  migration error logged at startup before running init.\n"
         )
+        return out.render(), 1
 
     # Check if config already exists
     if config_path.exists():
         if not force:
-            return (
-                f"[warning]⚠[/warning] Config already exists at [path]{config_path}[/path]\n"
-                f"Use [bold]--force[/bold] to overwrite.\n",
-                1,
-            )
+            out = Output()
+            out.add("⚠ ", "warning").add("Config already exists at ")
+            out.add(str(config_path), "path").add("\n")
+            out.add("Use ").add("--force", "bold").add(" to overwrite.\n")
+            return out.render(), 1
 
     example_files: list[tuple[str, int, int, int]] = []
     try:
@@ -595,11 +613,10 @@ def cmd_init(
             # Copy all bundled example files (enabled by default — no `enabled: false`)
             example_files = _copy_example_files(config_path)
     except OSError as exc:
-        return (
-            f"[error]✗[/error] Failed to initialize [path]{config_path}[/path]: {exc}\n"
-            "[dim]No success was reported. Review the directory before retrying.[/dim]\n",
-            1,
-        )
+        out = Output().add("✗ ", "error").add("Failed to initialize ")
+        out.add(str(config_path), "path").add(": ").add(str(exc)).add("\n")
+        out.add("No success was reported. Review the directory before retrying.\n", "dim")
+        return out.render(), 1
 
     saved_files = ["00-test.yaml"] + [fname for fname, _b, _a, _d in example_files]
     total_block = len(test_config.get("patterns", []))
@@ -611,20 +628,26 @@ def cmd_init(
         total_deny += d
 
     lines = [
-        success(
-            f"Created: [path]{config_path}/[/path] [dim]({', '.join(sorted(saved_files))})[/dim]"
+        success("Created: ")
+        .add(f"{config_path}/", "path")
+        .add(f" ({', '.join(sorted(saved_files))})", "dim"),
+        Output().add(
+            f"  {total_block} block, {total_allow} allow, {total_deny} deny patterns", "dim"
         ),
-        f"  [dim]{total_block} block, {total_allow} allow, {total_deny} deny patterns[/dim]",
-        "",
+        Output(),
         bold("Next steps:"),
-        "  1. Review the config: " + bold("hermes custom-dangerous-patterns list"),
-        "  2. Enable test patterns: " + bold(
-            "hermes custom-dangerous-patterns enable --group testing"
-        ),
-        "  3. Add new patterns: " + bold("hermes custom-dangerous-patterns add"),
-        "  4. Restart Hermes for changes to take effect",
+        Output()
+        .add("  1. Review the config: ")
+        .extend(bold("hermes custom-dangerous-patterns list")),
+        Output()
+        .add("  2. Enable test patterns: ")
+        .extend(bold("hermes custom-dangerous-patterns enable --group testing")),
+        Output()
+        .add("  3. Add new patterns: ")
+        .extend(bold("hermes custom-dangerous-patterns add")),
+        Output().add("  4. Restart Hermes for changes to take effect"),
     ]
-    return ("\n".join(lines) + "\n", 0)
+    return Output().extend_lines(lines).render(), 0
 
 
 def _write_init_yaml(config_dict: dict[str, Any], target: Path) -> None:
@@ -733,7 +756,7 @@ def cmd_enable(
     pattern_type: str | None = None,
     group: str | None = None,
     dry_run: bool = False,
-) -> tuple[str, int]:
+) -> tuple[Rendered, int]:
     """Enable patterns by index, description, or group.
 
     With no arguments, launches interactive selection.
@@ -748,7 +771,7 @@ def cmd_disable(
     pattern_type: str | None = None,
     group: str | None = None,
     dry_run: bool = False,
-) -> tuple[str, int]:
+) -> tuple[Rendered, int]:
     """Disable patterns by index, description, or group.
 
     With no arguments, launches interactive selection.
@@ -764,7 +787,7 @@ def _toggle_patterns(
     pattern_type: str | None,
     group: str | None,
     dry_run: bool,
-) -> tuple[str, int]:
+) -> tuple[Rendered, int]:
     """Shared implementation for enable/disable commands.
 
     When no target, group, or type is specified, launches interactive
@@ -774,11 +797,13 @@ def _toggle_patterns(
 
     config_path = resolve_config_path()
     if not config_path.exists():
-        return (
-            f"[error]✗[/error] No config found at [path]{config_path}[/path]\n\n"
-            f"Run `hermes custom-dangerous-patterns init` to create a starter config.\n",
-            1,
-        )
+        from .display import Output
+
+        out = Output()
+        out.add("✗ ", "error").add("No config found at ").add(str(config_path), "path")
+        out.add("\n\n")
+        out.add("Run `hermes custom-dangerous-patterns init` to create a starter config.\n")
+        return out.render(), 1
 
     config, revision = load_config_for_write()
     action = "enabled" if enable else "disabled"
@@ -805,7 +830,11 @@ def _toggle_patterns(
         # Match by group
         matched = [e for e in all_entries if e.get("group", "") == group]
         if not matched:
-            return (f"[warning]⚠[/warning] No patterns found in group '[bold]{group}[/bold]'.\n", 1)
+            from .display import Output
+
+            out = Output().add("⚠ ", "warning").add("No patterns found in group '")
+            out.add(group, "bold").add("'.\n")
+            return out.render(), 1
     elif target is not None:
         # Try index first
         try:
@@ -824,19 +853,32 @@ def _toggle_patterns(
                 matched = [e for e in matched if e["_section"] == section]
 
             if len(matched) > 1:
+                from .display import Output
+
                 lines = [
-                    f"[warning]⚠[/warning] Multiple patterns match "
-                    f"'[bold]{target}[/bold]'. Use index or be more "
-                    f"specific:"
+                    Output()
+                    .add("⚠ ", "warning")
+                    .add("Multiple patterns match '")
+                    .add(target, "bold")
+                    .add("'. Use index or be more specific:")
                 ]
                 for i, e in enumerate(all_entries):
                     if e in matched:
                         type_label = e["_section"].replace("_patterns", "").upper()
-                        lines.append(f"  [{i + 1}] [bold]{type_label}:[/bold] {e['description']}")
-                return ("\n".join(lines) + "\n", 1)
+                        lines.append(
+                            Output()
+                            .add(f"  [{i + 1}] ")
+                            .add(f"{type_label}:", "bold")
+                            .add(f" {e['description']}")
+                        )
+                return Output().extend_lines(lines).render(), 1
 
         if not matched:
-            return (f"[warning]⚠[/warning] No patterns matched '[bold]{target}[/bold]'.\n", 1)
+            from .display import Output
+
+            out = Output().add("⚠ ", "warning").add("No patterns matched '")
+            out.add(target, "bold").add("'.\n")
+            return out.render(), 1
     else:
         return _toggle_interactive(config, config_path, all_entries, enable, dry_run, revision)
 
@@ -847,27 +889,40 @@ def _toggle_patterns(
     to_change = [e for e in matched if e.get("enabled", True) != new_state]
 
     if not to_change:
-        names = ", ".join(
-            f'[{get_index(e, all_entries)}] [bold]"{e["description"]}"[/bold]' for e in already
-        )
-        return (f"[dim]Pattern(s) already {action}: {names}[/dim]\n", 0)
+        from .display import Output
+
+        out = Output().add(f"Pattern(s) already {action}: ", "dim")
+        for position, e in enumerate(already):
+            if position:
+                out.add(", ", "dim")
+            out.add(f"[{get_index(e, all_entries)}] ", "dim")
+            out.add(f'"{e["description"]}"', "bold")
+        out.add("\n")
+        return out.render(), 0
 
     # Check protected entries within the change set only: an already-disabled
     # protected entry must not block disabling other changeable group members.
     protected = [e for e in to_change if e.get("protected")]
     if protected and not enable:
-        names = ", ".join(f'[bold]"{e["description"]}"[/bold]' for e in protected)
-        return (
-            f"[error]✗[/error] Cannot disable protected patterns: {names}.\n"
-            f"Edit the config file directly to modify protected patterns.\n",
-            1,
-        )
+        from .display import Output
+
+        out = Output().add("✗ ", "error").add("Cannot disable protected patterns: ")
+        for position, e in enumerate(protected):
+            if position:
+                out.add(", ")
+            out.add(f'"{e["description"]}"', "bold")
+        out.add(".\n")
+        out.add("Edit the config file directly to modify protected patterns.\n")
+        return out.render(), 1
 
     if dry_run:
-        from .display import pattern_entry
+        from .display import Output, pattern_entry
 
         lines = [
-            f"[bold]Would {('enable' if enable else 'disable')} the following patterns:[/bold]"
+            Output().add(
+                f"Would {('enable' if enable else 'disable')} the following patterns:",
+                "bold",
+            )
         ]
         for e in to_change:
             lines.append(
@@ -879,8 +934,8 @@ def _toggle_patterns(
                 )
             )
         if already:
-            lines.append(f"[dim]Already {action}: {len(already)} pattern(s)[/dim]")
-        return ("\n".join(lines) + "\n", 0)
+            lines.append(Output().add(f"Already {action}: {len(already)} pattern(s)", "dim"))
+        return Output().extend_lines(lines).render(), 0
 
     # Apply the toggle to exactly the previewed change set
     changed = []
@@ -896,18 +951,21 @@ def _toggle_patterns(
     try:
         save_config(config, config_path, expected_revision=revision)
     except OSError as exc:
-        return (
-            f"[error]✗[/error] Failed to save configuration: {exc}\n",
-            1,
-        )
+        from .display import Output
 
-    lines = [f"[bold]{action.capitalize()} {len(changed)} pattern(s):[/bold]"]
+        out = Output().add("✗ ", "error").add("Failed to save configuration: ")
+        out.add(str(exc)).add("\n")
+        return out.render(), 1
+
+    from .display import Output
+
+    lines = [Output().add(f"{action.capitalize()} {len(changed)} pattern(s):", "bold")]
     for e in changed:
-        lines.append(f"  [{get_index(e, all_entries)}] {e['description']}")
+        lines.append(Output().add(f"  [{get_index(e, all_entries)}] {e['description']}"))
     if already:
-        lines.append(f"[dim]Already {action}: {len(already)} pattern(s)[/dim]")
+        lines.append(Output().add(f"Already {action}: {len(already)} pattern(s)", "dim"))
     lines.append(_config_update_reminder())
-    return ("\n".join(lines) + "\n", 0)
+    return Output().extend_lines(lines).render(), 0
 
 
 def _toggle_interactive(
@@ -917,7 +975,7 @@ def _toggle_interactive(
     enable: bool,
     dry_run: bool,
     revision: ConfigRevision,
-) -> tuple[str, int]:
+) -> tuple[Rendered, int]:
     """Interactive enable/disable with numbered selection."""
     from rich.text import Text
 
@@ -985,10 +1043,13 @@ def _toggle_interactive(
         _cprint()
 
     if not visible_entries:
-        return (
-            f"[dim]All patterns are already {action_past}. Nothing to {action}.[/dim]\n",
-            0,
+        from .display import Output
+
+        out = Output().add(
+            f"All patterns are already {action_past}. Nothing to {action}.", "dim"
         )
+        out.add("\n")
+        return out.render(), 0
 
     try:
         choice = input(f"Enter index to {action} (or 0 to cancel): ").strip()
@@ -998,7 +1059,9 @@ def _toggle_interactive(
     try:
         idx = int(choice)
     except ValueError:
-        return (f"Invalid index: {choice}\n", 1)
+        from .display import Output
+
+        return Output().add(f"Invalid index: {choice}\n").render(), 1
 
     if idx == 0:
         return ("Cancelled.\n", 0)
@@ -1006,20 +1069,31 @@ def _toggle_interactive(
     # Look up the entry in visible_entries by its global index
     entry = next((e for e in visible_entries if get_index(e, all_entries) == idx), None)
     if entry is None:
-        return (f"Invalid index: {idx}. Valid range: visible pattern indices.\n", 1)
+        from .display import Output
+
+        return (
+            Output()
+            .add(f"Invalid index: {idx}. Valid range: visible pattern indices.\n")
+            .render(),
+            1,
+        )
 
     # Check protected (only on disable)
     if not enable and entry.get("protected"):
-        return (
-            f'Pattern [{idx}] "{entry["description"]}" is protected.\n'
-            f"Edit the config file directly to modify protected patterns.\n",
-            1,
-        )
+        from .display import Output
+
+        out = Output().add(f'Pattern [{idx}] "{entry["description"]}" is protected.\n')
+        out.add("Edit the config file directly to modify protected patterns.\n")
+        return out.render(), 1
 
     # Check if already in desired state
     already = entry.get("enabled", True) == enable
     if already:
-        return (f'Pattern [{idx}] "{entry["description"]}" is already {action_past}.\n', 0)
+        from .display import Output
+
+        return Output().add(
+            f'Pattern [{idx}] "{entry["description"]}" is already {action_past}.\n'
+        ).render(), 0
 
     type_label = _section_label(entry["_section"])
     print(f'\nYou selected: [{idx}] "{entry["description"]}" ({type_label})')
@@ -1033,12 +1107,14 @@ def _toggle_interactive(
         return ("Cancelled.\n", 0)
 
     if dry_run:
-        return (
+        from .display import Output
+
+        out = Output().add(
             f"Would {('enable' if enable else 'disable')} {type_label} pattern [{idx}]: "
-            f'"{entry["description"]}"\n'
-            f"Use without --dry-run to confirm.\n",
-            0,
         )
+        out.add(f'"{entry["description"]}"\n')
+        out.add("Use without --dry-run to confirm.\n")
+        return out.render(), 0
 
     # Apply the toggle
     if enable:
@@ -1051,23 +1127,26 @@ def _toggle_interactive(
     try:
         save_config(config, config_path, expected_revision=revision)
     except OSError as exc:
-        return (
-            f"[error]✗[/error] Failed to save configuration: {exc}\n",
-            1,
-        )
+        from .display import Output
 
-    return (
+        out = Output().add("✗ ", "error").add("Failed to save configuration: ")
+        out.add(str(exc)).add("\n")
+        return out.render(), 1
+
+    from .display import Output
+
+    out = Output().add(
         f"\u2713 {action_past.capitalize()} {type_label} pattern [{idx}]: "
-        f'"{entry["description"]}"\n'
-        f"{_config_update_reminder()}",
-        0,
     )
+    out.add(f'"{entry["description"]}"\n')
+    out.extend(_config_update_reminder())
+    return out.render(), 0
 
 
 def cmd_validate(
     path: str | None = None,
     quiet: bool = False,
-) -> tuple[str, int]:
+) -> tuple[Rendered, int]:
     """Validate config syntax and regexes.
 
     Strict validation for the CLI: every constituent source is inspected and
@@ -1075,7 +1154,7 @@ def cmd_validate(
     loading stays tolerant (see :func:`config.inspect_config`).
     """
     from .config import inspect_config, resolve_config_path
-    from .display import check, cross, literal, muted, path_info, success, warn_mark
+    from .display import Output, check, cross, muted, path_info, success, warn_mark
 
     config_path = Path(path) if path else resolve_config_path()
 
@@ -1084,12 +1163,10 @@ def cmd_validate(
     if not config_path.exists():
         if quiet:
             return ("", 2)
-        lines = [
-            cross(f"Config not found: [path]{config_path}[/path]"),
-            "",
-            "[bold red]Result: INVALID[/bold red] — file not found",
-        ]
-        return ("\n".join(lines) + "\n", 2)
+        out = Output().add("✗ ", "error").add("Config not found: ")
+        out.add(str(config_path), "path").add("\n\n")
+        out.add("Result: INVALID", "bold red").add(" — file not found\n")
+        return out.render(), 2
 
     inspection = inspect_config(config_path)
     errors = [d for d in inspection.diagnostics if d.severity == "error"]
@@ -1117,7 +1194,7 @@ def cmd_validate(
     source_errors = [d for d in errors if d.code in source_error_codes]
     schema_errors = [d for d in errors if d.code not in source_error_codes]
 
-    lines = [path_info("Config", path_display), ""]
+    lines: list[Output] = [path_info("Config", path_display), Output()]
     if source_errors:
         lines.append(cross(f"YAML: {len(source_errors)} source problem(s)"))
     elif inspection.raw is None and not errors:
@@ -1142,11 +1219,9 @@ def cmd_validate(
     allow_count = len(validated.get("allow_patterns", []))
     deny_count = len(validated.get("deny_patterns", []))
 
-    lines.append("")
+    lines.append(Output())
     lines.append(
-        muted(
-            f"Survivors: {block_count} block, {allow_count} allow, {deny_count} deny"
-        )
+        muted(f"Survivors: {block_count} block, {allow_count} allow, {deny_count} deny")
     )
 
     for title, group, mark in (
@@ -1155,46 +1230,54 @@ def cmd_validate(
     ):
         if not group:
             continue
-        lines.append("")
-        lines.append(f"{title}:")
+        lines.append(Output())
+        lines.append(Output().add(f"{title}:"))
         for diagnostic in group:
             location = diagnostic.section or "config"
             if diagnostic.index is not None:
                 location += f"[{diagnostic.index}]"
-            lines.append(mark(f"{location} {diagnostic.code}: {diagnostic.message}"))
+            line = mark(f"{location} {diagnostic.code}: ")
+            line.add(diagnostic.message)
+            lines.append(line)
             if diagnostic.source:
-                lines.append(muted(f"    source: {literal(diagnostic.source)}"))
+                lines.append(muted("    source: ").add(diagnostic.source))
 
     # Allow patterns are retired. Warn, but do NOT change the exit code: a
     # previously-valid config must not start failing CI or any gating script.
     if allow_count:
-        lines.append("")
+        lines.append(Output())
         lines.append(
-            warn_mark(
-                f"[yellow]allow[{allow_count}][/yellow] retired: allow patterns are "
-                f"no longer enforced. These entries are inert; remove them with "
-                f"`custom-dangerous-patterns remove --type allow <index>`."
+            warn_mark("")
+            .add(f"allow[{allow_count}]", "yellow")
+            .add(
+                " retired: allow patterns are no longer enforced. These entries "
+                "are inert; remove them with "
+                "`custom-dangerous-patterns remove --type allow <index>`."
             )
         )
 
-    lines.append("")
+    lines.append(Output())
     if exit_code == 0:
         lines.append(
-            success(
-                f"All regexes compile successfully "
-                f"[dim](patterns: {block_count} block, "
-                f"{allow_count} allow, {deny_count} deny)[/dim]"
+            success("All regexes compile successfully ").add(
+                f"(patterns: {block_count} block, {allow_count} allow, {deny_count} deny)",
+                "dim",
             )
         )
-        lines.append("")
-        lines.append("[bold green]Result: VALID[/bold green] — config is well-formed")
+        lines.append(Output())
+        lines.append(
+            Output()
+            .add("Result: VALID", "bold green")
+            .add(" — config is well-formed")
+        )
     else:
         lines.append(
-            "[bold red]Result: INVALID[/bold red]"
-            " — fix the reported errors before restarting Hermes"
+            Output()
+            .add("Result: INVALID", "bold red")
+            .add(" — fix the reported errors before restarting Hermes")
         )
 
-    return ("\n".join(lines) + "\n", exit_code)
+    return Output().extend_lines(lines).render(), exit_code
 
 
 def _config_content_files(config_path: Path) -> list[Path]:
@@ -1212,7 +1295,7 @@ def _config_content_files(config_path: Path) -> list[Path]:
     return files or [config_path]
 
 
-def cmd_info() -> tuple[str, int]:
+def cmd_info() -> tuple[str | Text, int]:
     """Show plugin configuration dashboard."""
     from .config import (
         _load_hash_data,
@@ -1222,18 +1305,18 @@ def cmd_info() -> tuple[str, int]:
         load_config,
         resolve_config_path,
     )
-    from .display import check, cross, muted, path_info, subheading, warn_mark
+    from .display import Output, check, cross, muted, path_info, warn_mark
 
     config_path = resolve_config_path()
 
-    lines: list[str] = []
+    lines: list[Output] = []
 
     if not config_path.exists():
         lines.append(cross("Config: not found"))
         lines.append(
             muted("  Run `hermes custom-dangerous-patterns init` to create a starter config.")
         )
-        return ("\n".join(lines) + "\n", 0)
+        return Output().extend_lines(lines).render(), 0
 
     path_display = get_config_path_display()
     lines.append(path_info("Config", path_display))
@@ -1272,8 +1355,8 @@ def cmd_info() -> tuple[str, int]:
 
     # Load config for counts
     config = load_config(force=True, integrity_check=False)
-    lines.append("")
-    lines.append(subheading("Pattern Counts"))
+    lines.append(Output())
+    lines.append(Output().add("◆ Pattern Counts", "subheading"))
     count_sections = [
         ("Block", "patterns"),
         ("Allow (retired)", "allow_patterns"),
@@ -1283,24 +1366,15 @@ def cmd_info() -> tuple[str, int]:
         entries = config.get(key, [])
         active = sum(1 for e in entries if e.get("enabled", True))
         disabled = len(entries) - active
+        count_line = Output().add(f"  {label:<18}: ", "bold").add(f"{len(entries):>3}")
         if active and disabled:
-            lines.append(
-                f"  [bold]{label:<18}:[/bold] {len(entries):>3}"
-                f" [dim]({active} active,"
-                f" {disabled} disabled)[/dim]"
-            )
+            count_line.add(f" ({active} active, {disabled} disabled)", "dim")
         elif active:
-            lines.append(
-                f"  [bold]{label:<18}:[/bold] {len(entries):>3} [dim]({active} active)[/dim]"
-            )
+            count_line.add(f" ({active} active)", "dim")
         elif entries:
-            lines.append(
-                f"  [bold]{label:<18}:[/bold] {len(entries):>3} [dim]({disabled} disabled)[/dim]"
-            )
-        else:
-            lines.append(f"  [bold]{label:<18}:[/bold] {len(entries):>3}")
+            count_line.add(f" ({disabled} disabled)", "dim")
+        lines.append(count_line)
 
-    # Protected patterns
     # Protected patterns
     protected_entries = []
     for section in ("patterns", "allow_patterns", "deny_patterns"):
@@ -1309,11 +1383,14 @@ def cmd_info() -> tuple[str, int]:
                 protected_entries.append(entry)
 
     if protected_entries:
-        lines.append("")
-        lines.append(subheading("Protected Patterns"))
+        lines.append(Output())
+        lines.append(Output().add("◆ Protected Patterns", "subheading"))
+        active_protected = len([e for e in protected_entries if e.get("enabled", True)])
         lines.append(
-            f"  [bold]{len(protected_entries)} registered[/bold], "
-            f"[dim]{len([e for e in protected_entries if e.get('enabled', True)])} active[/dim]"
+            Output()
+            .add(f"  {len(protected_entries)} registered", "bold")
+            .add(", ")
+            .add(f"{active_protected} active", "dim")
         )
         for entry in protected_entries:
             if entry.get("enabled", True):
@@ -1334,19 +1411,21 @@ def cmd_info() -> tuple[str, int]:
                     groups[grp]["active"] += 1
 
     if groups:
-        lines.append("")
-        lines.append(subheading("Groups"))
+        lines.append(Output())
+        lines.append(Output().add("◆ Groups", "subheading"))
         for grp in sorted(groups):
             stats = groups[grp]
             extra = ""
             if stats["active"] == 0:
                 extra = ", all disabled"
             lines.append(
-                f"  [bold]{grp:<18}:[/bold] {stats['total']:>2} patterns "
-                f"[dim]({stats['active']} active{extra})[/dim]"
+                Output()
+                .add(f"  {grp:<18}: ", "bold")
+                .add(f"{stats['total']:>2} patterns ")
+                .add(f"({stats['active']} active{extra})", "dim")
             )
 
-    return ("\n".join(lines) + "\n", 0)
+    return Output().extend_lines(lines).render(), 0
 
 
 def cmd_logs(
@@ -1354,7 +1433,7 @@ def cmd_logs(
     limit: int = 100,
     since: str | None = None,
     follow: bool = False,
-) -> tuple[str | Text, str, int]:
+) -> tuple[Rendered, Rendered, int]:
     """Show plugin-specific log entries from the Hermes log and match log.
 
     Reads from both Hermes's standard Python log (filtered for
@@ -1362,7 +1441,7 @@ def cmd_logs(
     match log at ``~/.hermes/logs/custom-dangerous-patterns.log``
     (JSONL format). Entries are merged and sorted earliest-to-latest.
     """
-    from .display import muted
+    from .display import Output
     from .logs import (
         _parse_since,
         extract_logs,
@@ -1374,43 +1453,32 @@ def cmd_logs(
     log_path = get_default_log_path()
 
     if not log_path.is_dir():
-        return (
-            f"[error]✗[/error] Hermes log directory not found at [path]{log_path}[/path]\n"
-            f"Logs are only available when Hermes has been run at least once.\n",
-            "",
-            1,
-        )
+        out = Output().add("✗ ", "error").add("Hermes log directory not found at ")
+        out.add(str(log_path), "path").add("\n")
+        out.add("Logs are only available when Hermes has been run at least once.\n")
+        return out.render(), "", 1
 
     # Validate before touching the readers: both raise ValueError by contract,
     # and a CLI must report a usage error rather than a traceback.
     if limit < 0:
-        return (
-            "[error]✗[/error] --limit must be zero or greater.\n",
-            "",
-            1,
-        )
+        return Output().add("✗ ", "error").add("--limit must be zero or greater.\n").render(), "", 1
     if since:
         try:
             _parse_since(since)
         except ValueError:
-            return (
-                f"[error]✗[/error] Invalid --since date '{since}' "
-                "(expected YYYY-MM-DD).\n",
-                "",
-                1,
-            )
+            out = Output().add("✗ ", "error").add(f"Invalid --since date '{since}' ")
+            out.add("(expected YYYY-MM-DD).\n")
+            return out.render(), "", 1
 
     # Check for any *.log files or the match log
     log_files = sorted(log_path.glob("*.log"))
     match_log = log_path / "custom-dangerous-patterns.log"
     has_match_log = match_log.is_file()
     if not log_files and not has_match_log:
-        return (
-            f"[error]✗[/error] No *.log files found in [path]{log_path}[/path]\n"
-            f"Logs are only available when Hermes has been run at least once.\n",
-            "",
-            1,
-        )
+        out = Output().add("✗ ", "error").add("No *.log files found in ")
+        out.add(str(log_path), "path").add("\n")
+        out.add("Logs are only available when Hermes has been run at least once.\n")
+        return out.render(), "", 1
 
     if follow:
         # --limit controls the batch view only; follow streams indefinitely.
@@ -1419,14 +1487,17 @@ def cmd_logs(
 
     entries = extract_logs(log_path=log_path, level=level, limit=limit, since=since)
     lines = format_log_entries(entries, level=level)
-    # Add a note about which files were scanned (stays as Rich markup string)
+    # Add a note about which files were scanned, as literal fragments: log
+    # file names are user data and may contain bracketed text.
     source_parts = []
     if log_files:
         file_list = ", ".join(f.name for f in log_files)
         source_parts.append(f"{len(log_files)} log file(s) ({file_list})")
     if has_match_log:
         source_parts.append(f"match log ({match_log.name})")
-    footer = muted(f"Sources: {'; '.join(source_parts)}") if source_parts else ""
+    footer: str | Text = ""
+    if source_parts:
+        footer = Output().add(f"Sources: {'; '.join(source_parts)}", "muted").render()
     # Return Text lines and footer separately
     from rich.text import Text as _Text
 
@@ -1445,7 +1516,7 @@ def cmd_add(
     dry_run: bool = False,
     glob_str: str | None = None,
     target_file: str | None = None,
-) -> tuple[str, int]:
+) -> tuple[Rendered, int]:
     """Add a custom pattern via interactive prompts or CLI flags.
 
     With no arguments, launches interactive entry automatically.
@@ -1504,11 +1575,12 @@ def cmd_add(
         try:
             pattern = glob_to_regex(glob_str)
         except EXPECTED_REGEX_ERRORS as exc:
-            return (
-                "[error]✗[/error] Error: --glob could not be converted to a regex: "
-                f"{exc}\nPattern not added.\n",
-                1,
-            )
+            from .display import Output
+
+            out = Output().add("✗ ", "error")
+            out.add("Error: --glob could not be converted to a regex: ")
+            out.add(f"{exc}\nPattern not added.\n")
+            return out.render(), 1
         if not pattern:
             return (
                 "[error]✗[/error] Error: --glob produced an empty regex. "
@@ -1547,7 +1619,7 @@ def _add_interactive(
     dry_run: bool,
     target_file: str | None = None,
     revision: ConfigRevision | None = None,
-) -> tuple[str, int]:
+) -> tuple[Rendered, int]:
     """Guided interactive pattern entry with glob-to-regex support.
 
     Flow:
@@ -1574,7 +1646,9 @@ def _add_interactive(
     type_map = {"1": "block", "2": "deny", "3": "deny"}
     pattern_type = type_map.get(choice)
     if not pattern_type:
-        return (f"Invalid choice: {choice}. Use 1 or 2.\n", 1)
+        from .display import Output
+
+        return Output().add(f"Invalid choice: {choice}. Use 1 or 2.\n").render(), 1
 
     # --- Glob entry ---
     try:
@@ -1588,10 +1662,11 @@ def _add_interactive(
         try:
             pattern = glob_to_regex(glob_input)
         except EXPECTED_REGEX_ERRORS as exc:
-            return (
-                f"Error: could not convert glob to a regex: {exc}\nPattern not added.\n",
-                1,
-            )
+            from .display import Output
+
+            return Output().add(
+                f"Error: could not convert glob to a regex: {exc}\nPattern not added.\n"
+            ).render(), 1
         print(f"\nGenerated regex: {pattern}")
 
         try:
@@ -1611,11 +1686,12 @@ def _add_interactive(
                     try:
                         pattern = glob_to_regex(glob_input)
                     except EXPECTED_REGEX_ERRORS as exc:
-                        return (
+                        from .display import Output
+
+                        return Output().add(
                             f"Error: could not convert glob to a regex: {exc}\n"
-                            "Pattern not added.\n",
-                            1,
-                        )
+                            "Pattern not added.\n"
+                        ).render(), 1
                     print(f"Generated regex: {pattern}")
                     confirm2 = input("Accept generated regex? [Y/n/edit]: ").strip().lower()
                     if confirm2 == "n":
@@ -1647,7 +1723,9 @@ def _add_interactive(
         try:
             compiled = re.compile(pattern, re.IGNORECASE | re.DOTALL)
         except EXPECTED_REGEX_ERRORS as exc:
-            return (f"Error: generated regex is invalid: {exc}\n", 1)
+            from .display import Output
+
+            return Output().add(f"Error: generated regex is invalid: {exc}\n").render(), 1
 
         if compiled.search(example):
             print(f"  \u2713 {example}")
@@ -1666,11 +1744,12 @@ def _add_interactive(
                         try:
                             pattern = glob_to_regex(glob_input)
                         except EXPECTED_REGEX_ERRORS as exc:
-                            return (
+                            from .display import Output
+
+                            return Output().add(
                                 f"Error: could not convert glob to a regex: {exc}\n"
-                                "Pattern not added.\n",
-                                1,
-                            )
+                                "Pattern not added.\n"
+                            ).render(), 1
                         print(f"Generated regex: {pattern}")
                         try:
                             compiled = re.compile(pattern, re.IGNORECASE | re.DOTALL)
@@ -1739,7 +1818,7 @@ def _add_interactive(
     )
 
 
-def _refuse_allow_add() -> tuple[str, int]:
+def _refuse_allow_add() -> tuple[Rendered, int]:
     """Refuse ``add --type allow``: the pattern type no longer exists.
 
     Allow patterns were retired because no supported Hermes surface can exempt a
@@ -1851,7 +1930,7 @@ def _add_noninteractive(
     glob_str: str | None = None,
     target_file: str | None = None,
     revision: ConfigRevision | None = None,
-) -> tuple[str, int]:
+) -> tuple[Rendered, int]:
     """Add a pattern via CLI flags."""
     from .config import append_to_yaml_file, save_config
     from .patterns import EXPECTED_REGEX_ERRORS
@@ -1860,11 +1939,12 @@ def _add_noninteractive(
     try:
         re.compile(pattern, re.IGNORECASE | re.DOTALL)
     except EXPECTED_REGEX_ERRORS as exc:
-        return (
-            f"[error]✗[/error] Error: invalid regex '[bold]{pattern}[/bold]': {exc}\n"
-            f"Pattern not added.\n",
-            1,
-        )
+        from .display import Output
+
+        out = Output().add("✗ ", "error").add("Error: invalid regex '")
+        out.add(pattern, "bold").add("': ").add(str(exc)).add("\n")
+        out.add("Pattern not added.\n")
+        return out.render(), 1
 
     # Allow patterns are retired outright — see _refuse_allow_add.
     if pattern_type == "allow":
@@ -1892,24 +1972,20 @@ def _add_noninteractive(
     target_path = (config_path / target_file) if target_file else None
 
     if dry_run:
-        lines = [
-            "[bold]Would add pattern:[/bold]",
-            f"  [bold]Type:[/bold] {pattern_type}",
-            f"  [bold]Description:[/bold] {description}",
-            f"  [bold]Pattern:[/bold] {pattern}",
-        ]
+        from .display import Output
+
+        lines = [Output().add("Would add pattern:", "bold")]
+        lines.append(Output().add("  Type: ", "bold").add(pattern_type))
+        lines.append(Output().add("  Description: ", "bold").add(description))
+        lines.append(Output().add("  Pattern: ", "bold").add(pattern))
         if target_file:
-            lines.append(f"  [bold]Target file:[/bold] {target_file}")
+            lines.append(Output().add("  Target file: ", "bold").add(target_file))
         if glob_str:
-            lines.append(f"  [bold]Glob:[/bold] {glob_str}")
-        lines.extend(
-            [
-                f"  [bold]Group:[/bold] {group or '(none)'}",
-                f"  [bold]Enabled:[/bold] {enabled_flag}",
-                f"  [bold]Protected:[/bold] {protected}",
-            ]
-        )
-        return ("\n".join(lines) + "\n", 0)
+            lines.append(Output().add("  Glob: ", "bold").add(glob_str))
+        lines.append(Output().add("  Group: ", "bold").add(group or "(none)"))
+        lines.append(Output().add("  Enabled: ", "bold").add(str(enabled_flag)))
+        lines.append(Output().add("  Protected: ", "bold").add(str(protected)))
+        return Output().extend_lines(lines).render(), 0
 
     if target_file:
         # Write directly to the target file (skip save_config delta).
@@ -1923,10 +1999,11 @@ def _add_noninteractive(
                 clean_entry, target_path, section_key, expected_revision=revision
             )
         except OSError as exc:
-            return (
-                f"[error]✗[/error] Failed to write [path]{target_path}[/path]: {exc}\n",
-                1,
-            )
+            from .display import Output
+
+            out = Output().add("✗ ", "error").add("Failed to write ")
+            out.add(str(target_path), "path").add(": ").add(str(exc)).add("\n")
+            return out.render(), 1
     else:
         # Normal path: add to merged config and let save_config handle delta
         prior_entries = list(config.get(section_key) or [])
@@ -1934,36 +2011,40 @@ def _add_noninteractive(
         try:
             save_config(config, config_path, expected_revision=revision)
         except OSError as exc:
-            return (
-                f"[error]✗[/error] Failed to save configuration: {exc}\n",
-                1,
-            )
+            from .display import Output
+
+            out = Output().add("✗ ", "error").add("Failed to save configuration: ")
+            out.add(str(exc)).add("\n")
+            return out.render(), 1
+
+    from .display import Output
 
     index, index_state = _locate_effective_add(config_path, section_key, entry, prior_entries)
     if index_state == "effective" and index is not None:
-        index_line = f"  Index: [{index}]\n"
+        index_line = Output().add(f"  Index: [{index}]\n")
     elif index_state == "shadowed":
-        index_line = (
-            "  Index: unavailable\n"
-            "  [warning]The entry was written, but a later config source shadows it: "
-            "the requested state is not active.[/warning]\n"
+        index_line = Output().add("  Index: unavailable\n")
+        index_line.add(
+            "  The entry was written, but a later config source shadows it: "
+            "the requested state is not active.\n",
+            "warning",
         )
     else:
-        index_line = (
-            "  Index: unavailable\n"
-            "  [warning]The reloaded configuration did not match the requested "
-            "entry; run `list` to review it.[/warning]\n"
+        index_line = Output().add("  Index: unavailable\n")
+        index_line.add(
+            "  The reloaded configuration did not match the requested "
+            "entry; run `list` to review it.\n",
+            "warning",
         )
 
-    file_info = f"  [dim]File: {target_file}[/dim]\n" if target_file else ""
-
-    return (
-        f'[success]✓[/success] Added {pattern_type} pattern: [bold]"{description}"[/bold]\n'
-        f"{file_info}"
-        f"{index_line}"
-        f"{_config_update_reminder()}",
-        0,
-    )
+    out = Output()
+    if target_file:
+        out.add("  ").add(f"File: {target_file}", "dim").add("\n")
+    out.add("✓ ", "success").add(f"Added {pattern_type} pattern: ")
+    out.add(f'"{description}"', "bold").add("\n")
+    out.extend(index_line)
+    out.extend(_config_update_reminder())
+    return out.render(), 0
 
 
 def cmd_remove(
@@ -1971,7 +2052,7 @@ def cmd_remove(
     pattern_type: str | None = None,
     dry_run: bool = False,
     force: bool = False,
-) -> tuple[str, int]:
+) -> tuple[Rendered, int]:
     """Remove a pattern interactively or by index/description.
 
     With no target, launches interactive selection automatically.
@@ -1981,11 +2062,13 @@ def cmd_remove(
 
     config_path = resolve_config_path()
     if not config_path.exists():
-        return (
-            f"[error]✗[/error] No config found at [path]{config_path}[/path]\n\n"
-            f"Run `hermes custom-dangerous-patterns init` to create a starter config.\n",
-            1,
-        )
+        from .display import Output
+
+        out = Output()
+        out.add("✗ ", "error").add("No config found at ").add(str(config_path), "path")
+        out.add("\n\n")
+        out.add("Run `hermes custom-dangerous-patterns init` to create a starter config.\n")
+        return out.render(), 1
 
     config, revision = load_config_for_write()
 
@@ -2013,7 +2096,7 @@ def _remove_interactive(
     all_entries: list[dict[str, Any]],
     dry_run: bool,
     revision: ConfigRevision,
-) -> tuple[str, int]:
+) -> tuple[Rendered, int]:
     """Interactive pattern removal with numbered selection."""
     from rich.text import Text
 
@@ -2075,7 +2158,9 @@ def _remove_interactive(
     try:
         idx = int(choice)
     except ValueError:
-        return (f"Invalid index: {choice}\n", 1)
+        from .display import Output
+
+        return Output().add(f"Invalid index: {choice}\n").render(), 1
 
     if idx == 0:
         return ("Cancelled.\n", 0)
@@ -2087,11 +2172,11 @@ def _remove_interactive(
 
     # Check protected
     if entry.get("protected"):
-        return (
-            f'Pattern [{idx}] "{entry["description"]}" is protected.\n'
-            f"Edit the config file directly to remove protected patterns.\n",
-            1,
-        )
+        from .display import Output
+
+        out = Output().add(f'Pattern [{idx}] "{entry["description"]}" is protected.\n')
+        out.add("Edit the config file directly to remove protected patterns.\n")
+        return out.render(), 1
 
     type_label = _section_label(entry["_section"])
     print(f'\nYou selected: [{idx}] "{entry["description"]}" ({type_label})')
@@ -2105,11 +2190,12 @@ def _remove_interactive(
         return ("Cancelled.\n", 0)
 
     if dry_run:
-        return (
-            f'Would remove {type_label} pattern [{idx}]: "{entry["description"]}"\n'
-            f"Use without --dry-run to confirm.\n",
-            0,
-        )
+        from .display import Output
+
+        out = Output().add(f"Would remove {type_label} pattern [{idx}]: ")
+        out.add(f'"{entry["description"]}"\n')
+        out.add("Use without --dry-run to confirm.\n")
+        return out.render(), 0
 
     try:
         # Remove from config (by index — entry is the original with _section)
@@ -2118,14 +2204,19 @@ def _remove_interactive(
         _cleanup_sections(all_entries)
         save_config(config, config_path, expected_revision=revision)
     except OSError as exc:
-        return (f"[error]✗[/error] Failed to remove pattern: {exc}\n", 1)
+        from .display import Output
 
-    return (
-        f'\u2713 Removed {type_label} pattern [{idx}]: "{entry["description"]}"\n'
-        f"The pattern is permanently deleted.\n"
-        f"{_config_update_reminder()}",
-        0,
-    )
+        out = Output().add("✗ ", "error").add("Failed to remove pattern: ")
+        out.add(str(exc)).add("\n")
+        return out.render(), 1
+
+    from .display import Output
+
+    out = Output().add(f"✓ Removed {type_label} pattern [{idx}]: ")
+    out.add(f'"{entry["description"]}"\n')
+    out.add("The pattern is permanently deleted.\n")
+    out.extend(_config_update_reminder())
+    return out.render(), 0
 
 
 def _remove_by_target(
@@ -2137,21 +2228,14 @@ def _remove_by_target(
     dry_run: bool,
     force: bool = False,
     revision: ConfigRevision | None = None,
-) -> tuple[str, int]:
+) -> tuple[Rendered, int]:
     """Non-interactive pattern removal by index or description match.
 
     Shows the matched pattern and requests confirmation before removing,
     unless --force is passed.
     """
     from .config import save_config
-    from .display import render_and_print
-
-    try:
-        from rich.markup import escape as _rich_escape
-    except ImportError:
-
-        def _rich_escape(s: str) -> str:
-            return s
+    from .display import Output, print_output
 
     matched: list[dict[str, Any]] = []
 
@@ -2173,25 +2257,40 @@ def _remove_by_target(
 
         if len(matched) > 1:
             lines = [
-                f"[warning]⚠[/warning] Multiple patterns match"
-                f" '[bold]{target}[/bold]'."
-                f" Use index or be more specific:"
+                Output()
+                .add("⚠ ", "warning")
+                .add("Multiple patterns match '")
+                .add(target, "bold")
+                .add("'. Use index or be more specific:")
             ]
             for e in matched:
                 idx = get_index(e, all_entries)
                 type_label = e["_section"].replace("_patterns", "").upper()
                 is_enabled = e.get("enabled", True)
                 is_protected = e.get("protected", False)
-                status = "[success]✓[/success]" if is_enabled else "[error]✗[/error]"
-                prot = " [bold yellow]🔒[/bold yellow]" if is_protected else ""
+                line = Output().add(f"  [{idx}] ").add(f"{type_label}:", "bold").add(" ")
+                if is_enabled:
+                    line.add("✓", "success")
+                else:
+                    line.add("✗", "error")
+                line.add(f" {e['description']}")
+                if is_protected:
+                    line.add(" 🔒", "bold yellow")
                 if e["_section"] == "allow_patterns":
-                    prot += " [dim yellow](retired)[/dim yellow]"
-                desc_safe = _rich_escape(e["description"])
-                lines.append(f"  [{idx}] [bold]{type_label}:[/bold] {status} {desc_safe}{prot}")
-            return ("\n".join(lines) + "\n", 1)
+                    line.add(" (retired)", "dim yellow")
+                lines.append(line)
+            return Output().extend_lines(lines).render(), 1
 
     if not matched:
-        return (f"[warning]⚠[/warning] No patterns matched '[bold]{target}'.\n", 1)
+        return (
+            Output()
+            .add("⚠ ", "warning")
+            .add("No patterns matched '")
+            .add(target, "bold")
+            .add("'.\n")
+            .render(),
+            1,
+        )
 
     entry = matched[0]
     eidx = get_index(entry, all_entries)
@@ -2199,31 +2298,26 @@ def _remove_by_target(
 
     # Check protected
     if entry.get("protected"):
-        return (
-            f"[error]✗[/error] Pattern [{eidx}]"
-            f' [bold]"{entry["description"]}"[/bold]'
-            f" is protected.\n"
-            f"Edit the config file directly to"
-            f" remove protected patterns.\n",
-            1,
-        )
+        out = Output().add("✗ ", "error").add(f"Pattern [{eidx}] ")
+        out.add(f'"{entry["description"]}"', "bold")
+        out.add(" is protected.\n")
+        out.add("Edit the config file directly to remove protected patterns.\n")
+        return out.render(), 1
 
     if dry_run:
-        return (
-            f"[bold]Would remove {type_label}"
-            f" pattern [{eidx}]:[/bold]"
-            f' [bold]"{entry["description"]}"[/bold]\n'
-            f"Use without --dry-run to confirm.\n",
-            0,
-        )
+        out = Output().add(f"Would remove {type_label} pattern [{eidx}]:", "bold")
+        out.add(" ")
+        out.add(f'"{entry["description"]}"', "bold")
+        out.add("\nUse without --dry-run to confirm.\n")
+        return out.render(), 0
 
     # Show matched pattern and request confirmation (unless --force)
     if not force:
-        desc_safe = _rich_escape(entry["description"])
-        render_and_print("")
-        render_and_print(
-            f"[bold]Matched pattern:[/bold] [{eidx}] [bold]{type_label}:[/bold] {desc_safe}"
-        )
+        preview = Output().add("\n").add("Matched pattern: ", "bold")
+        preview.add(f"[{eidx}] ")
+        preview.add(f"{type_label}:", "bold")
+        preview.add(f" {entry['description']}")
+        print_output(preview)
         try:
             confirm = input("Remove this pattern? This cannot be undone. [y/N]: ").strip().lower()
         except (EOFError, KeyboardInterrupt):
@@ -2237,16 +2331,15 @@ def _remove_by_target(
         _cleanup_sections(all_entries)
         save_config(config, config_path, expected_revision=revision)
     except OSError as exc:
-        return (f"[error]✗[/error] Failed to remove pattern: {exc}\n", 1)
+        out = Output().add("✗ ", "error").add("Failed to remove pattern: ")
+        out.add(str(exc)).add("\n")
+        return out.render(), 1
 
-    return (
-        f"[success]✓[/success] Removed {type_label}"
-        f" pattern [{eidx}]:"
-        f' [bold]"{entry["description"]}"[/bold]\n'
-        f"[dim]The pattern is permanently deleted.[/dim]\n"
-        f"{_config_update_reminder()}",
-        0,
-    )
+    out = Output().add("✓ ", "success").add(f"Removed {type_label} pattern [{eidx}]: ")
+    out.add(f'"{entry["description"]}"', "bold").add("\n")
+    out.add("The pattern is permanently deleted.\n", "dim")
+    out.extend(_config_update_reminder())
+    return out.render(), 0
 
 
 # ---------------------------------------------------------------------------
@@ -2355,7 +2448,7 @@ def _handle_remove(args: Any) -> None:
     _emit(output, exit_code)
 
 
-def _emit(output, exit_code: int, footer: str = "", plain: bool = False) -> None:
+def _emit(output, exit_code: int, footer: Any = "", plain: bool = False) -> None:
     """Print output and exit with the given code.
 
     Renders Rich markup through the display module's Console so that
@@ -2364,14 +2457,19 @@ def _emit(output, exit_code: int, footer: str = "", plain: bool = False) -> None
 
     If *output* is a :class:`rich.text.Text` object it is printed
     directly (no markup re-parsing), preserving literal brackets.
-    The optional *footer* string is printed afterwards via normal
-    Rich markup rendering.
+    :class:`~display.PlainText` is already-plain literal output and is
+    written verbatim, bypassing markup removal. The optional *footer*
+    follows the same rules.
 
     When *plain* is true the output is already plain text and is written
     verbatim, with no markup-stripping pass. The ``test`` command's no-Rich
     fallback uses this so literal brackets in user data survive.
     """
     if output:
+        from .display import write_output
+
+        write_output(output, plain=plain)
+    if footer:
         try:
             from rich.text import Text as _Text
 
@@ -2379,20 +2477,14 @@ def _emit(output, exit_code: int, footer: str = "", plain: bool = False) -> None
         except ImportError:
             _has_rich_text = False
 
-        if _has_rich_text and isinstance(output, _Text):
-            from .display import _console
+        from .display import PlainText, _console, render_and_print
 
-            _console.print(output)
-        elif plain:
-            sys.stdout.write(output)
+        if _has_rich_text and isinstance(footer, _Text):
+            _console.print(_Text("\n") + footer)
+        elif isinstance(footer, PlainText):
+            sys.stdout.write("\n" + str(footer) + "\n")
         else:
-            from .display import render_and_print
-
-            render_and_print(output)
-    if footer:
-        from .display import render_and_print
-
-        render_and_print("\n" + footer)
+            render_and_print("\n" + footer)
     sys.exit(exit_code)
 
 
@@ -2430,13 +2522,17 @@ def _get_builtin_patterns() -> list[tuple[str, str]] | None:
 
 def _format_builtins(
     search_term: str | None = None,
-) -> list[str]:
-    """Format the built-in patterns list for display."""
-    lines = ["[bold cyan]BUILT-IN patterns (Hermes):[/bold cyan]"]
+) -> list[Output]:
+    """Format the built-in patterns list for display as literal fragments."""
+    from .display import Output
+
+    lines = [Output().add("BUILT-IN patterns (Hermes):", "bold cyan")]
     builtins = _get_builtin_patterns()
     if builtins is None:
         lines.append(
-            "  [muted](built-in patterns unavailable — run inside Hermes)[/muted]"
+            Output().add(
+                "  (built-in patterns unavailable — run inside Hermes)", "muted"
+            )
         )
         return lines
 
@@ -2449,9 +2545,18 @@ def _format_builtins(
         ):
             continue
         shown += 1
-        lines.append(f"  [[dim]{shown}[/dim]] [cyan][Hermes][/cyan] {desc}")
+        lines.append(
+            Output()
+            .add("  [")
+            .add(str(shown), "dim")
+            .add("] ")
+            .add("[Hermes]", "cyan")
+            .add(f" {desc}")
+        )
     if shown == 0:
-        lines.append("  [muted](no built-in patterns match the filter)[/muted]")
+        lines.append(
+            Output().add("  (no built-in patterns match the filter)", "muted")
+        )
     return lines
 
 
@@ -2491,11 +2596,18 @@ def _section_label(section_key: str) -> str:
     )
 
 
-def _config_update_reminder() -> str:
-    """Return the standard reminder for config changes."""
+def _config_update_reminder() -> Output:
+    """Return the standard reminder for config changes as literal fragments."""
+    from .display import Output
+
     return (
-        "\n[dim]Remember to restart the Hermes gateway and any active CLI/TUI sessions\n"
-        "for changes to take effect.[/dim]"
+        Output()
+        .add("\n")
+        .add(
+            "Remember to restart the Hermes gateway and any active CLI/TUI sessions\n",
+            "dim",
+        )
+        .add("for changes to take effect.", "dim")
     )
 
 
