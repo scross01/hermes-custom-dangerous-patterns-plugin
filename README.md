@@ -184,17 +184,33 @@ configuration mode. On first use the plugin migrates it into the directory:
 - Duplicate entries with the same pattern identity collapse to the last
   occurrence, because the directory model deduplicates. This is the one
   intentional policy change.
-- If migration cannot complete (malformed or unreadable source, a
-  pre-existing `00-legacy.yaml` not written by migration, a symlink, or a
-  write failure), the legacy file stays in place and is read as a
-  read-only fallback. CLI writes then go to `99-custom.yaml`; the legacy
-  file is never modified.
+- If migration cannot complete, the legacy file stays in place and remains
+  readable as a fallback. What CLI writes can do then depends on what was
+  resolved:
+  - A file-only fallback (the resolved path is still the legacy file, for
+    example an explicit `policy.yml` whose directory holds a conflicting
+    `00-legacy.yaml`) is read-only: `enable`, `disable`, `add` and `remove`
+    refuse and never modify it.
+  - When a writable directory was resolved but its inspection is incomplete
+    (a malformed or unreadable source, or a reserved `00-legacy.yaml` the
+    migration did not write), writes are refused as well: the CLI never
+    erases rejected content from the baseline.
+  - Normal delta writes to `99-custom.yaml` happen only with a writable
+    directory and complete sources. `add --target <filename>` still writes
+    directly to that file instead of the delta.
 - The first load after migration may log one `CONFIG CHANGED` integrity
   warning with equal pattern counts. It is expected; the following run is
   quiet.
 
 Back up a single-file config before upgrading if you want an independent
 copy; the plugin keeps its own `.migrated` backup beside the original.
+
+To recover from a refused write, back up every source first, run
+`hermes custom-dangerous-patterns validate`, and resolve the reported
+diagnostics. If a legacy file and a directory both hold policy, merge them
+carefully into the directory (or remove the stale file) instead of forcing an
+overwrite. Then restart Hermes and inspect the loaded policy with
+`hermes custom-dangerous-patterns info` and `list`.
 
 ### Block Patterns
 

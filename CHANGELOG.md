@@ -10,9 +10,12 @@ model. A legacy `~/.hermes/custom-dangerous-patterns.yaml` (or a YAML-shaped
 inside the directory; the original is kept as a `.migrated` backup. Single-file
 writes and combined mode are removed. Duplicate entries with the same pattern
 identity collapse under directory deduplication. If migration cannot complete,
-the legacy file remains readable as a fallback and CLI writes go to
-`99-custom.yaml` without modifying it. The first startup after upgrading may
-log one expected integrity warning while the new baseline is recorded.
+the legacy file remains readable as a fallback: a file-only fallback is
+read-only and refuses CLI writes, and an incomplete directory inspection also
+refuses them; normal delta writes to `99-custom.yaml` require a writable
+directory with complete sources (`add --target <filename>` writes directly to
+that file). The first startup after upgrading may log one expected integrity
+warning while the new baseline is recorded.
 
 - Configuration writes are atomic, preserve comments and unknown metadata in
   `99-custom.yaml`, and report persistence failures instead of claiming success.
