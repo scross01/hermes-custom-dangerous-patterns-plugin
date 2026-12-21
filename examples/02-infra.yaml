@@ -2,7 +2,10 @@ patterns:
   # --- Infrastructure as Code ---
   - description: tofu apply/destroy (infrastructure changes)
     group: infra
-    glob: tofu {apply,destroy,import,state} **
+    glob: tofu {apply,destroy,import} **
+  - description: tofu state mutations
+    group: infra
+    glob: tofu state {rm,mv,push,replace-provider} **
 
   # --- Configuration Management ---
   - description: ansible-playbook (remote execution)
@@ -11,11 +14,11 @@ patterns:
 
   - description: ansible ad-hoc shell commands
     group: infra
-    glob: ansible ** -m shell **
+    pattern: '\bansible(?!/)(?=\s)(?:\s+\S+)*\s+-m\s+shell\b'
 
   - description: ansible ad-hoc command module
     group: infra
-    glob: ansible ** -a **
+    pattern: '\bansible(?!/)(?=\s)(?:\s+\S+)*\s+-a\s'
 
   # --- Container Runtimes (beyond built-in docker lifecycle) ---
   # Written as regexes, not globs: `docker run ** --privileged**` compiles to
@@ -25,15 +28,15 @@ patterns:
   # FIRST argument must be a `pattern:`, never a glob.
   - description: docker run with privileged flag
     group: infra
-    pattern: '\bdocker(?!/)\s+run(?:\s+\S+)*\s+--privileged\b'
+    pattern: '\bdocker(?!/)(?:\s+container)?\s+run(?:\s+\S+)*\s+--privileged\b'
 
   - description: docker run mounting root filesystem
     group: infra
-    pattern: '\bdocker(?!/)\s+run(?:\s+\S+)*\s+-v\s+/:'
+    pattern: '\bdocker(?!/)(?:\s+container)?\s+run(?:\s+\S+)*\s+(?:-[a-zA-Z]*v|--volume)(?:=|\s+)/:'
 
   - description: docker run mounting /etc
     group: infra
-    pattern: '\bdocker(?!/)\s+run(?:\s+\S+)*\s+-v\s+/etc:'
+    pattern: '\bdocker(?!/)(?:\s+container)?\s+run(?:\s+\S+)*\s+(?:-[a-zA-Z]*v|--volume)(?:=|\s+)/etc:'
 
   # One rule per subcommand, deliberately: the combined
   # `podman {rm,rmi,stop,kill} **` form shared the bigram `stop delete` with
@@ -60,7 +63,7 @@ patterns:
   # never matches `podman run --privileged alpine`.
   - description: podman run with privileged flag
     group: infra
-    pattern: '\bpodman(?!/)\s+run(?:\s+\S+)*\s+--privileged\b'
+    pattern: '\bpodman(?!/)(?:\s+container)?\s+run(?:\s+\S+)*\s+--privileged\b'
 
   # --- VM Lifecycle ---
   - description: colima stop

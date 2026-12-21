@@ -54,15 +54,23 @@ patterns:
     group: package-managers
     glob: yarn global remove **
 
+  - description: yarn global upgrade
+    group: package-managers
+    glob: yarn global upgrade **
+
   # --- uv tool ---
   - description: uv tool install/uninstall
     group: package-managers
     glob: uv tool {install,uninstall} **
 
+  - description: uv add (project dependency)
+    group: package-managers
+    glob: uv add **
+
   # --- pipx ---
   - description: pipx install/uninstall/upgrade
     group: package-managers
-    glob: pipx {install,uninstall,upgrade,upgrade-all}
+    pattern: '\bpipx(?!/)\s+(?:install|uninstall|upgrade(?:-all)?)\b(?:\s+.*)?'
 
   # --- cargo (Rust) ---
   - description: cargo install/uninstall
@@ -74,14 +82,18 @@ patterns:
     group: package-managers
     glob: go install **
 
+  - description: go get (module download)
+    group: package-managers
+    glob: go get **
+
   # --- pip (global) ---
   - description: pip install
     group: package-managers
-    glob: pip install **
+    pattern: '\bpip3?(?:\.\d+)?(?!/)\s+install\b'
 
   - description: pip uninstall
     group: package-managers
-    glob: pip uninstall **
+    pattern: '\bpip3?(?:\.\d+)?(?!/)\s+uninstall\b'
 
   # --- gem (Ruby) ---
   - description: gem install/uninstall
@@ -103,6 +115,10 @@ patterns:
     group: package-managers
     glob: bunx **
 
+  - description: bun global add/remove
+    group: package-managers
+    glob: bun {add,remove,install,uninstall} -g **
+
   # --- pnpm pnpx / dlx (remote package execution) ---
   - description: pnpx execute remote package
     group: package-managers
@@ -110,6 +126,10 @@ patterns:
   - description: pnpm dlx execute remote package
     group: package-managers
     glob: pnpm dlx **
+
+  - description: pnpm global add/remove
+    group: package-managers
+    glob: pnpm {add,remove,install,uninstall} -g **
 
   # --- pipx run (remote execution) ---
   - description: pipx run remote package

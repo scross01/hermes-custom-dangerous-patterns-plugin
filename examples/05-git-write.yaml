@@ -1,316 +1,319 @@
-# Uses deny_patterns with regex patterns for high-precision command matching.
-# Each subcommand is denied broadly on purpose. A narrower follow-up rule
+# Uses block patterns with regex patterns for high-precision command matching.
+# Each subcommand prompts broadly on purpose. A narrower follow-up rule
 # (force-push, reset --hard, clean -fdx) can never be the rule that fires:
-# deny patterns are evaluated in config load order and the first match wins, so
-# these generic rules shadow anything narrower added in a later-sorted file.
-# Narrow a rule here by editing it, never by adding a companion file.
+# block patterns are evaluated in config load order and the first match wins,
+# so these generic rules shadow anything narrower added in a later-sorted file.
+# In 0.6.0 `99-custom.yaml` is always read last, so a rule added with
+# `hermes custom-dangerous-patterns add` is guaranteed to be shadowed here;
+# `add` reports that after reload. Narrow a rule here by editing it, never by
+# adding a companion file.
 # This format is needed because glob-based matching cannot express the
 # complex negative lookahead and option-parsing required to prevent
 # arguments like `-c key=value` or `-C /path` from bypassing subcommand rules.
-deny_patterns:
+patterns:
   # NOTE: FLAG token now matches BOTH "--flag=value" and "--flag value" / "-C path" forms,
   # so global options placed before the subcommand (e.g. `git -c foo=bar update-index`,
   # `git -C /path checkout`) can no longer be used to slip a write subcommand past these rules.
   # FLAG := (?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?)
 
   # --- WORKING DIRECTORY & INDEX MODIFICATIONS ---
-  - description: '[GIT_WRITE] Deny git add'
+  - description: '[GIT_WRITE] Block git add'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+add\b.*'
-  - description: '[GIT_WRITE] Deny git rm'
+  - description: '[GIT_WRITE] Block git rm'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+rm\b.*'
-  - description: '[GIT_WRITE] Deny git mv'
+  - description: '[GIT_WRITE] Block git mv'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+mv\b.*'
-  - description: '[GIT_WRITE] Deny git clean'
+  - description: '[GIT_WRITE] Block git clean'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+clean\b.*'
-  - description: '[GIT_WRITE] Deny git restore'
+  - description: '[GIT_WRITE] Block git restore'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+restore\b.*'
-  - description: '[GIT_WRITE] Deny git checkout'
+  - description: '[GIT_WRITE] Block git checkout'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+checkout\b.*'
-  - description: '[GIT_WRITE] Deny git switch'
+  - description: '[GIT_WRITE] Block git switch'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+switch\b.*'
-  - description: '[GIT_WRITE] Deny git sparse-checkout'
+  - description: '[GIT_WRITE] Block git sparse-checkout'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+sparse-checkout\b.*'
 
   # --- COMMITTING & BRANCHING ---
-  - description: '[GIT_WRITE] Deny git commit'
+  - description: '[GIT_WRITE] Block git commit'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+commit\b.*'
-  - description: '[GIT_WRITE] Deny git branch'
+  - description: '[GIT_WRITE] Block git branch'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+branch\b.*'
-  - description: '[GIT_WRITE] Deny git merge'
+  - description: '[GIT_WRITE] Block git merge'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+merge\b.*'
-  - description: '[GIT_WRITE] Deny git rebase'
+  - description: '[GIT_WRITE] Block git rebase'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+rebase\b.*'
-  - description: '[GIT_WRITE] Deny git cherry-pick'
+  - description: '[GIT_WRITE] Block git cherry-pick'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+cherry-pick\b.*'
-  - description: '[GIT_WRITE] Deny git revert'
+  - description: '[GIT_WRITE] Block git revert'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+revert\b.*'
-  - description: '[GIT_WRITE] Deny git stash'
+  - description: '[GIT_WRITE] Block git stash'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+stash\b.*'
-  - description: '[GIT_WRITE] Deny git subtree'
+  - description: '[GIT_WRITE] Block git subtree'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+subtree\b.*'
 
   # --- REMOTE OPERATIONS ---
-  - description: '[GIT_WRITE] Deny git push'
+  - description: '[GIT_WRITE] Block git push'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+push\b.*'
-  - description: '[GIT_WRITE] Deny git pull'
+  - description: '[GIT_WRITE] Block git pull'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+pull\b.*'
-  - description: '[GIT_WRITE] Deny git fetch'
+  - description: '[GIT_WRITE] Block git fetch'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+fetch\b.*'
-  - description: '[GIT_WRITE] Deny git remote'
+  - description: '[GIT_WRITE] Block git remote'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+remote\b.*'
-  - description: '[GIT_WRITE] Deny git clone'
+  - description: '[GIT_WRITE] Block git clone'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+clone\b.*'
-  - description: '[GIT_WRITE] Deny git send-pack'
+  - description: '[GIT_WRITE] Block git send-pack'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+send-pack\b.*'
-  - description: '[GIT_WRITE] Deny git http-push'
+  - description: '[GIT_WRITE] Block git http-push'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+http-push\b.*'
 
   # --- HISTORY REWRITING & DANGEROUS OPERATIONS ---
-  - description: '[GIT_WRITE] Deny git reset'
+  - description: '[GIT_WRITE] Block git reset'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+reset\b.*'
-  - description: '[GIT_WRITE] Deny git filter-branch'
+  - description: '[GIT_WRITE] Block git filter-branch'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+filter-branch\b.*'
-  - description: '[GIT_WRITE] Deny git filter-repo'
+  - description: '[GIT_WRITE] Block git filter-repo'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+filter-repo\b.*'
-  - description: '[GIT_WRITE] Deny git reflog'
+  - description: '[GIT_WRITE] Block git reflog'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+reflog\b.*'
-  - description: '[GIT_WRITE] Deny git replace'
+  - description: '[GIT_WRITE] Block git replace'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+replace\b.*'
 
   # --- UTILITY, SETUP, & REPO MODIFICATION ---
-  - description: '[GIT_WRITE] Deny git init'
+  - description: '[GIT_WRITE] Block git init'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+init\b.*'
-  - description: '[GIT_WRITE] Deny git config'
+  - description: '[GIT_WRITE] Block git config'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+config\b.*'
-  - description: '[GIT_WRITE] Deny git submodule'
+  - description: '[GIT_WRITE] Block git submodule'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+submodule\b.*'
-  - description: '[GIT_WRITE] Deny git worktree'
+  - description: '[GIT_WRITE] Block git worktree'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+worktree\b.*'
-  - description: '[GIT_WRITE] Deny git gc'
+  - description: '[GIT_WRITE] Block git gc'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+gc\b.*'
-  - description: '[GIT_WRITE] Deny git prune'
+  - description: '[GIT_WRITE] Block git prune'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+prune\b.*'
-  - description: '[GIT_WRITE] Deny git archive'
+  - description: '[GIT_WRITE] Block git archive'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+archive\b.*'
-  - description: '[GIT_WRITE] Deny git bundle'
+  - description: '[GIT_WRITE] Block git bundle'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+bundle\b.*'
-  - description: '[GIT_WRITE] Deny git notes'
+  - description: '[GIT_WRITE] Block git notes'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+notes\b.*'
-  - description: '[GIT_WRITE] Deny git tag'
+  - description: '[GIT_WRITE] Block git tag'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+tag\b.*'
-  - description: '[GIT_WRITE] Deny git bisect'
+  - description: '[GIT_WRITE] Block git bisect'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+bisect\b.*'
-  - description: '[GIT_WRITE] Deny git maintenance'
+  - description: '[GIT_WRITE] Block git maintenance'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+maintenance\b.*'
-  - description: '[GIT_WRITE] Deny git rerere'
+  - description: '[GIT_WRITE] Block git rerere'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+rerere\b.*'
 
   # --- PLUMBING (LOW LEVEL DIRECT OBJECT WRITES) ---
-  - description: '[GIT_WRITE] Deny git am'
+  - description: '[GIT_WRITE] Block git am'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+am\b.*'
-  - description: '[GIT_WRITE] Deny git apply'
+  - description: '[GIT_WRITE] Block git apply'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+apply\b.*'
-  - description: '[GIT_WRITE] Deny git commit-tree'
+  - description: '[GIT_WRITE] Block git commit-tree'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+commit-tree\b.*'
-  - description: '[GIT_WRITE] Deny git hash-object'
+  - description: '[GIT_WRITE] Block git hash-object'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+hash-object\b.*'
-  - description: '[GIT_WRITE] Deny git mktag'
+  - description: '[GIT_WRITE] Block git mktag'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+mktag\b.*'
-  - description: '[GIT_WRITE] Deny git update-index'
+  - description: '[GIT_WRITE] Block git update-index'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+update-index\b.*'
-  - description: '[GIT_WRITE] Deny git update-ref'
+  - description: '[GIT_WRITE] Block git update-ref'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+update-ref\b.*'
-  - description: '[GIT_WRITE] Deny git write-tree'
+  - description: '[GIT_WRITE] Block git write-tree'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+write-tree\b.*'
-  - description: '[GIT_WRITE] Deny git fast-import'
+  - description: '[GIT_WRITE] Block git fast-import'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+fast-import\b.*'
-  - description: '[GIT_WRITE] Deny git receive-pack'
+  - description: '[GIT_WRITE] Block git receive-pack'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+receive-pack\b.*'
-  - description: '[GIT_WRITE] Deny git symbolic-ref'
+  - description: '[GIT_WRITE] Block git symbolic-ref'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+symbolic-ref\b.*'
-  - description: '[GIT_WRITE] Deny git repack'
+  - description: '[GIT_WRITE] Block git repack'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+repack\b.*'
-  - description: '[GIT_WRITE] Deny git pack-refs'
+  - description: '[GIT_WRITE] Block git pack-refs'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+pack-refs\b.*'
-  - description: '[GIT_WRITE] Deny git prune-packed'
+  - description: '[GIT_WRITE] Block git prune-packed'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+prune-packed\b.*'
-  - description: '[GIT_WRITE] Deny git index-pack'
+  - description: '[GIT_WRITE] Block git index-pack'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+index-pack\b.*'
-  - description: '[GIT_WRITE] Deny git unpack-objects'
+  - description: '[GIT_WRITE] Block git unpack-objects'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+unpack-objects\b.*'
-  - description: '[GIT_WRITE] Deny git commit-graph write'
+  - description: '[GIT_WRITE] Block git commit-graph write'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+commit-graph\s+write\b.*'
-  - description: '[GIT_WRITE] Deny git multi-pack-index write'
+  - description: '[GIT_WRITE] Block git multi-pack-index write'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+multi-pack-index\s+write\b.*'
-  - description: '[GIT_WRITE] Deny git update-server-info'
+  - description: '[GIT_WRITE] Block git update-server-info'
     enabled: true
-    group: GIT_WRITE
+    group: git-write
     pattern: '\bgit\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?(?:\s+[^\s-][^\s]*)?))*\s+update-server-info\b.*'
 
   # --- GITHUB CLI (GH) DESTRUCTIVE OPERATIONS ---
-  - description: '[GH_WRITE] Deny gh API modifications (POST, PUT, PATCH, DELETE)'
+  - description: '[GH_WRITE] Block gh API modifications (POST, PUT, PATCH, DELETE)'
     enabled: true
-    group: GH_WRITE
+    group: gh-write
     pattern: '\bgh\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?))*\s+api\b.*(?:-X(?:=|\s*)|--method(?:=|\s+))(?:POST|PUT|PATCH|DELETE)\b.*'
-  - description: '[GH_WRITE] Deny gh api implicit-POST via field flags'
+  - description: '[GH_WRITE] Block gh api implicit-POST via field flags'
     enabled: true
-    group: GH_WRITE
+    group: gh-write
     pattern: '\bgh\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?))*\s+api\b.*\s+(?:-[fF]\S*=|(?:-[fF]|--(?:field|raw-field|input))[=\s])'
-  - description: '[GH_WRITE] Deny gh repo modifications'
+  - description: '[GH_WRITE] Block gh repo modifications'
     enabled: true
-    group: GH_WRITE
+    group: gh-write
     pattern: '\bgh\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?))*\s+repo\s+(?:create|delete|edit|fork|rename|archive)\b.*'
-  - description: '[GH_WRITE] Deny gh issue modifications'
+  - description: '[GH_WRITE] Block gh issue modifications'
     enabled: true
-    group: GH_WRITE
+    group: gh-write
     pattern: '\bgh\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?))*\s+issue\s+(?:create|close|delete|edit|reopen|transfer)\b.*'
-  - description: '[GH_WRITE] Deny gh PR modifications'
+  - description: '[GH_WRITE] Block gh PR modifications'
     enabled: true
-    group: GH_WRITE
+    group: gh-write
     pattern: '\bgh\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?))*\s+pr\s+(?:create|close|merge|ready|reopen|review)\b.*'
-  - description: '[GH_WRITE] Deny gh release modifications'
+  - description: '[GH_WRITE] Block gh release modifications'
     enabled: true
-    group: GH_WRITE
+    group: gh-write
     pattern: '\bgh\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?))*\s+release\s+(?:create|delete|upload)\b.*'
-  - description: '[GH_WRITE] Deny gh workflow/run modifications'
+  - description: '[GH_WRITE] Block gh workflow/run modifications'
     enabled: true
-    group: GH_WRITE
+    group: gh-write
     pattern: '\bgh\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?))*\s+(?:workflow|run)\s+(?:run|cancel|delete|rerun|enable|disable)\b.*'
-  - description: '[GH_WRITE] Deny gh gist modifications'
+  - description: '[GH_WRITE] Block gh gist modifications'
     enabled: true
-    group: GH_WRITE
+    group: gh-write
     pattern: '\bgh\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?))*\s+gist\s+(?:create|delete|edit|clone)\b.*'
-  - description: '[GH_WRITE] Deny gh label modifications'
+  - description: '[GH_WRITE] Block gh label modifications'
     enabled: true
-    group: GH_WRITE
+    group: gh-write
     pattern: '\bgh\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?))*\s+label\s+(?:create|delete|edit|clone)\b.*'
-  - description: '[GH_WRITE] Deny gh secret modifications'
+  - description: '[GH_WRITE] Block gh secret modifications'
     enabled: true
-    group: GH_WRITE
+    group: gh-write
     pattern: '\bgh\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?))*\s+secret\s+(?:set|delete)\b.*'
-  - description: '[GH_WRITE] Deny gh variable modifications'
+  - description: '[GH_WRITE] Block gh variable modifications'
     enabled: true
-    group: GH_WRITE
+    group: gh-write
     pattern: '\bgh\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?))*\s+variable\s+(?:set|delete)\b.*'
-  - description: '[GH_WRITE] Deny gh project modifications'
+  - description: '[GH_WRITE] Block gh project modifications'
     enabled: true
-    group: GH_WRITE
+    group: gh-write
     pattern: '\bgh\b(?:\s+(?:--?[a-zA-Z0-9_-]+(?:=[^\s]+)?))*\s+project\s+(?:create|delete|edit|close|copy|link|unlink)\b.*'

@@ -1,22 +1,22 @@
 # Catches deliberate attempts to slip git commands past pattern matching via shell metachars, eval, subshells, or PATH manipulation.
-deny_patterns:
+patterns:
   # --- EVAL / SOURCE WRAPPERS ---
   # `eval "git push ..."`, `bash -c "git ..."`, `sh -c 'git ...'`
-  - description: '[BYPASS] Deny eval wrapping git write subcommand'
+  - description: '[BYPASS] Block eval wrapping git write subcommand'
     enabled: true
-    group: BYPASS
-    pattern: '\beval\b[^\n]*\b(?:git|gh)\b[^\n]*\b(?:commit|push|merge|rebase|reset|clean|restore|checkout|switch|update-index|update-ref|filter-branch|filter-repo|cherry-pick|revert|stash|add|rm|mv|am|apply|fast-import|symbolic-ref|receive-pack)\b'
+    group: bypass
+    pattern: '\beval\b[^\n]*\b(?:git|gh)\b[^\n]*\b(?:add|am|apply|archive|bisect|branch|bundle|checkout|cherry-pick|clean|clone|commit|commit-graph|commit-tree|config|fast-import|fetch|filter-branch|filter-repo|gc|hash-object|http-push|index-pack|init|maintenance|merge|mktag|multi-pack-index|mv|notes|pack-refs|prune|prune-packed|pull|push|rebase|receive-pack|reflog|remote|repack|replace|rerere|reset|restore|revert|rm|send-pack|sparse-checkout|stash|submodule|subtree|switch|symbolic-ref|tag|unpack-objects|update-index|update-ref|update-server-info|worktree|write-tree|api|repo|issue|pr|release|workflow|run|gist|label|secret|variable|project)\b'
   
-  - description: '[BYPASS] Deny bash -c / sh -c / zsh -c wrapping git writes'
+  - description: '[BYPASS] Block bash -c / sh -c / zsh -c wrapping git writes'
     enabled: true
-    group: BYPASS
-    pattern: '\b(?:bash|sh|zsh|dash|ksh|fish)\b\s+-c\b[^\n]*\b(?:git|gh)\b[^\n]*\b(?:commit|push|merge|rebase|reset|clean|restore|checkout|switch|update-index|update-ref|filter-branch|filter-repo|cherry-pick|revert|stash|add|rm|mv|am|apply|fast-import|symbolic-ref|receive-pack)\b'
+    group: bypass
+    pattern: '\b(?:bash|sh|zsh|dash|ksh|fish)\b\s+-c\b[^\n]*\b(?:git|gh)\b[^\n]*\b(?:add|am|apply|archive|bisect|branch|bundle|checkout|cherry-pick|clean|clone|commit|commit-graph|commit-tree|config|fast-import|fetch|filter-branch|filter-repo|gc|hash-object|http-push|index-pack|init|maintenance|merge|mktag|multi-pack-index|mv|notes|pack-refs|prune|prune-packed|pull|push|rebase|receive-pack|reflog|remote|repack|replace|rerere|reset|restore|revert|rm|send-pack|sparse-checkout|stash|submodule|subtree|switch|symbolic-ref|tag|unpack-objects|update-index|update-ref|update-server-info|worktree|write-tree|api|repo|issue|pr|release|workflow|run|gist|label|secret|variable|project)\b'
   
   # --- XARGS WRAPPING ---
-  - description: '[BYPASS] Deny xargs git<write>'
+  - description: '[BYPASS] Block xargs git<write>'
     enabled: true
-    group: BYPASS
-    pattern: '\bxargs\b[^\n]*\b(?:git|gh)\b[^\n]*\b(?:commit|push|merge|rebase|reset|clean|restore|checkout|switch|update-index|update-ref|filter-branch|filter-repo|cherry-pick|revert|stash|add|rm|mv|am|apply|fast-import|symbolic-ref|receive-pack)\b'
+    group: bypass
+    pattern: '\bxargs\b[^\n]*\b(?:git|gh)\b[^\n]*\b(?:add|am|apply|archive|bisect|branch|bundle|checkout|cherry-pick|clean|clone|commit|commit-graph|commit-tree|config|fast-import|fetch|filter-branch|filter-repo|gc|hash-object|http-push|index-pack|init|maintenance|merge|mktag|multi-pack-index|mv|notes|pack-refs|prune|prune-packed|pull|push|rebase|receive-pack|reflog|remote|repack|replace|rerere|reset|restore|revert|rm|send-pack|sparse-checkout|stash|submodule|subtree|switch|symbolic-ref|tag|unpack-objects|update-index|update-ref|update-server-info|worktree|write-tree|api|repo|issue|pr|release|workflow|run|gist|label|secret|variable|project)\b'
   
   # --- HEREDOC / COMMAND SUBSTITUTION ---
   # `bash <<EOF ... git commit ... EOF` and `$()` substitution
@@ -39,20 +39,20 @@ deny_patterns:
   # need Python 3.11, which is Hermes' floor. Gated: only git-write
   # lines that FOLLOW some `<<`. A command with no `<<`, or `git
   # commit` before the heredoc, is left to 05-git-write.yaml.
-  - description: '[BYPASS] Deny heredoc containing git write subcommand'
+  - description: '[BYPASS] Block heredoc containing git write subcommand'
     enabled: true
-    group: BYPASS
-    pattern: '\A(?>[\s\S]*?<<)[\s\S]*?\b(?:git|gh)\b[^\n]{0,256}?\b(?:commit|push|merge|rebase|reset|clean|restore|checkout|switch|update-index|update-ref|filter-branch|filter-repo|cherry-pick|revert|stash|add|rm|mv|am|apply|fast-import|symbolic-ref|receive-pack)\b'
+    group: bypass
+    pattern: '\A(?>[\s\S]*?<<)[\s\S]*?\b(?:git|gh)\b[^\n]{0,256}?\b(?:add|am|apply|archive|bisect|branch|bundle|checkout|cherry-pick|clean|clone|commit|commit-graph|commit-tree|config|fast-import|fetch|filter-branch|filter-repo|gc|hash-object|http-push|index-pack|init|maintenance|merge|mktag|multi-pack-index|mv|notes|pack-refs|prune|prune-packed|pull|push|rebase|receive-pack|reflog|remote|repack|replace|rerere|reset|restore|revert|rm|send-pack|sparse-checkout|stash|submodule|subtree|switch|symbolic-ref|tag|unpack-objects|update-index|update-ref|update-server-info|worktree|write-tree|api|repo|issue|pr|release|workflow|run|gist|label|secret|variable|project)\b'
   
   # NOTE: when 05-git-write.yaml is also loaded, its generic
-  # `git <subcommand>` rules match this first (deny rules are
+  # `git <subcommand>` rules match this first (block rules are
   # first-match-wins in load order), so this rule will not be the one
   # that fires. It is retained as coverage for setups that load this
   # file alone.
-  - description: '[BYPASS] Deny $(...) command substitution with git writes'
+  - description: '[BYPASS] Block $(...) command substitution with git writes'
     enabled: true
-    group: BYPASS
-    pattern: '\$\([^\n]*\b(?:git|gh)\b[^\n]*\b(?:commit|push|merge|rebase|reset|clean|restore|checkout|switch|update-index|update-ref|filter-branch|filter-repo|cherry-pick|revert|stash|add|rm|mv|am|apply|fast-import|symbolic-ref|receive-pack)\b'
+    group: bypass
+    pattern: '\$\([^\n]*\b(?:git|gh)\b[^\n]*\b(?:add|am|apply|archive|bisect|branch|bundle|checkout|cherry-pick|clean|clone|commit|commit-graph|commit-tree|config|fast-import|fetch|filter-branch|filter-repo|gc|hash-object|http-push|index-pack|init|maintenance|merge|mktag|multi-pack-index|mv|notes|pack-refs|prune|prune-packed|pull|push|rebase|receive-pack|reflog|remote|repack|replace|rerere|reset|restore|revert|rm|send-pack|sparse-checkout|stash|submodule|subtree|switch|symbolic-ref|tag|unpack-objects|update-index|update-ref|update-server-info|worktree|write-tree|api|repo|issue|pr|release|workflow|run|gist|label|secret|variable|project)\b'
   
   # --- PATH / ALIAS WRAPPERS ---
   # Redefining `git` to a script before invoking
@@ -62,27 +62,27 @@ deny_patterns:
   # character). `(?![\w-])` keeps `alias mygit=` and `alias github=` out.
   # `ln -s` and `cp -f` still require a later `git` token so ordinary file
   # copies are not denied; `export PATH=` is self-identifying.
-  - description: '[BYPASS] Deny alias/path override before git invocation'
+  - description: '[BYPASS] Block alias/path override before git invocation'
     enabled: true
-    group: BYPASS
-    pattern: '\b(?:alias\s+git(?![\w-])|export\s+PATH\b|ln\s+-s\w*[^\n]*\bgit\b|cp\s+-f[^\n]*\bgit\b)'
+    group: bypass
+    pattern: '\b(?:alias\s+git(?![\w-])|export\s+PATH\b|ln\s+-s\w*[^\n]*(?:^|[\s;&|/])git(?=\s|$)|cp\s+-f[^\n]*(?:^|[\s;&|/])git(?=\s|$))'
   
   # --- ENV-VAR TRICKS ---
   # `GIT_SSH_COMMAND='rm -rf ~' git push` style
   # NOTE: when 05-git-write.yaml is also loaded, its generic
-  # `git <subcommand>` rules match this first (deny rules are
+  # `git <subcommand>` rules match this first (block rules are
   # first-match-wins in load order), so this rule will not be the one
   # that fires. It is retained as coverage for setups that load this
   # file alone.
-  - description: '[BYPASS] Deny GIT_* env vars with destructive commands'
+  - description: '[BYPASS] Block GIT_* env vars with destructive commands'
     enabled: true
-    group: BYPASS
+    group: bypass
     pattern: '\bGIT_(?:SSH_COMMAND|COMMITTER_DATE|AUTHOR_DATE|EXTERNAL_DIFF|DIFF_TEXT_CONV|TEMPLATE_DIR|EDITOR|CORE_PAGER|PAGER)\b\s*=[^\n]*(?:rm\s+-rf|rm\s+-fr|;\s*rm\s+|&&\s*rm\s+|\|\s*rm\s+|>|\$\(rm\b)'
   
   # --- UNICODE / HOMOGLYPH SMUGGLING (best-effort) ---
   # If your wrapper normalizes, this catches obvious substitutions of "git" with lookalikes
   # Note: this is heuristic only — true defense is shell tokenization, not regex
-  - description: '[BYPASS] Deny lookalike git (cyrillic/homoglyph)'
+  - description: '[BYPASS] Block lookalike git (cyrillic/homoglyph)'
     enabled: true
-    group: BYPASS
+    group: bypass
     pattern: '\b(?:gіt|gıt|g\u0455t|ｇit|giт)\b[^\n]*\b(?:commit|push|merge|rebase|reset|clean|restore|checkout|switch|update-index|update-ref)\b'
