@@ -10,7 +10,7 @@ patterns:
   # dst/`, because `**` demands a token between the tool and the flag.
   - description: rsync with --delete (mirror-delete)
     group: tools
-    pattern: '\brsync(?!/)(?:\s+\S+)*\s+--delete\b'
+    pattern: '\brsync(?!/)(?:\s+\S+)*\s+--del(?:ete)?\b'
 
   - description: rclone delete/purge/move (cloud data destruction)
     group: tools

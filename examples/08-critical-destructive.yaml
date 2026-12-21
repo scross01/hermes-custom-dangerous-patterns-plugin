@@ -1,0 +1,117 @@
+# Paired severity switch for the most destructive commands.
+#
+# The block group ships ENABLED: each command raises the normal approval
+# prompt. The deny group ships DISABLED with the SAME regexes. Enable it to
+# hard-block instead of prompting (deny is evaluated before block, so
+# disabling the block group is optional):
+#
+#   hermes custom-dangerous-patterns enable --group deny-destructive
+#
+# To return to prompting:
+#
+#   hermes custom-dangerous-patterns disable --group deny-destructive
+#
+# tests/test_examples_ruleset.py asserts that the two groups stay in sync:
+# every enabled block rule here has a disabled deny twin with the same regex.
+
+patterns:
+  - description: '[DESTRUCTIVE] Block rm -rf of .git'
+    group: block-destructive
+    enabled: true
+    pattern: '(?:\brmdir\b|\brm\b(?=[^\n]*(?:-[a-zA-Z]*r[a-zA-Z]*\b|--recursive\b))(?=[^\n]*(?:-[a-zA-Z]*f[a-zA-Z]*\b|--force\b)))[^\n]*\.git(?:/|\b)'
+
+  - description: '[DESTRUCTIVE] Block rm of .git internals'
+    group: block-destructive
+    enabled: true
+    pattern: '\brm\b(?=[^\n]*(?:-[a-zA-Z]*[rf][a-zA-Z]*\b|--recursive\b|--force\b))[^\n]*\.git/(?:refs|objects|packed-refs|HEAD|FETCH_HEAD|ORIG_HEAD|MERGE_HEAD|index)\b'
+
+  - description: '[DESTRUCTIVE] Block truncation of .git internals'
+    group: block-destructive
+    enabled: true
+    pattern: '(?:>>?|\btruncate\b|\bdd\b)[^\n]*\.git/(?:refs|objects|index|HEAD|FETCH_HEAD|MERGE_HEAD|ORIG_HEAD|packed-refs|config)\b'
+
+  - description: '[DESTRUCTIVE] Block git reset --hard'
+    group: block-destructive
+    enabled: true
+    pattern: '\bgit\b(?:\s+\S+)*?\sreset\b[^\n]*--hard\b'
+
+  - description: '[DESTRUCTIVE] Block git clean -f'
+    group: block-destructive
+    enabled: true
+    pattern: '\bgit\b(?:\s+\S+)*?\sclean\b[^\n]*(?:\s-[a-zA-Z]*f[a-zA-Z]*|\s--force)\b'
+
+  - description: '[DESTRUCTIVE] Block git push force/mirror/delete'
+    group: block-destructive
+    enabled: true
+    pattern: '\bgit\b(?:\s+\S+)*?\spush\b[^\n]*(?:\s(?:--force|--mirror|--delete)\b|\s\+\S|\s:\S)'
+
+  - description: '[DESTRUCTIVE] Block git filter-branch/filter-repo'
+    group: block-destructive
+    enabled: true
+    pattern: '\bgit\b(?:\s+\S+)*?\s(?:filter-branch|filter-repo)\b'
+
+  - description: '[DESTRUCTIVE] Block DROP DATABASE'
+    group: block-destructive
+    enabled: true
+    pattern: '\bDROP\s+DATABASE\b'
+
+  - description: '[DESTRUCTIVE] Block mongodump with --drop'
+    group: block-destructive
+    enabled: true
+    pattern: '\bmongodump\b[^\n]*--drop\b'
+
+  - description: '[DESTRUCTIVE] Block rm -rf of home directory'
+    group: block-destructive
+    enabled: true
+    pattern: '\brm\b(?=[^\n]*(?:-[a-zA-Z]*r[a-zA-Z]*\b|--recursive\b))(?=[^\n]*(?:-[a-zA-Z]*f[a-zA-Z]*\b|--force\b))[^\n]*\s(?:~|\$HOME|\$\{HOME\})/?\s*(?:$|[;&|])'
+
+deny_patterns:
+  - description: '[DESTRUCTIVE] Deny rm -rf of .git'
+    group: deny-destructive
+    enabled: false
+    pattern: '(?:\brmdir\b|\brm\b(?=[^\n]*(?:-[a-zA-Z]*r[a-zA-Z]*\b|--recursive\b))(?=[^\n]*(?:-[a-zA-Z]*f[a-zA-Z]*\b|--force\b)))[^\n]*\.git(?:/|\b)'
+
+  - description: '[DESTRUCTIVE] Deny rm of .git internals'
+    group: deny-destructive
+    enabled: false
+    pattern: '\brm\b(?=[^\n]*(?:-[a-zA-Z]*[rf][a-zA-Z]*\b|--recursive\b|--force\b))[^\n]*\.git/(?:refs|objects|packed-refs|HEAD|FETCH_HEAD|ORIG_HEAD|MERGE_HEAD|index)\b'
+
+  - description: '[DESTRUCTIVE] Deny truncation of .git internals'
+    group: deny-destructive
+    enabled: false
+    pattern: '(?:>>?|\btruncate\b|\bdd\b)[^\n]*\.git/(?:refs|objects|index|HEAD|FETCH_HEAD|MERGE_HEAD|ORIG_HEAD|packed-refs|config)\b'
+
+  - description: '[DESTRUCTIVE] Deny git reset --hard'
+    group: deny-destructive
+    enabled: false
+    pattern: '\bgit\b(?:\s+\S+)*?\sreset\b[^\n]*--hard\b'
+
+  - description: '[DESTRUCTIVE] Deny git clean -f'
+    group: deny-destructive
+    enabled: false
+    pattern: '\bgit\b(?:\s+\S+)*?\sclean\b[^\n]*(?:\s-[a-zA-Z]*f[a-zA-Z]*|\s--force)\b'
+
+  - description: '[DESTRUCTIVE] Deny git push force/mirror/delete'
+    group: deny-destructive
+    enabled: false
+    pattern: '\bgit\b(?:\s+\S+)*?\spush\b[^\n]*(?:\s(?:--force|--mirror|--delete)\b|\s\+\S|\s:\S)'
+
+  - description: '[DESTRUCTIVE] Deny git filter-branch/filter-repo'
+    group: deny-destructive
+    enabled: false
+    pattern: '\bgit\b(?:\s+\S+)*?\s(?:filter-branch|filter-repo)\b'
+
+  - description: '[DESTRUCTIVE] Deny DROP DATABASE'
+    group: deny-destructive
+    enabled: false
+    pattern: '\bDROP\s+DATABASE\b'
+
+  - description: '[DESTRUCTIVE] Deny mongodump with --drop'
+    group: deny-destructive
+    enabled: false
+    pattern: '\bmongodump\b[^\n]*--drop\b'
+
+  - description: '[DESTRUCTIVE] Deny rm -rf of home directory'
+    group: deny-destructive
+    enabled: false
+    pattern: '\brm\b(?=[^\n]*(?:-[a-zA-Z]*r[a-zA-Z]*\b|--recursive\b))(?=[^\n]*(?:-[a-zA-Z]*f[a-zA-Z]*\b|--force\b))[^\n]*\s(?:~|\$HOME|\$\{HOME\})/?\s*(?:$|[;&|])'

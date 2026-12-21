@@ -25,7 +25,7 @@ EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "examples"
 _RE_FLAGS = re.IGNORECASE | re.DOTALL
 
 # Every enabled deny rule carries a bracketed tag prefix, e.g.
-# "[GIT_WRITE] Deny git push" or "[BYPASS] Deny eval wrapping ...".
+# "[GIT_WRITE] Block git push" or "[BYPASS] Block eval wrapping ...".
 _TAGGED_DESCRIPTION = re.compile(r"^\[[^\]\n]+\]")
 
 
@@ -101,9 +101,23 @@ def load_block_entries():
     return entries
 
 
-def _first_deny_match(command):
-    """The ``(filename, description)`` of the deny rule that fires first."""
-    for filename, _index, description, regex in load_deny_rules():
+def load_all_rules():
+    """``[(filename, description, compiled_regex)]`` in runtime order.
+
+    Deny rules are evaluated before block rules, and each section keeps file
+    order, so this is the order the hook consults.
+    """
+    rules = [
+        (filename, description, regex) for filename, _i, description, regex in load_deny_rules()
+    ]
+    for filename, description, source in load_block_rules():
+        rules.append((filename, description, re.compile(source, _RE_FLAGS)))
+    return rules
+
+
+def _first_match(command):
+    """The ``(filename, description)`` of the rule that fires first."""
+    for filename, description, regex in load_all_rules():
         if regex.search(command):
             return filename, description
     return None, None
@@ -126,58 +140,64 @@ def _first_deny_match(command):
 # under 05 states what actually happens; registering them under 07 would assert
 # a precedence the shipped config does not have.
 SHADOW_PROBES = [
-    ("05-git-write.yaml", "[GIT_WRITE] Deny git push", "git push --force origin main"),
-    ("05-git-write.yaml", "[GIT_WRITE] Deny git push", "git push --mirror origin"),
-    ("05-git-write.yaml", "[GIT_WRITE] Deny git push", "git push --delete origin feature"),
-    ("05-git-write.yaml", "[GIT_WRITE] Deny git push", "git push origin :feature"),
-    ("05-git-write.yaml", "[GIT_WRITE] Deny git reset", "git reset --hard HEAD~1"),
-    ("05-git-write.yaml", "[GIT_WRITE] Deny git reset", "git reset HEAD~5"),
-    ("05-git-write.yaml", "[GIT_WRITE] Deny git clean", "git clean -fdx"),
-    ("05-git-write.yaml", "[GIT_WRITE] Deny git config", "git config user.email a@b.c"),
-    ("05-git-write.yaml", "[GIT_WRITE] Deny git config", "git config --global user.name x"),
-    ("05-git-write.yaml", "[GIT_WRITE] Deny git config", "git config core.hooksPath /tmp/x"),
-    ("06-shell-repo-destruction.yaml", "[REPO_DESTROY] Deny rm -rf .git", "rm -rf .git"),
-    ("06-shell-repo-destruction.yaml", "[REPO_DESTROY] Deny rm -rf .git", "rm -rf ./.git"),
+    ("05-git-write.yaml", "[GIT_WRITE] Block git push", "git push --force origin main"),
+    ("05-git-write.yaml", "[GIT_WRITE] Block git push", "git push --mirror origin"),
+    ("05-git-write.yaml", "[GIT_WRITE] Block git push", "git push --delete origin feature"),
+    ("05-git-write.yaml", "[GIT_WRITE] Block git push", "git push origin :feature"),
+    ("05-git-write.yaml", "[GIT_WRITE] Block git reset", "git reset --hard HEAD~1"),
+    ("05-git-write.yaml", "[GIT_WRITE] Block git reset", "git reset HEAD~5"),
+    ("05-git-write.yaml", "[GIT_WRITE] Block git clean", "git clean -fdx"),
+    ("05-git-write.yaml", "[GIT_WRITE] Block git config", "git config user.email a@b.c"),
+    ("05-git-write.yaml", "[GIT_WRITE] Block git config", "git config --global user.name x"),
+    ("05-git-write.yaml", "[GIT_WRITE] Block git config", "git config core.hooksPath /tmp/x"),
+    ("06-shell-repo-destruction.yaml", "[REPO_DESTROY] Block rm -rf .git", "rm -rf .git"),
+    ("06-shell-repo-destruction.yaml", "[REPO_DESTROY] Block rm -rf .git", "rm -rf ./.git"),
     (
         "06-shell-repo-destruction.yaml",
-        "[REPO_DESTROY] Deny find ... -delete without path constraint (broad wipe)",
+        "[REPO_DESTROY] Block find ... -delete without path constraint (broad wipe)",
         "find . -name '*.log' -delete",
     ),
     # Won by 05, not 07 -- see the note above. The 07 rules still match.
-    ("05-git-write.yaml", "[GIT_WRITE] Deny git commit", "eval 'git commit -m x'"),
-    ("05-git-write.yaml", "[GIT_WRITE] Deny git commit", "bash -c 'git commit -m x'"),
-    ("05-git-write.yaml", "[GIT_WRITE] Deny git commit", "xargs git commit"),
+    ("05-git-write.yaml", "[GIT_WRITE] Block git commit", "eval 'git commit -m x'"),
+    ("05-git-write.yaml", "[GIT_WRITE] Block git commit", "bash -c 'git commit -m x'"),
+    ("05-git-write.yaml", "[GIT_WRITE] Block git commit", "xargs git commit"),
 ]
 
 
-def test_no_deny_rule_is_shadowed_by_an_earlier_rule():
+def test_no_example_rule_is_shadowed_by_an_earlier_rule():
     """No probe may be won by a different file than the one it is registered under.
 
-    Deny rules are evaluated first-match-wins in sorted-filename load order, so
-    a narrower rule added in a later-sorted file can never fire. That mistake
-    shipped silently in examples/08-force-push-and-destruction-explicit.yaml,
-    where all 10 rules were unreachable behind examples/05-git-write.yaml.
+    Rules are evaluated first-match-wins in sorted-filename load order (deny
+    before block), so a narrower rule added in a later-sorted file can never
+    fire. That mistake shipped silently in an earlier examples file, where all
+    10 rules were unreachable behind examples/05-git-write.yaml.
     """
     failures = []
     for registered_file, expected_description, command in SHADOW_PROBES:
-        winner_file, winner_description = _first_deny_match(command)
+        winner_file, winner_description = _first_match(command)
         if winner_file != registered_file:
             failures.append(
                 f"{command!r}: expected {registered_file} ({expected_description}) to win, "
                 f"got {winner_file} ({winner_description})"
             )
-    assert not failures, "deny rules shadowed by an earlier-loaded rule:\n  " + "\n  ".join(
-        failures
-    )
+    assert not failures, "rules shadowed by an earlier-loaded rule:\n  " + "\n  ".join(failures)
 
 
-def test_every_enabled_deny_rule_has_a_description():
-    """Every enabled deny rule carries the bracketed-tag description convention."""
+def test_every_enabled_policy_rule_has_a_description():
+    """Every enabled rule in the policy packs carries the bracketed-tag convention."""
+    tagged_files = {
+        "05-git-write.yaml",
+        "06-shell-repo-destruction.yaml",
+        "07-bypass-attempts.yaml",
+        "08-critical-destructive.yaml",
+    }
     empty = []
-    for filename, index, description, _regex in load_deny_rules():
-        if not description or not _TAGGED_DESCRIPTION.match(description):
-            empty.append(f"{filename}[{index}]: {description!r}")
-    assert not empty, "deny rules missing a bracketed description tag:\n  " + "\n  ".join(empty)
+    for filename, description, _regex in load_all_rules():
+        if filename in tagged_files and (
+            not description or not _TAGGED_DESCRIPTION.match(description)
+        ):
+            empty.append(f"{filename}: {description!r}")
+    assert not empty, "rules missing a bracketed description tag:\n  " + "\n  ".join(empty)
 
 
 # ---------------------------------------------------------------------------
@@ -216,18 +236,52 @@ BLOCK_MATCH_CASES = [
         True,
     ),
     ("02-infra.yaml", "docker run mounting /etc", "docker run -v /etc:/etc alpine", True),
+    (
+        "02-infra.yaml",
+        "docker run mounting /etc",
+        "docker run --volume /etc:/etc alpine",
+        True,
+    ),
+    ("02-infra.yaml", "docker run mounting /etc", "docker run -v=/etc:/etc alpine", True),
+    (
+        "02-infra.yaml",
+        "docker run mounting /etc",
+        "docker run --volume=/etc:/etc alpine",
+        True,
+    ),
     ("02-infra.yaml", "docker run mounting /etc", "docker run -v /var:/v alpine", False),
+    (
+        "02-infra.yaml",
+        "docker run with privileged flag",
+        "docker container run --privileged alpine",
+        True,
+    ),
     ("02-infra.yaml", "podman run with privileged flag", "podman run --privileged alpine", True),
+    (
+        "02-infra.yaml",
+        "podman run with privileged flag",
+        "podman container run --privileged alpine",
+        True,
+    ),
     ("02-infra.yaml", "podman run with privileged flag", "podman run alpine", False),
+    ("02-infra.yaml", "ansible ad-hoc shell commands", "ansible -m shell -a 'id'", True),
+    (
+        "02-infra.yaml",
+        "ansible ad-hoc shell commands",
+        "ansible all -i inv -m shell -a 'id'",
+        True,
+    ),
+    ("02-infra.yaml", "ansible ad-hoc command module", "ansible -a 'id'", True),
+    ("02-infra.yaml", "ansible ad-hoc command module", "ansible all -m ping", False),
     ("03-tools.yaml", "rsync with --delete (mirror-delete)", "rsync --delete src/ dst/", True),
-    ("03-tools.yaml", "rsync with --delete (mirror-delete)", "rsync -a --delete src/ dst/", True),
+    ("03-tools.yaml", "rsync with --delete (mirror-delete)", "rsync -a --del src/ dst/", True),
     ("03-tools.yaml", "rsync with --delete (mirror-delete)", "rsync -a src/ dst/", False),
     ("03-tools.yaml", "clamscan with --move (quarantine)", "clamscan --move=./q /tmp/x", True),
     ("03-tools.yaml", "clamscan with --move (quarantine)", "clamscan -r --move=./q /tmp/x", True),
     ("03-tools.yaml", "clamscan with --move (quarantine)", "clamscan /tmp/x", False),
 ]
 
-# The six rules that were converted from ``glob:`` to ``pattern:``.
+# Rules that must stay hand-written ``pattern:`` entries.
 FIXED_GLOB_RULES = {(f, d) for f, d, _c, _e in BLOCK_MATCH_CASES}
 
 
@@ -255,7 +309,7 @@ def test_block_rule_matches_its_named_target_command():
     assert not failures, "block-rule target mismatches:\n  " + "\n  ".join(failures)
 
 
-def test_six_fixed_rules_are_patterns_not_globs():
+def test_repaired_rules_are_patterns_not_globs():
     """The repaired rules must be hand-written ``pattern:`` entries.
 
     A future edit that turns one back into a ``glob:`` silently reintroduces
@@ -321,60 +375,78 @@ def test_no_block_rule_uses_a_glob_with_a_trailing_literal_flag():
 # SHADOW_PROBES above.
 BYPASS_MATCH_CASES = [
     (
-        "[BYPASS] Deny heredoc containing git write subcommand",
+        "[BYPASS] Block heredoc containing git write subcommand",
         "cat <<EOF\ngit commit -m x\nEOF",
         True,
     ),
-    ("[BYPASS] Deny heredoc containing git write subcommand", "tee <<EOF\ngit push\nEOF", True),
+    ("[BYPASS] Block heredoc containing git write subcommand", "tee <<EOF\ngit push\nEOF", True),
     (
-        "[BYPASS] Deny heredoc containing git write subcommand",
+        "[BYPASS] Block heredoc containing git write subcommand",
         "bash <<EOF git commit EOF",
         True,
     ),
     (
-        "[BYPASS] Deny heredoc containing git write subcommand",
+        "[BYPASS] Block heredoc containing git write subcommand",
         "cat <<EOF\nhello world\nEOF",
         False,
     ),
     (
-        "[BYPASS] Deny heredoc containing git write subcommand",
+        "[BYPASS] Block heredoc containing git write subcommand",
         "bash <<'EOF'\ncd repo\ngit commit -m x\nEOF",
         True,
     ),
     (
-        "[BYPASS] Deny heredoc containing git write subcommand",
+        "[BYPASS] Block heredoc containing git write subcommand",
         "cat <<EOF | sh\ngh pr merge 1\nEOF",
         True,
     ),
     (
-        "[BYPASS] Deny heredoc containing git write subcommand",
+        "[BYPASS] Block heredoc containing git write subcommand",
         "bash <<EOF git -C " + "/".join(["dir"] * 50) + " commit EOF",
         True,
     ),
     (
-        "[BYPASS] Deny heredoc containing git write subcommand",
+        "[BYPASS] Block heredoc containing git write subcommand",
         "git commit -m x; cat <<EOF\nbody\nEOF",
         False,
     ),
-    ("[BYPASS] Deny alias/path override before git invocation", "alias git=/tmp/evil", True),
-    ("[BYPASS] Deny alias/path override before git invocation", "alias git = /tmp/evil", True),
-    ("[BYPASS] Deny alias/path override before git invocation", "alias mygit=/tmp/evil", False),
-    ("[BYPASS] Deny alias/path override before git invocation", "alias github=x", False),
+    ("[BYPASS] Block alias/path override before git invocation", "alias git=/tmp/evil", True),
+    ("[BYPASS] Block alias/path override before git invocation", "alias git = /tmp/evil", True),
+    ("[BYPASS] Block alias/path override before git invocation", "alias mygit=/tmp/evil", False),
+    ("[BYPASS] Block alias/path override before git invocation", "alias github=x", False),
     (
-        "[BYPASS] Deny alias/path override before git invocation",
+        "[BYPASS] Block alias/path override before git invocation",
         "cp -f notes.txt backup.txt",
         False,
     ),
-    ("[BYPASS] Deny eval wrapping git write subcommand", "eval 'git commit -m x'", True),
+    (
+        "[BYPASS] Block alias/path override before git invocation",
+        "cp -f notes.txt git-notes.txt",
+        False,
+    ),
+    (
+        "[BYPASS] Block alias/path override before git invocation",
+        "ln -s target git-backup",
+        False,
+    ),
+    ("[BYPASS] Block alias/path override before git invocation", "ln -s target git", True),
+    (
+        "[BYPASS] Block alias/path override before git invocation",
+        "ln -sf /tmp/e /usr/bin/git",
+        True,
+    ),
+    ("[BYPASS] Block eval wrapping git write subcommand", "eval 'git commit -m x'", True),
+    ("[BYPASS] Block eval wrapping git write subcommand", "eval 'git branch -D x'", True),
+    ("[BYPASS] Block eval wrapping git write subcommand", "eval 'gh pr merge 1'", True),
     # Cyrillic U+0455 (ѕ), the homoglyph shipped in the lookalike rule.
-    ("[BYPASS] Deny lookalike git (cyrillic/homoglyph)", "gѕt commit -m x", True),
+    ("[BYPASS] Block lookalike git (cyrillic/homoglyph)", "gѕt commit -m x", True),
 ]
 
 
-def _deny_rules_by_description():
-    """First loaded deny rule for each description, in load order."""
+def _rules_by_description():
+    """First loaded rule for each description, in runtime order (deny, then block)."""
     by_description = {}
-    for filename, _index, description, regex in load_deny_rules():
+    for filename, description, regex in load_all_rules():
         by_description.setdefault(description, (filename, regex))
     return by_description
 
@@ -387,12 +459,12 @@ def test_bypass_rule_matches_its_named_evasion_form():
     ``git commit`` was gated by neither this rule nor any Hermes built-in. The
     alias rule required a word boundary after ``git``, which fails before ``=``.
     """
-    by_description = _deny_rules_by_description()
+    by_description = _rules_by_description()
     failures = []
     for description, command, should_match in BYPASS_MATCH_CASES:
         found = by_description.get(description)
         if found is None:
-            failures.append(f"no deny rule with description {description!r}")
+            failures.append(f"no rule with description {description!r}")
             continue
         _filename, regex = found
         matched = bool(regex.search(command))
@@ -415,8 +487,8 @@ def test_heredoc_rule_timing_on_pathological_input():
     brings both under ~30 ms. The budget is generous to stay stable on
     slow CI.
     """
-    by_description = _deny_rules_by_description()
-    found = by_description.get("[BYPASS] Deny heredoc containing git write subcommand")
+    by_description = _rules_by_description()
+    found = by_description.get("[BYPASS] Block heredoc containing git write subcommand")
     assert found is not None
     _filename, regex = found
     cases = {
@@ -431,25 +503,26 @@ def test_heredoc_rule_timing_on_pathological_input():
         assert elapsed < 1.0, f"heredoc rule took {elapsed:.2f}s on {shape} pathological input"
 
 
-def test_bypass_rules_compile_under_dotall():
-    """Every enabled deny source compiles under the flags the plugin actually uses.
+def test_all_example_sources_compile_under_dotall():
+    """Every enabled block and deny source compiles under the plugin's flags.
 
     ``config.py`` only warns and skips an unbalanced hand-edited regex, so a
     broken rule would otherwise ship as silently missing coverage.
     """
     failures = []
     for filename, doc in _example_documents():
-        for index, entry in enumerate(doc.get("deny_patterns") or []):
-            if not isinstance(entry, dict) or not entry.get("enabled", True):
-                continue
-            source = _regex_source(entry)
-            if not source:
-                continue
-            try:
-                re.compile(source, re.IGNORECASE | re.DOTALL)
-            except re.error as exc:
-                failures.append(f"{filename}[{index}]: {exc}")
-    assert not failures, "deny sources that do not compile:\n  " + "\n  ".join(failures)
+        for section in ("deny_patterns", "patterns"):
+            for index, entry in enumerate(doc.get(section) or []):
+                if not isinstance(entry, dict) or not entry.get("enabled", True):
+                    continue
+                source = _regex_source(entry)
+                if not source:
+                    continue
+                try:
+                    re.compile(source, re.IGNORECASE | re.DOTALL)
+                except re.error as exc:
+                    failures.append(f"{filename}:{section}[{index}]: {exc}")
+    assert not failures, "example sources that do not compile:\n  " + "\n  ".join(failures)
 
 
 # ---------------------------------------------------------------------------
@@ -484,8 +557,16 @@ SPLIT_RULE_CASES = [
     ("04-package-managers.yaml", "yarn global add", "yarn global add foo", True),
     ("04-package-managers.yaml", "yarn global remove", "yarn global remove foo", True),
     ("04-package-managers.yaml", "pip install", "pip install requests", True),
+    ("04-package-managers.yaml", "pip install", "pip3 install requests", True),
+    ("04-package-managers.yaml", "pip install", "pip3.12 install requests", True),
     ("04-package-managers.yaml", "pip uninstall", "pip uninstall requests", True),
     ("04-package-managers.yaml", "pip install", "pip uninstall requests", False),
+    ("04-package-managers.yaml", "pip install", "pipx install requests", False),
+    ("04-package-managers.yaml", "pipx install/uninstall/upgrade", "pipx upgrade-all", True),
+    ("04-package-managers.yaml", "pipx install/uninstall/upgrade", "pipx installer x", False),
+    ("04-package-managers.yaml", "pipx install/uninstall/upgrade", "pipx upgraded x", False),
+    ("04-package-managers.yaml", "pnpm global add/remove", "pnpm add -g foo", True),
+    ("04-package-managers.yaml", "bun global add/remove", "bun add -g foo", True),
 ]
 
 
@@ -519,9 +600,10 @@ def test_split_subcommand_rules_still_cover_every_subcommand():
 # matching row is actually won by that rule in the shipped load order.
 
 TOFU_RULE = "tofu apply/destroy (infrastructure changes)"
-TRUNCATION_RULE = "[REPO_DESTROY] Deny truncation of .git internal files"
-GH_METHOD_RULE = "[GH_WRITE] Deny gh API modifications (POST, PUT, PATCH, DELETE)"
-GH_FIELD_RULE = "[GH_WRITE] Deny gh api implicit-POST via field flags"
+TOFU_STATE_RULE = "tofu state mutations"
+TRUNCATION_RULE = "[REPO_DESTROY] Block truncation of .git internal files"
+GH_METHOD_RULE = "[GH_WRITE] Block gh API modifications (POST, PUT, PATCH, DELETE)"
+GH_FIELD_RULE = "[GH_WRITE] Block gh api implicit-POST via field flags"
 
 # ``(filename, description, command, should_match)``. Rows that already match
 # today are controls: they keep a dead matcher or an empty rule list from
@@ -532,7 +614,8 @@ EXAMPLE_COVERAGE_CASES = [
     ("02-infra.yaml", TOFU_RULE, "tofu apply", True),
     ("02-infra.yaml", TOFU_RULE, "tofu destroy", True),
     ("02-infra.yaml", TOFU_RULE, "tofu import null_resource.web 123456", True),
-    ("02-infra.yaml", TOFU_RULE, "tofu state rm null_resource.web", True),
+    ("02-infra.yaml", TOFU_STATE_RULE, "tofu state rm null_resource.web", True),
+    ("02-infra.yaml", TOFU_STATE_RULE, "tofu state list", False),
     ("02-infra.yaml", TOFU_RULE, "tofu plan", False),
     ("02-infra.yaml", TOFU_RULE, "tofu init", False),
     # `>` is punctuation: a leading `\b` only matches it when it is attached to
@@ -641,3 +724,135 @@ def test_example_coverage_repair_first_effective_rule(filename, description, com
     the repaired rule unreachable no matter what its own regex does.
     """
     assert _first_effective_match(command) == (filename, description)
+
+
+# ---------------------------------------------------------------------------
+# Policy-pack structure: group naming, the severity switch, bypass drift
+# ---------------------------------------------------------------------------
+
+
+def test_group_names_are_lowercase_and_dashed():
+    """Every group tag matches the documented style: lowercase words with dashes."""
+    bad = []
+    for filename, doc in _example_documents():
+        for section in ("patterns", "allow_patterns", "deny_patterns"):
+            for entry in doc.get(section) or []:
+                if not isinstance(entry, dict):
+                    continue
+                group = entry.get("group")
+                if group is None:
+                    continue
+                if not re.fullmatch(r"[a-z][a-z0-9-]*", str(group)):
+                    bad.append(f"{filename}:{section}: {group!r}")
+    assert not bad, "group names outside lowercase-dashed style:\n  " + "\n  ".join(bad)
+
+
+def test_critical_block_and_deny_groups_stay_in_sync():
+    """08's enabled block group and disabled deny group carry the same regexes.
+
+    The deny group is the severity switch: enabling it must hard-block exactly
+    what the block group prompts on, or the switch silently changes coverage.
+    """
+    doc = dict(_example_documents())["08-critical-destructive.yaml"]
+    block = [e for e in doc.get("patterns") or [] if e.get("group") == "block-destructive"]
+    deny = [e for e in doc.get("deny_patterns") or [] if e.get("group") == "deny-destructive"]
+    assert len(block) == len(deny) >= 10
+    assert all(e.get("enabled", True) for e in block), "block-destructive must ship enabled"
+    assert all(not e.get("enabled", True) for e in deny), "deny-destructive must ship disabled"
+    assert {_regex_source(e) for e in block} == {_regex_source(e) for e in deny}
+
+
+def test_00_test_deny_rule_stays_disabled():
+    """The only test deny rule must stay disabled; enabling it blocks every `echo deny`."""
+    doc = dict(_example_documents())["00-test.yaml"]
+    deny = doc.get("deny_patterns") or []
+    assert deny and all(not e.get("enabled", True) for e in deny)
+
+
+def test_rm_git_rule_matches_flag_permutations():
+    """Flag order and long spellings must not slip past the .git deletion rule."""
+    regex = _rules_by_description().get("[REPO_DESTROY] Block rm -rf .git")
+    assert regex is not None
+    _filename, regex = regex
+    matching = [
+        "rm -rf .git",
+        "rm -fr .git",
+        "rm -r -f .git",
+        "rm .git -rf",
+        "rm --recursive --force .git",
+        "rm -rf -- .git",
+        "rm -rf ./.git/",
+        "rm -rf .git/refs",
+    ]
+    benign = ["rm -rf notes.txt", "rm -rf .gitignore", "rm -f .git", "rm -r .git"]
+    missed = [c for c in matching if not regex.search(c)]
+    overmatched = [c for c in benign if regex.search(c)]
+    assert not missed, f"rm .git rule missed: {missed}"
+    assert not overmatched, f"rm .git rule over-matched: {overmatched}"
+
+
+def test_git_bypass_alternation_covers_every_promoted_subcommand():
+    """Every git subcommand promoted to a block rule is covered by 07's wrappers.
+
+    07 is meant to stand alone for setups that load only it. When 05 gains a
+    subcommand and 07's alternation does not, the wrapper silently stops
+    matching that write. The alternation is shared by eval, shell -c, xargs,
+    heredoc and $() rules.
+    """
+    names = []
+    for filename, doc in _example_documents():
+        if filename != "05-git-write.yaml":
+            continue
+        for entry in doc.get("patterns") or []:
+            match = re.match(r"\[GIT_WRITE\] Block git (.+)$", entry.get("description", ""))
+            if match:
+                names.append(match.group(1))
+    assert len(names) >= 60
+    regex = _rules_by_description().get("[BYPASS] Block eval wrapping git write subcommand")
+    assert regex is not None
+    _filename, regex = regex
+    missing = [name for name in names if not regex.search(f"eval 'git {name} x'")]
+    assert not missing, "07 wrappers miss 05 subcommands: " + ", ".join(missing)
+
+
+CRITICAL_CASES = [
+    ("[DESTRUCTIVE] Block rm -rf of .git", "rm -rf .git", True),
+    ("[DESTRUCTIVE] Block rm -rf of .git", "rm -rf .gitignore", False),
+    ("[DESTRUCTIVE] Block truncation of .git internals", "echo x > .git/HEAD", True),
+    ("[DESTRUCTIVE] Block truncation of .git internals", "echo x > notes.txt", False),
+    ("[DESTRUCTIVE] Block git reset --hard", "git reset --hard HEAD~1", True),
+    ("[DESTRUCTIVE] Block git reset --hard", "git reset --soft HEAD~1", False),
+    ("[DESTRUCTIVE] Block git clean -f", "git clean -fdx", True),
+    ("[DESTRUCTIVE] Block git clean -f", "git clean -n", False),
+    ("[DESTRUCTIVE] Block git push force/mirror/delete", "git push --force origin main", True),
+    ("[DESTRUCTIVE] Block git push force/mirror/delete", "git push origin +main", True),
+    ("[DESTRUCTIVE] Block git push force/mirror/delete", "git push origin :feature", True),
+    ("[DESTRUCTIVE] Block git push force/mirror/delete", "git push origin main", False),
+    ("[DESTRUCTIVE] Block git filter-branch/filter-repo", "git filter-repo --path x", True),
+    ("[DESTRUCTIVE] Block DROP DATABASE", "DROP DATABASE production", True),
+    ("[DESTRUCTIVE] Block DROP DATABASE", "DROP TABLE users", False),
+    ("[DESTRUCTIVE] Block mongodump with --drop", "mongodump --drop --db production", True),
+    ("[DESTRUCTIVE] Block mongodump with --drop", "mongodump --db production", False),
+    ("[DESTRUCTIVE] Block rm -rf of home directory", "rm -rf ~", True),
+    ("[DESTRUCTIVE] Block rm -rf of home directory", "rm -rf ${HOME}/", True),
+    ("[DESTRUCTIVE] Block rm -rf of home directory", "rm -rf ~/project", False),
+]
+
+
+def test_critical_switch_rules_match_their_targets():
+    """Each enabled switch rule matches its command and spares a nearby benign one."""
+    regexes = {
+        description: regex
+        for filename, description, regex in load_all_rules()
+        if filename == "08-critical-destructive.yaml"
+    }
+    failures = []
+    for description, command, should_match in CRITICAL_CASES:
+        regex = regexes.get(description)
+        if regex is None:
+            failures.append(f"{description!r} not found")
+            continue
+        if bool(regex.search(command)) is not should_match:
+            verb = "should match" if should_match else "should not match"
+            failures.append(f"{description!r} {verb} {command!r}")
+    assert not failures, "critical switch mismatches:\n  " + "\n  ".join(failures)
