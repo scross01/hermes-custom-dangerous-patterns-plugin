@@ -108,6 +108,13 @@ log one expected integrity warning while the new baseline is recorded.
   Records are per-process evidence, not proof of enforcement, and this does not
   fix issue #8: restarting remains the only reliable remedy. A record reports
   only the policy a process loaded, so restart existing workers after changes.
+- Example policy packs now use block patterns for git, gh, repo-destruction and
+  bypass rules instead of deny, so `init --with-examples` prompts instead of
+  silently blocking. Group names are lowercase-dashed (`git-write`, `gh-write`,
+  `repo-destroy`, `bypass`). A new `08-critical-destructive.yaml` pairs enabled
+  block rules with disabled deny twins (`block-destructive` / `deny-destructive`)
+  for the most destructive commands, so hard-blocking is one group toggle away.
+  `examples/README.md` documents the packs and rule-writing practices.
 
 ## 0.5.2
 

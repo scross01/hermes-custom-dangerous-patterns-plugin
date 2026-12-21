@@ -54,10 +54,14 @@ hermes plugins install scross01/hermes-custom-dangerous-patterns-plugin --enable
 ### Step 2: Create the config
 
 > **The example packs are real policy, not samples.** `05-git-write.yaml`,
-> `06-shell-repo-destruction.yaml` and `07-bypass-attempts.yaml` contain deny
-> rules that can block ordinary repository workflows, and deny is never bypassed
-> by `--yolo` or `approvals.mode: off`. Review the copied files before relying
-> on them, and delete or disable whatever you did not intend to enforce.
+> `06-shell-repo-destruction.yaml`, `07-bypass-attempts.yaml` and
+> `08-critical-destructive.yaml` are broad: nearly every git/gh write, repo
+> deletion and wrapper form raises an approval prompt. 08 ships its hard-block
+> twins **disabled**; enabling the `deny-destructive` group turns the most
+> destructive commands into immediate blocks (deny is never bypassed by
+> `--yolo` or `approvals.mode: off`). Review the copied files before relying
+> on them, and delete or disable whatever you did not intend to enforce - see
+> `examples/README.md`.
 >
 > `--force` recreates the managed starter and example files in an existing
 > directory; it does not erase other configuration you keep there.
@@ -71,9 +75,10 @@ hermes custom-dangerous-patterns init --with-examples
 This creates the directory returned by the config resolver
 (`~/.hermes/custom-dangerous-patterns/` by default) with:
 - `00-test.yaml` — benign-by-design `[TEST]` patterns (all disabled; review before enabling)
-- With `--with-examples`, every bundled pack copied individually and enabled:
+- With `--with-examples`, every bundled pack copied individually with its shipped enabled state:
   `01-cloud.yaml`, `02-infra.yaml`, `03-tools.yaml`, `04-package-managers.yaml`,
-  `05-git-write.yaml`, `06-shell-repo-destruction.yaml`, `07-bypass-attempts.yaml`
+  `05-git-write.yaml`, `06-shell-repo-destruction.yaml`, `07-bypass-attempts.yaml`,
+  `08-critical-destructive.yaml` (its deny twins ship disabled)
 
 Without `--with-examples`, only the minimal `[TEST]` starter is written.
 
@@ -514,7 +519,7 @@ Retired `allow_patterns` are ignored entirely: the output no longer references t
 
 ```bash
 hermes custom-dangerous-patterns init                    # minimal config with benign [TEST] patterns (all disabled)
-hermes custom-dangerous-patterns init --with-examples    # all bundled example packs (all enabled)
+hermes custom-dangerous-patterns init --with-examples    # all bundled example packs (shipped enabled state)
 hermes custom-dangerous-patterns init --force            # recreate managed starter/example files
 ```
 
