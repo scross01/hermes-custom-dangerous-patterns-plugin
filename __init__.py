@@ -129,7 +129,13 @@ def register(ctx: Any) -> None:
     errors = [d for d in diagnostics if d.severity == "error"]
     # A not-yet-created config is a normal fresh-install state, not a broken
     # policy: keep 062's idle line for it and stay loud only for real errors.
-    only_missing = bool(errors) and all(d.code == "source-missing" for d in errors)
+    # source-missing can also mean a source vanished mid-read, so the
+    # exemption requires the whole path to be absent.
+    only_missing = (
+        bool(errors)
+        and all(d.code == "source-missing" for d in errors)
+        and not resolve_config_path().exists()
+    )
     if not complete and not only_missing:
         summary = _policy_error_summary(errors)
         if identities["block_count"] or identities["deny_count"]:

@@ -4828,8 +4828,9 @@ def test_directory_dedup_whitespace_variant_keeps_valid_rule(tmp_path):
 
     entries = report.config["deny_patterns"]
     assert len(entries) == 1
-    # The surviving rule is usable: before normalizing before compilation the
-    # override replaced the valid base with the uncompilable ``foo\``.
+    # The override is the survivor and it is usable: before normalizing before
+    # compilation the override replaced the valid base with ``foo\``.
+    assert entries[0]["description"] == "Override"
     assert [rule.pattern for rule, _description in compile_deny_patterns(entries)]
 
 
@@ -4911,3 +4912,84 @@ def test_source_order_reserved_roles_beat_filenames(tmp_path):
         "zz-late.yaml",
         "99-custom.yaml",
     ]
+
+
+# ---------------------------------------------------------------------------
+# Combined-review follow-ups: identity is the stored normalization
+# ---------------------------------------------------------------------------
+
+
+def test_identity_matches_stored_normalization():
+    """Identity is exactly the text validation stores, for every fallback."""
+    from config import _entry_identity, _validate_pattern
+
+    for raw in (" (?i)echo", "foo\\ ", " *"):
+        validated = _validate_pattern({"pattern": raw}, 0, "patterns")
+        assert validated is not None, raw
+        assert _entry_identity({"pattern": raw}) == validated["pattern"], raw
+
+
+def test_identity_keeps_significant_trailing_spaces_distinct():
+    """Two escaped-space rules are different rules, not one deduplicated pair."""
+    from config import _entry_identity
+
+    assert _entry_identity({"pattern": "foo\\ "}) == "foo\\ "
+    assert _entry_identity({"pattern": "foo\\  "}) == "foo\\  "
+
+
+def test_directory_inline_flag_override_is_kept(tmp_path):
+    """The study-imac padded inline flag survives directory deduplication."""
+    from config import inspect_config
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    _write_source(
+        directory,
+        "00-base.yaml",
+        "deny_patterns:\n  - pattern: '(?i)echo'\n    description: Base\n",
+    )
+    _write_source(
+        directory,
+        "99-custom.yaml",
+        "deny_patterns:\n  - pattern: ' (?i)echo'\n    description: Override\n",
+    )
+
+    report = inspect_config(directory)
+
+    assert report.complete is True
+    assert [
+        (entry["pattern"], entry["description"])
+        for entry in report.config["deny_patterns"]
+    ] == [("(?i)echo", "Override")]
+
+
+def test_directory_ordinary_file_wins_over_migration_output(tmp_path):
+    """00-legacy.yaml is enumerated first, so an ordinary file overrides it."""
+    from config import inspect_config
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    _write_source(
+        directory,
+        "00-legacy.yaml",
+        "patterns:\n  - pattern: '\\becho\\b'\n    description: Legacy\n",
+    )
+    _write_source(
+        directory,
+        "00-alpha.yaml",
+        "patterns:\n  - pattern: '\\becho\\b'\n    description: Ordinary\n",
+    )
+
+    entries = inspect_config(directory).config["patterns"]
+
+    assert [entry["description"] for entry in entries] == ["Ordinary"]
+
+
+def test_unreadable_directory_source_revision_raises(tmp_path):
+    """A blind revision check refuses rather than looking unchanged."""
+    from config import _current_source_revision
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    directory.mkdir()
+
+    with _unreadable_directory(directory):
+        with pytest.raises(OSError):
+            _current_source_revision(directory)

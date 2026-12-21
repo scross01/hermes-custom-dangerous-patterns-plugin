@@ -2177,7 +2177,13 @@ class TestActivationFreshness:
                     "description": "Echo",
                     "protected": True,
                     "group": "shell",
-                }
+                },
+                {
+                    "pattern": r"\bfoo\b",
+                    "description": "Foo",
+                    "enabled": False,
+                    "group": "shell",
+                },
             ],
             deny=[{"pattern": r"\baws\b", "description": "AWS"}],
         )
@@ -2185,7 +2191,8 @@ class TestActivationFreshness:
         output = _plain(cli_module.cmd_info()[0])
 
         assert " active" not in output
-        assert "1 enabled" in output
+        assert "1 enabled, 1 disabled" in output
+        assert "2 patterns (1 enabled)" in output
 
     # -- info --check ------------------------------------------------------
 
@@ -2455,3 +2462,67 @@ class TestActivationFreshness:
         assert sorted(p.name for p in act.activation_dir(config_path).iterdir()) == (
             before_entries
         )
+
+
+# ---------------------------------------------------------------------------
+# Incomplete-policy surfaces (combined review)
+# ---------------------------------------------------------------------------
+
+
+class TestIncompletePolicySurfaces:
+    """An unreadable policy is never presented as an empty one."""
+
+    @staticmethod
+    def config_path(hermes_home: Path) -> Path:
+        return hermes_home / "custom-dangerous-patterns"
+
+    def test_list_unreadable_directory_reports_unreadable(self, cli_module, hermes_home):
+        config_path = self.config_path(hermes_home)
+        config_path.mkdir()
+        config_path.chmod(0)
+        try:
+            if os.access(config_path, os.R_OK):
+                pytest.skip("permissions are not enforced in this environment")
+            output, exit_code = cli_module.cmd_list()
+        finally:
+            config_path.chmod(0o700)
+
+        text = _plain(output)
+        assert exit_code == 0
+        assert "unreadable" in text
+        assert "(0 files)" not in text
+        assert "No custom patterns defined" not in text
+        assert "could not be inspected completely" in text
+
+    def test_test_command_warns_when_policy_incomplete(self, cli_module, hermes_home):
+        config_path = self.config_path(hermes_home)
+        config_path.mkdir(parents=True)
+        (config_path / "00-test.yaml").write_text(
+            "patterns: [unclosed\n", encoding="utf-8"
+        )
+
+        output, exit_code = cli_module.cmd_test("echo hi")
+
+        assert exit_code == 0
+        assert "could not be inspected completely" in _plain(output)
+
+    def test_test_command_silent_without_config(self, cli_module, hermes_home):
+        """A fresh install is idle, not a broken policy: no warning."""
+        output, exit_code = cli_module.cmd_test("echo hi", skip_builtins=True)
+
+        assert exit_code == 0
+        assert "could not be inspected completely" not in _plain(output)
+
+    def test_add_normalizes_padded_inline_flag(self, cli_module, hermes_home):
+        config_path = self.config_path(hermes_home)
+        config_path.mkdir(parents=True)
+
+        output, exit_code = cli_module.cmd_add(
+            pattern_type="block", pattern=" (?i)echo", description="Padded"
+        )
+
+        assert exit_code == 0, output
+        policy = sys.modules["hermes_plugins.config"].load_config(
+            force=True, integrity_check=False
+        )
+        assert [entry["pattern"] for entry in policy["patterns"]] == ["(?i)echo"]
