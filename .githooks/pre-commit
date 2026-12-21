@@ -1,0 +1,22 @@
+#!/bin/sh
+# Tracked pre-commit hook: install once per clone with
+#   git config core.hooksPath .githooks
+# Fails the commit when `ruff format` would rewrite any file.
+set -e
+
+cd "$(git rev-parse --show-toplevel)"
+
+if [ -x .venv/bin/ruff ]; then
+    ruff=.venv/bin/ruff
+elif command -v ruff >/dev/null 2>&1; then
+    ruff=ruff
+else
+    echo "pre-commit: ruff not found; skipping format check" >&2
+    exit 0
+fi
+
+if ! "$ruff" format --check .; then
+    echo "" >&2
+    echo "pre-commit: formatting is not clean. Run: $ruff format ." >&2
+    exit 1
+fi

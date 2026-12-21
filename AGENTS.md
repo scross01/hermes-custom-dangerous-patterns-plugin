@@ -11,8 +11,8 @@ Developer-focused documentation for the custom-dangerous-patterns plugin.
 ### Relative imports must be used everywhere
 
 ```python
-from .config import load_config   # correct
-from config import load_config    # fails — Python can't find top-level module
+from .config import load_config  # correct
+from config import load_config  # fails — Python can't find top-level module
 ```
 
 Hermes loads plugins as `hermes_plugins.<slug>` packages. Absolute imports against plugin-local modules will raise `ModuleNotFoundError`.
@@ -134,6 +134,18 @@ field, `provides_hooks` == registered hooks). If Hermes adds a manifest field, a
 
 The repo has a comprehensive test suite under `tests/` using pytest. Tests cover config loading/validation, pattern compilation/matching, and plugin registration logic. See the test files for coverage details.
 
+### Format before commit
+
+`ruff format` is the formatter. The tracked hook `.githooks/pre-commit` runs
+`ruff format --check .` and refuses the commit when files would change. Enable it
+once per clone:
+
+```sh
+git config core.hooksPath .githooks
+```
+
+CI runs `ruff check` only, so the hook is what keeps formatting from drifting.
+
 ---
 
 ## Testing Safety
@@ -168,7 +180,7 @@ from . import cli
 ctx.register_cli_command(
     name="custom-dangerous-patterns",
     help="Manage custom dangerous command patterns",
-    setup_fn=cli.register_cli,    # ← builds the argparse subcommand tree
+    setup_fn=cli.register_cli,  # ← builds the argparse subcommand tree
     handler_fn=None,
     description="Add, list, test, enable, disable, and remove custom dangerous patterns...",
 )
