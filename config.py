@@ -245,6 +245,25 @@ def _rename_legacy_source(source: Path) -> None:
     logger.info("custom-dangerous-patterns: migrated %s to backup %s", source, backup)
 
 
+def _legacy_source_and_target(candidate: Path) -> tuple[Path | None, Path]:
+    """Return the exact legacy source to migrate and its intended destination.
+
+    An explicit file keeps its own identity and migrates to its suffixless
+    directory. A directory keeps itself as the destination and only ever
+    considers its own combined sibling, so a dotted directory name is never
+    truncated into an unrelated baseline.
+    """
+    candidate = Path(candidate)
+    if candidate.is_dir():
+        sibling = _sibling_config_file(candidate)
+        if sibling != candidate and (sibling.is_file() or sibling.is_symlink()):
+            return sibling, candidate
+        return None, candidate
+    if candidate.is_file() or candidate.is_symlink():
+        return candidate, candidate.with_suffix("")
+    return None, candidate
+
+
 def _migrate_legacy_source(candidate: Path) -> Path:
     """Migrate the legacy single file for *candidate* into its directory.
 
@@ -252,7 +271,7 @@ def _migrate_legacy_source(candidate: Path) -> Path:
     migrate. Raises OSError when migration is impossible; the caller keeps a
     read-only fallback so policy is never silently lost.
     """
-    source = legacy_config_source(candidate)
+    source, target_dir = _legacy_source_and_target(candidate)
     if source is None:
         return candidate
 
@@ -266,7 +285,6 @@ def _migrate_legacy_source(candidate: Path) -> Path:
             "are supported; point HERMES_CUSTOM_PATTERNS_PATH at a directory"
         )
 
-    target_dir = source.with_suffix("")
     if target_dir.exists() and not target_dir.is_dir():
         raise OSError(f"cannot migrate {source}: {target_dir} is not a directory")
     if target_dir.is_symlink():
@@ -287,15 +305,15 @@ def _migrate_legacy_source(candidate: Path) -> Path:
     target = target_dir / _MIGRATED_FILENAME
     try:
         state = _migration_target_state(target, source)
-        # This image still contains the sibling, so it is the policy the
-        # operator had before migration.
-        before = _inspect_config(target_dir)
+        # Include the exact selected source so the comparison sees the policy
+        # the operator actually had, even when it is not the directory's
+        # sibling (an explicit policy.yml beside policy/).
+        before = _inspect_config(target_dir, include_source=source)
         if state == "absent":
             _atomic_write_text(target, _with_migration_marker(source_text, source))
-        # exclude_filename is the existing 021 mechanism. A directory file
-        # sharing the legacy basename would also be excluded; that collision
-        # is not a supported layout.
-        after = _inspect_config(target_dir, exclude_filename=source.name)
+        # Exclude only that exact path: a directory child sharing the legacy
+        # basename is an independent source.
+        after = _inspect_config(target_dir, exclude_source=source)
         if _policy_signature(before.config) != _policy_signature(after.config):
             if state == "absent":
                 target.unlink(missing_ok=True)
@@ -344,7 +362,15 @@ def _resolve_config_path() -> Path:
         )
         if candidate.suffix.lower() in (".yaml", ".yml") and not candidate.is_dir():
             target = candidate.with_suffix("")
-            result = target if target.is_dir() else candidate
+            # Prefer the directory only when it still exposes the selected
+            # file as its combined sibling: then the policy stays readable and
+            # CLI delta writes keep working. An explicit policy.yml (or a
+            # dotted policy.prod.yaml) is not that sibling, so falling back to
+            # the directory would silently drop its rules; keep the file.
+            if target.is_dir() and _sibling_config_file(target) == candidate:
+                result = target
+            else:
+                result = candidate
         else:
             result = candidate
 
@@ -541,8 +567,16 @@ def _load_single_yaml(path: Path) -> dict[str, Any] | None:
 
 
 def _sibling_config_file(path: Path) -> Path:
-    """Return the combined-mode sibling ``.yaml`` file for a config path."""
-    return path.parent / (path.stem + ".yaml")
+    """Return the combined-mode sibling ``.yaml`` file for a config path.
+
+    Only a YAML suffix is replaced. ``Path.stem`` would truncate any other
+    dotted name (``policy.prod`` -> ``policy``) and silently attach an
+    unrelated ``policy.yaml`` to the selected path.
+    """
+    name = path.name
+    if path.suffix.lower() in (".yaml", ".yml"):
+        name = name[: -len(path.suffix)]
+    return path.parent / (name + ".yaml")
 
 
 def _directory_yaml_files(path: Path) -> list[Path]:
@@ -554,13 +588,19 @@ def _directory_yaml_files(path: Path) -> list[Path]:
     return [path / name for name in sorted(os.listdir(path)) if name.endswith(".yaml")]
 
 
-def _order_config_sources(path: Path, candidates: list[Path]) -> list[Path]:
+def _order_config_sources(
+    path: Path, candidates: list[Path], baseline: Path | None = None
+) -> list[Path]:
     """Order *candidates* by the precedence used to read *path*'s config.
 
     Precedence is fixed by role, never by filename alone: the combined-mode
-    sibling ``<stem>.yaml`` first, then the reserved migration output
+    sibling ``<name>.yaml`` first, then the reserved migration output
     ``00-legacy.yaml``, then ordinary directory members by filename, and the
     reserved CLI override ``99-custom.yaml`` last.
+
+    *baseline* is an extra legacy source that occupies the same slot as the
+    migration output: inspection before a migration can compare the exact
+    selected file against the ``00-legacy.yaml`` written in its place.
 
     Pure ordering: nothing is stat'ed, read or created, so a proposed write
     target can be placed in the same coordinate system as the real sources.
@@ -571,6 +611,8 @@ def _order_config_sources(path: Path, candidates: list[Path]) -> list[Path]:
     def rank(source: Path) -> tuple[int, str]:
         if source == sibling:
             return 0, source.name
+        if baseline is not None and source == baseline:
+            return 1, source.name
         if source.parent == path:
             if source.name == _MIGRATED_FILENAME:
                 return 1, source.name
@@ -584,17 +626,24 @@ def _order_config_sources(path: Path, candidates: list[Path]) -> list[Path]:
 def _config_source_files(
     path: Path,
     exclude_filename: str | None = None,
+    *,
+    include_source: Path | None = None,
+    exclude_source: Path | None = None,
 ) -> list[Path]:
     """Enumerate configuration sources in effective precedence order.
 
     A single file is its own only source; that branch is the read-only
     fallback while legacy migration cannot complete. A directory contributes
-    the still-present legacy sibling ``<stem>.yaml`` first (same fallback),
+    the still-present legacy sibling ``<name>.yaml`` first (same fallback),
     then the reserved migration file ``00-legacy.yaml``, then every other
     ``*.yaml`` file sorted by name, and finally the reserved CLI override file
     (``99-custom.yaml``) last: the reserved file must win even when another
     member sorts after it lexically. *exclude_filename* drops that basename
     from the result (used to inspect the user baseline without CLI deltas).
+    *include_source* adds one exact legacy file at the baseline slot, and
+    *exclude_source* drops one exact path: migration compares the selected
+    source against the file written in its place without excluding an
+    unrelated child that happens to share its basename.
 
     Missing paths yield no sources; enumeration is never recursive. A
     directory that cannot be enumerated raises :class:`OSError` instead of
@@ -603,7 +652,9 @@ def _config_source_files(
     """
     path = Path(path)
     if path.is_file():
-        return [] if path.name == exclude_filename else [path]
+        if path.name == exclude_filename or path == exclude_source:
+            return []
+        return [path]
     if not path.is_dir():
         return []
 
@@ -614,10 +665,12 @@ def _config_source_files(
     for candidate in _directory_yaml_files(path):
         if candidate.is_file():
             candidates.append(candidate)
+    if include_source is not None and include_source.is_file():
+        candidates.append(include_source)
     return [
         source
-        for source in _order_config_sources(path, candidates)
-        if source.name != exclude_filename
+        for source in _order_config_sources(path, candidates, baseline=include_source)
+        if source.name != exclude_filename and source != exclude_source
     ]
 
 
@@ -736,8 +789,11 @@ def last_inspection_state() -> tuple[bool, tuple[ConfigDiagnostic, ...]]:
 def _inspect_config(
     path: Path | None = None,
     exclude_filename: str | None = None,
+    *,
+    include_source: Path | None = None,
+    exclude_source: Path | None = None,
 ) -> ConfigInspection:
-    """Implement :func:`inspect_config`, optionally excluding one source name."""
+    """Implement :func:`inspect_config`, optionally adjusting one source."""
     if path is None:
         path = _resolve_config_path()
     path = Path(path)
@@ -751,7 +807,12 @@ def _inspect_config(
         # files merge on top (later files win through dedup).
         sibling_file = _sibling_config_file(path)
         try:
-            sources = _config_source_files(path, exclude_filename)
+            sources = _config_source_files(
+                path,
+                exclude_filename,
+                include_source=include_source,
+                exclude_source=exclude_source,
+            )
         except OSError as exc:
             logger.error(
                 "custom-dangerous-patterns: configuration directory %s could not be read: %s",
@@ -777,7 +838,12 @@ def _inspect_config(
             return ConfigInspection(_empty_config(), None, diagnostics, True, ())
     elif path.is_file():
         directory_mode = False
-        sources = _config_source_files(path, exclude_filename)
+        sources = _config_source_files(
+            path,
+            exclude_filename,
+            include_source=include_source,
+            exclude_source=exclude_source,
+        )
     else:
         logger.debug("custom-dangerous-patterns: config not found at %s", path)
         _add_diagnostic(

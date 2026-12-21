@@ -4032,6 +4032,222 @@ def test_legacy_migration_integrity_warns_once_then_quiet(
 
 
 # ---------------------------------------------------------------------------
+# Legacy source selection (plan 067)
+# ---------------------------------------------------------------------------
+#
+# Resolution must carry the exact selected legacy source and its intended
+# destination through migration, fallback and revisions. ``Path.stem`` used to
+# truncate a dotted name (policy.prod -> policy), and a failed migration used
+# to prefer any same-named directory even when it did not expose the selected
+# file. These tests use the inert [TEST] entries from examples/00-test.yaml.
+
+_TEST_BLOCK_ECHO = (
+    "patterns:\n"
+    "  - pattern: '\\becho\\b'\n"
+    "    description: '[TEST] Block any echo command'\n"
+    "    enabled: true\n"
+)
+_TEST_DENY_ECHO = (
+    "deny_patterns:\n"
+    "  - pattern: '\\becho\\s+deny\\b'\n"
+    "    description: '[TEST] Deny echo deny'\n"
+    "    enabled: false\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("legacy_name", "target_name"),
+    [
+        ("policy.yaml", "policy"),
+        ("policy.yml", "policy"),
+        ("policy.prod.yaml", "policy.prod"),
+        ("policy.YAML", "policy"),
+    ],
+    ids=["yaml", "yml", "dotted", "uppercase"],
+)
+def test_legacy_migration_selected_file_keeps_policy_and_destination(
+    monkeypatch, tmp_path, legacy_name, target_name
+):
+    """Every YAML spelling migrates to its own suffixless directory, twice."""
+    config = _reset_migration(monkeypatch)
+    legacy = tmp_path / legacy_name
+    legacy.write_text(_TEST_BLOCK_ECHO + _TEST_DENY_ECHO, encoding="utf-8")
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(legacy))
+    target = tmp_path / target_name
+
+    assert config.resolve_config_path() == target
+    assert (target / "00-legacy.yaml").is_file()
+    assert not legacy.exists()
+
+    first = config.load_config(force=True)
+    assert [e["description"] for e in first["patterns"]] == ["[TEST] Block any echo command"]
+    assert [e["description"] for e in first["deny_patterns"]] == ["[TEST] Deny echo deny"]
+
+    # A duplicate identity later in the merge order wins on the next startup.
+    (target / "50-override.yaml").write_text(
+        "patterns:\n"
+        "  - pattern: '\\becho\\b'\n"
+        "    description: '[TEST] Override echo'\n"
+        "    enabled: false\n",
+        encoding="utf-8",
+    )
+    _reset_migration(monkeypatch)
+
+    assert config.resolve_config_path() == target
+    second = config.load_config(force=True)
+    echo = [e for e in second["patterns"] if e["pattern"] == "\\becho\\b"]
+    assert len(echo) == 1
+    assert echo[0]["description"] == "[TEST] Override echo"
+    assert echo[0]["enabled"] is False
+
+    revision = config.inspect_config(target).revision
+    assert [source.name for source, _digest in revision] == [
+        "00-legacy.yaml",
+        "50-override.yaml",
+    ]
+
+
+def test_legacy_migration_dotted_directory_keeps_its_own_sibling(monkeypatch, tmp_path):
+    """``policy.prod/`` must not attach ``policy.yaml`` through ``Path.stem``."""
+    config = _reset_migration(monkeypatch)
+    sibling = tmp_path / "policy.yaml"
+    sibling.write_text(
+        "patterns:\n"
+        "  - pattern: '\\becho\\b'\n"
+        "    description: '[TEST] Parent policy'\n"
+        "    enabled: true\n",
+        encoding="utf-8",
+    )
+    sibling_before = sibling.read_bytes()
+    selected = tmp_path / "policy.prod"
+    selected.mkdir()
+    (selected / "10-prod.yaml").write_text(
+        "patterns:\n"
+        "  - pattern: '\\becho\\b'\n"
+        "    description: '[TEST] Prod policy'\n"
+        "    enabled: false\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(selected))
+
+    assert config.resolve_config_path() == selected
+    assert sibling.read_bytes() == sibling_before
+    assert not (tmp_path / "policy").exists()
+
+    policy = config.load_config(force=True)
+    echo = [e for e in policy["patterns"] if e["pattern"] == "\\becho\\b"]
+    assert [e["description"] for e in echo] == ["[TEST] Prod policy"]
+
+
+def test_legacy_migration_explicit_yml_with_existing_directory(monkeypatch, tmp_path):
+    """An explicit ``policy.yml`` is the baseline even when ``policy/`` exists."""
+    config = _reset_migration(monkeypatch)
+    directory = tmp_path / "policy"
+    directory.mkdir()
+    (directory / "10-base.yaml").write_text(_TEST_DENY_ECHO, encoding="utf-8")
+    legacy = tmp_path / "policy.yml"
+    legacy.write_text(_TEST_BLOCK_ECHO, encoding="utf-8")
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(legacy))
+
+    assert config.resolve_config_path() == directory
+    assert (directory / "00-legacy.yaml").is_file()
+    assert not legacy.exists()
+
+    policy = config.load_config(force=True)
+    assert [e["description"] for e in policy["patterns"]] == ["[TEST] Block any echo command"]
+    assert [e["description"] for e in policy["deny_patterns"]] == ["[TEST] Deny echo deny"]
+
+
+def test_legacy_migration_conflicting_target_keeps_selected_file(monkeypatch, tmp_path):
+    """A reserved-file conflict falls back to the selected file, read-only."""
+    config = _reset_migration(monkeypatch)
+    directory = tmp_path / "policy"
+    directory.mkdir()
+    reserved = directory / "00-legacy.yaml"
+    reserved.write_text("patterns: []\n", encoding="utf-8")
+    reserved_before = reserved.read_bytes()
+    legacy = tmp_path / "policy.yml"
+    legacy.write_text(_TEST_BLOCK_ECHO, encoding="utf-8")
+    legacy_before = legacy.read_bytes()
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(legacy))
+
+    result = config.resolve_config_path()
+
+    assert result == legacy
+    assert legacy.read_bytes() == legacy_before
+    assert reserved.read_bytes() == reserved_before
+    with pytest.raises(OSError):
+        config.save_config(_empty_policy(), result)
+
+
+def test_legacy_migration_same_basename_child_is_not_excluded(monkeypatch, tmp_path):
+    """Excluding the legacy path must not drop a directory child of the same name."""
+    config = _reset_migration(monkeypatch)
+    directory = tmp_path / "policy"
+    directory.mkdir()
+    child = directory / "policy.yaml"
+    child.write_text(_TEST_DENY_ECHO, encoding="utf-8")
+    child_before = child.read_bytes()
+    legacy = tmp_path / "policy.yaml"
+    legacy.write_text(_TEST_BLOCK_ECHO, encoding="utf-8")
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(legacy))
+
+    assert config.resolve_config_path() == directory
+    assert child.read_bytes() == child_before
+    assert (directory / "00-legacy.yaml").is_file()
+
+    policy = config.load_config(force=True)
+    assert [e["description"] for e in policy["patterns"]] == ["[TEST] Block any echo command"]
+    assert [e["description"] for e in policy["deny_patterns"]] == ["[TEST] Deny echo deny"]
+
+
+def test_legacy_migration_failed_rename_resumes(monkeypatch, tmp_path):
+    """A failed source rename leaves both copies readable and resumes later."""
+    config = _reset_migration(monkeypatch)
+    legacy = tmp_path / "policy.yml"
+    legacy.write_text(_TEST_BLOCK_ECHO, encoding="utf-8")
+    before = legacy.read_bytes()
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(legacy))
+
+    def fail_rename(source):
+        raise OSError("rename failed (simulated)")
+
+    real_rename = config._rename_legacy_source
+    monkeypatch.setattr(config, "_rename_legacy_source", fail_rename)
+
+    result = config.resolve_config_path()
+
+    assert result == legacy
+    assert legacy.read_bytes() == before
+    assert (tmp_path / "policy" / "00-legacy.yaml").is_file()
+
+    monkeypatch.setattr(config, "_rename_legacy_source", real_rename)
+    _reset_migration(monkeypatch)
+
+    assert config.resolve_config_path() == tmp_path / "policy"
+    assert not legacy.exists()
+    assert (tmp_path / "policy.yml.migrated").read_bytes() == before
+
+
+def test_legacy_migration_source_edit_before_cli_save_rejects(monkeypatch, tmp_path):
+    """The revision covers 00-legacy.yaml, so an edit during the prompt is refused."""
+    config = _reset_migration(monkeypatch)
+    legacy = tmp_path / "policy.yml"
+    legacy.write_text(_TEST_BLOCK_ECHO, encoding="utf-8")
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(legacy))
+    directory = config.resolve_config_path()
+    policy, revision = config.load_config_for_write(directory)
+    _add_gcloud(policy)
+
+    migrated = directory / "00-legacy.yaml"
+    migrated.write_text(migrated.read_text(encoding="utf-8") + "# edited\n", encoding="utf-8")
+
+    with pytest.raises(OSError, match="reload and retry"):
+        config.save_config(policy, directory, expected_revision=revision)
+    assert not (directory / "99-custom.yaml").exists()
+
+
+# ---------------------------------------------------------------------------
 # Stale configuration snapshots (plan 056)
 # ---------------------------------------------------------------------------
 #

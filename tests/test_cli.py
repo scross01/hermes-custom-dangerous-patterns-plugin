@@ -2308,6 +2308,32 @@ def test_legacy_migration_remove_fallback_refuses_and_preserves(monkeypatch, cli
     assert legacy.read_bytes() == before
 
 
+def test_legacy_migration_remove_keeps_selected_yml_fallback(monkeypatch, cli_module, tmp_path):
+    """A conflicting directory must not hide the selected policy.yml from CLI writes."""
+    directory = tmp_path / "policy"
+    directory.mkdir()
+    reserved = directory / "00-legacy.yaml"
+    reserved.write_text(
+        "patterns:\n  - pattern: '\\becho\\b'\n    description: Echo\n",
+        encoding="utf-8",
+    )
+    reserved_before = reserved.read_bytes()
+    legacy = tmp_path / "policy.yml"
+    legacy.write_text(
+        "patterns:\n  - pattern: '\\becho\\b'\n    description: Selected\n",
+        encoding="utf-8",
+    )
+    before = legacy.read_bytes()
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(legacy))
+
+    output, exit_code = cli_module.cmd_remove(target="1", force=True)
+
+    assert exit_code == 1
+    assert legacy.read_bytes() == before
+    assert reserved.read_bytes() == reserved_before
+    assert not (directory / "99-custom.yaml").exists()
+
+
 def test_atomic_persistence_init_writers_use_primitive(monkeypatch, cli_module, tmp_path):
     cfg = sys.modules["hermes_plugins.config"]
     seen: list[Path] = []
