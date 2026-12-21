@@ -50,6 +50,7 @@ _block_compiled: list[tuple[re.Pattern, str]] = []
 _allow_compiled: list[tuple[re.Pattern, str]] = []
 _deny_compiled: list[tuple[re.Pattern, str]] = []
 
+
 def builtin_overlaps(command: str) -> bool:
     """True when Hermes's own dangerous-command detector would flag ``command``.
 
@@ -87,8 +88,8 @@ def _normalized_tokens(pattern: str) -> list[str]:
     user's ``rm\\s+-rf\\s+/`` rule and Hermes's own recursive-delete pattern.
     Collapsing the syntax first is what makes the comparison mean anything.
     """
-    s = re.sub(r"\\s\*\+?", " ", pattern)          # \s* \s+ \s  ->  a space
-    s = re.sub(r"\\[bBAWZdDsSwW]", " ", s)        # anchors and character classes
+    s = re.sub(r"\\s\*\+?", " ", pattern)  # \s* \s+ \s  ->  a space
+    s = re.sub(r"\\[bBAWZdDsSwW]", " ", s)  # anchors and character classes
     s = re.sub(r"[\\*+?.^$()\[\]{}|]", " ", s)
     s = s.replace("\\", " ")
     return [t for t in re.split(r"[^A-Za-z0-9_@%/.:+-]+", s) if re.search(r"[A-Za-z0-9]", t)]
@@ -674,11 +675,7 @@ def glob_to_regex(glob_str: str) -> str:
         # separator is mandatory, and appending it unconditionally would
         # change the regex (and therefore the approval key) of unaffected
         # rules. This is a lexical word boundary, not shell command parsing.
-        optional_tail = (
-            len(tokens) == 2
-            and tokens[1] in ("*", "**")
-            and tokens[0][-1].isalnum()
-        )
+        optional_tail = len(tokens) == 2 and tokens[1] in ("*", "**") and tokens[0][-1].isalnum()
         prefix = first_re + (r"\b" if optional_tail else "")
         # Insert (?!/) after the first token so the command name matches
         # when followed by whitespace but NOT by '/' — prevents matching

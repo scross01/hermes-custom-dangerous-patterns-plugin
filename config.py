@@ -122,6 +122,7 @@ def _resolve_config_path_plain() -> Path:
 
     try:
         from hermes_constants import get_hermes_home
+
         hermes_home = get_hermes_home()
     except ImportError:
         hermes_home = Path.home() / ".hermes"
@@ -143,11 +144,7 @@ def _with_migration_marker(source_text: str, source: Path) -> str:
     insert_at = 0
     while insert_at < len(lines) and lines[insert_at].startswith("%"):
         insert_at += 1
-    return (
-        "".join(lines[:insert_at])
-        + _migration_marker(source)
-        + "".join(lines[insert_at:])
-    )
+    return "".join(lines[:insert_at]) + _migration_marker(source) + "".join(lines[insert_at:])
 
 
 def legacy_config_source(path: Path) -> Path | None:
@@ -184,9 +181,7 @@ def _entry_signatures(policy: dict[str, Any]) -> list[tuple[str, str]]:
     return [
         (
             section,
-            json.dumps(
-                _normalized_for_compare(entry), sort_keys=True, default=str
-            ),
+            json.dumps(_normalized_for_compare(entry), sort_keys=True, default=str),
         )
         for section in _KNOWN_SECTIONS
         for entry in policy.get(section, [])
@@ -227,9 +222,7 @@ def _migration_target_state(target: Path, source: Path) -> str:
     source_inspection = _inspect_config(source)
     target_inspection = _inspect_config(target)
     if not source_inspection.complete or not target_inspection.complete:
-        raise OSError(
-            f"refusing to migrate into {target}: cannot verify its contents"
-        )
+        raise OSError(f"refusing to migrate into {target}: cannot verify its contents")
 
     available = Counter(_entry_signatures(target_inspection.config))
     required = Counter(_entry_signatures(source_inspection.config))
@@ -249,9 +242,7 @@ def _rename_legacy_source(source: Path) -> None:
         backup = source.with_name(f"{source.name}.migrated.{counter}")
         counter += 1
     source.rename(backup)
-    logger.info(
-        "custom-dangerous-patterns: migrated %s to backup %s", source, backup
-    )
+    logger.info("custom-dangerous-patterns: migrated %s to backup %s", source, backup)
 
 
 def _migrate_legacy_source(candidate: Path) -> Path:
@@ -289,9 +280,7 @@ def _migrate_legacy_source(candidate: Path) -> Path:
 
     source_inspection = _inspect_config(source)
     if not source_inspection.complete:
-        raise OSError(
-            f"refusing to migrate {source}: it contains configuration errors"
-        )
+        raise OSError(f"refusing to migrate {source}: it contains configuration errors")
 
     created_dir = not target_dir.exists()
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -776,8 +765,7 @@ def _inspect_config(
                 None,
                 None,
                 "source-unreadable",
-                "configuration directory could not be read "
-                f"({exc.strerror or type(exc).__name__})",
+                f"configuration directory could not be read ({exc.strerror or type(exc).__name__})",
             )
             return ConfigInspection(_empty_config(), None, diagnostics, False, ())
         yaml_files = [source for source in sources if source.parent == path]
@@ -835,19 +823,18 @@ def _inspect_config(
                     continue
                 target = merged.setdefault(key, [])
                 for index, entry in enumerate(value):
-                    if _validate_pattern(
-                        entry,
-                        index,
-                        key,
-                        diagnostics=diagnostics,
-                        source=source,
-                    ) is not None:
+                    if (
+                        _validate_pattern(
+                            entry,
+                            index,
+                            key,
+                            diagnostics=diagnostics,
+                            source=source,
+                        )
+                        is not None
+                    ):
                         target.append(entry)
-            elif (
-                key in merged
-                and isinstance(merged[key], list)
-                and isinstance(value, list)
-            ):
+            elif key in merged and isinstance(merged[key], list) and isinstance(value, list):
                 merged[key].extend(value)
             else:
                 merged[key] = value
@@ -950,8 +937,7 @@ def _report_optional_field_types(
             field,
             index,
             "field-invalid",
-            f"optional field '{name}' must be {expected_label}, "
-            f"got {type(value).__name__}",
+            f"optional field '{name}' must be {expected_label}, got {type(value).__name__}",
         )
 
 
@@ -1318,9 +1304,7 @@ def _normalize_cli_source(
         if entries is None:
             continue
         if not isinstance(entries, list):
-            raise OSError(
-                f"refusing to rewrite {source}: section {section!r} is not a list"
-            )
+            raise OSError(f"refusing to rewrite {source}: section {section!r} is not a list")
         for index, entry in enumerate(entries):
             diagnostics: list[ConfigDiagnostic] = []
             validated = _validate_pattern(
@@ -1334,8 +1318,7 @@ def _normalize_cli_source(
             if validated is None or errors:
                 code = errors[0].code if errors else "entry-invalid"
                 raise OSError(
-                    f"refusing to rewrite {source}: "
-                    f"{section}[{index}] is malformed ({code})"
+                    f"refusing to rewrite {source}: {section}[{index}] is malformed ({code})"
                 )
             normalized[section].append(validated)
     return normalized
@@ -1374,16 +1357,12 @@ def _read_cli_source(
     try:
         loaded = yaml.load(existing_text)
     except Exception as exc:
-        raise OSError(
-            f"refusing to rewrite {target}: existing file is not valid YAML"
-        ) from exc
+        raise OSError(f"refusing to rewrite {target}: existing file is not valid YAML") from exc
     if loaded is None:
         # A comment-only or null document carries no entries.
         loaded = {}
     if not isinstance(loaded, dict):
-        raise OSError(
-            f"refusing to rewrite {target}: existing file is not a YAML mapping"
-        )
+        raise OSError(f"refusing to rewrite {target}: existing file is not a YAML mapping")
     return loaded, _normalize_cli_source(loaded, target)
 
 
@@ -1436,9 +1415,7 @@ def _overlay_cli_delta(
             raw_section = []
             output[section] = raw_section
         if not isinstance(raw_section, list):
-            raise OSError(
-                f"refusing to rewrite CLI config: {section!r} is not a list"
-            )
+            raise OSError(f"refusing to rewrite CLI config: {section!r} is not a list")
 
         last_index: dict[str, int] = {}
         for index, raw_entry in enumerate(raw_section):
@@ -1516,10 +1493,7 @@ def save_config(
         # erasing it from the rewritten baseline.
         inspection = _inspect_config(path, exclude_filename=_CLI_WRITE_FILENAME)
         if not inspection.complete:
-            raise OSError(
-                f"refusing to rewrite {target}: configuration inspection is "
-                "incomplete"
-            )
+            raise OSError(f"refusing to rewrite {target}: configuration inspection is incomplete")
         baseline = inspection.config
         for section in _KNOWN_SECTIONS:
             baseline[section].extend(existing_cli_normalized[section])
@@ -1744,12 +1718,8 @@ def _compute_delta(
         merged_entries = merged_config.get(section, [])
 
         # Invalid entries have no identity and never enter a lookup map.
-        user_by_key = {
-            key: entry for entry in user_entries if (key := _pattern_key(entry))
-        }
-        merged_by_key = {
-            key: entry for entry in merged_entries if (key := _pattern_key(entry))
-        }
+        user_by_key = {key: entry for entry in user_entries if (key := _pattern_key(entry))}
+        merged_by_key = {key: entry for entry in merged_entries if (key := _pattern_key(entry))}
 
         delta_entries: list[dict[str, Any]] = []
 
@@ -1972,9 +1942,7 @@ def remove_entry_from_file(
     requested_protected = bool(entry.get("protected"))
 
     if not config_path.is_dir():
-        raise OSError(
-            f"refusing to remove from {config_path}: not a config directory"
-        )
+        raise OSError(f"refusing to remove from {config_path}: not a config directory")
     try:
         files_to_scan = _directory_yaml_files(config_path)
     except OSError as exc:
@@ -2094,16 +2062,13 @@ def _load_hash_data(hash_path: Path) -> dict[str, Any]:
             data["config_hash"] = config_hash
         else:
             logger.warning(
-                "custom-dangerous-patterns: ignoring malformed 'config_hash' "
-                "in hash file at %s",
+                "custom-dangerous-patterns: ignoring malformed 'config_hash' in hash file at %s",
                 hash_path,
             )
 
     protected_format = decoded.get("protected_format")
     if protected_format is not None:
-        if isinstance(protected_format, int) and not isinstance(
-            protected_format, bool
-        ):
+        if isinstance(protected_format, int) and not isinstance(protected_format, bool):
             data["protected_format"] = protected_format
         else:
             logger.warning(
@@ -2131,22 +2096,19 @@ def _load_hash_data(hash_path: Path) -> dict[str, Any]:
             data["pattern_counts"] = valid_counts
         else:
             logger.warning(
-                "custom-dangerous-patterns: ignoring malformed "
-                "'pattern_counts' in hash file at %s",
+                "custom-dangerous-patterns: ignoring malformed 'pattern_counts' in hash file at %s",
                 hash_path,
             )
 
     protected = decoded.get("protected")
     if protected is not None:
         if isinstance(protected, dict) and all(
-            isinstance(key, str) and isinstance(value, str)
-            for key, value in protected.items()
+            isinstance(key, str) and isinstance(value, str) for key, value in protected.items()
         ):
             data["protected"] = protected
         else:
             logger.warning(
-                "custom-dangerous-patterns: ignoring malformed 'protected' "
-                "in hash file at %s",
+                "custom-dangerous-patterns: ignoring malformed 'protected' in hash file at %s",
                 hash_path,
             )
 
@@ -2228,9 +2190,7 @@ def _legacy_protected_snapshot(validated_config: dict[str, Any]) -> dict[str, st
             if not isinstance(pattern, str):
                 continue
             if entry.get("protected") and entry.get("enabled", True):
-                snapshot[f"{index}:{entry.get('description', '')}"] = (
-                    _protected_digest(pattern)
-                )
+                snapshot[f"{index}:{entry.get('description', '')}"] = _protected_digest(pattern)
     return snapshot
 
 
@@ -2342,9 +2302,7 @@ def _pair_modified_protected(
     }
 
     paired_old = {old_key for old_key, _ in pairs}
-    missing = [
-        record for key, record in old_records.items() if key not in paired_old
-    ]
+    missing = [record for key, record in old_records.items() if key not in paired_old]
     modified = [old_records[old_key] for old_key, _ in sorted(pairs)]
     return missing, modified
 
@@ -2364,9 +2322,7 @@ def _check_protected_patterns(
     """
     stored_protected = previous_hash_data.get("protected", {})
     if not isinstance(stored_protected, dict):
-        logger.warning(
-            "custom-dangerous-patterns: ignoring malformed protected metadata"
-        )
+        logger.warning("custom-dangerous-patterns: ignoring malformed protected metadata")
         return False
 
     protected_format = previous_hash_data.get("protected_format")
@@ -2407,12 +2363,8 @@ def _check_protected_patterns(
                 current_records[key] = record
 
         matched = {key for key in stored_records if key in current_records}
-        old_rest = {
-            key: record for key, record in stored_records.items() if key not in matched
-        }
-        new_rest = {
-            key: record for key, record in current_records.items() if key not in matched
-        }
+        old_rest = {key: record for key, record in stored_records.items() if key not in matched}
+        new_rest = {key: record for key, record in current_records.items() if key not in matched}
         missing, modified = _pair_modified_protected(old_rest, new_rest)
         _log_protected_results(
             [_protected_label(record) for record in missing],
@@ -2428,9 +2380,7 @@ def _check_protected_patterns(
     modified = []
     for desc, expected_hash in stored_protected.items():
         if not isinstance(desc, str) or not isinstance(expected_hash, str):
-            logger.warning(
-                "custom-dangerous-patterns: ignoring malformed protected record"
-            )
+            logger.warning("custom-dangerous-patterns: ignoring malformed protected record")
             continue
         if desc not in legacy_current:
             missing.append(desc)
@@ -2476,9 +2426,7 @@ def _report_incomplete_integrity(
             config_path,
         )
         if stored_protected:
-            _check_protected_patterns(
-                _empty_config(), previous_hash_data, config_path
-            )
+            _check_protected_patterns(_empty_config(), previous_hash_data, config_path)
         return
 
     if inspection.raw is None:
@@ -2664,8 +2612,7 @@ def load_config(force: bool = False, integrity_check: bool = True) -> dict[str, 
             _check_config_integrity(path, inspection, result, integrity_check)
         except OSError:
             logger.warning(
-                "custom-dangerous-patterns: unable to read config for "
-                "integrity check at %s",
+                "custom-dangerous-patterns: unable to read config for integrity check at %s",
                 path,
             )
 

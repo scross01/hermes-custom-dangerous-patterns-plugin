@@ -67,9 +67,7 @@ def _install_fake_approval(monkeypatch):
 
 def _hook_from_register(ctx):
     """Extract the registered pre_tool_call hook from a MagicMock ctx."""
-    calls = [
-        c for c in ctx.register_hook.call_args_list if c.args and c.args[0] == "pre_tool_call"
-    ]
+    calls = [c for c in ctx.register_hook.call_args_list if c.args and c.args[0] == "pre_tool_call"]
     assert len(calls) == 1, f"expected exactly one pre_tool_call registration, got {calls}"
     return calls[0].args[1]
 
@@ -211,9 +209,7 @@ def test_register_count_logs_are_process_scoped(
     assert "Other running Hermes processes may hold older policy until restarted." in line
 
 
-def test_register_writes_activation_record(
-    monkeypatch, tmp_path, init_register, activation_module
-):
+def test_register_writes_activation_record(monkeypatch, tmp_path, init_register, activation_module):
     """Registration records this process's loaded policy beside the config."""
     config_dir = tmp_path / "policy"
     config_dir.mkdir()
@@ -232,9 +228,7 @@ def test_register_writes_activation_record(
     assert mine[0]["revision"] == expected
 
 
-def test_register_survives_unwritable_activation_dir(
-    monkeypatch, tmp_path, init_register, caplog
-):
+def test_register_survives_unwritable_activation_dir(monkeypatch, tmp_path, init_register, caplog):
     """A record write failure is a warning, never a failed registration."""
     config_dir = tmp_path / "policy"
     config_dir.mkdir()
@@ -254,8 +248,7 @@ def _inspection_diagnostics(init_register, *codes):
     """ConfigDiagnostic tuple for monkeypatched last_inspection_state."""
     diagnostic = init_register.config.ConfigDiagnostic
     return tuple(
-        diagnostic("error", "10-source.yaml", None, None, code, "rejected")
-        for code in codes
+        diagnostic("error", "10-source.yaml", None, None, code, "rejected") for code in codes
     )
 
 
@@ -326,9 +319,7 @@ def test_register_unavailable_policy_logs_critical_not_idle(
     assert activation_module.read_activation_records(config_dir)
 
 
-def test_register_missing_config_stays_idle(
-    monkeypatch, tmp_path, init_register, caplog
-):
+def test_register_missing_config_stays_idle(monkeypatch, tmp_path, init_register, caplog):
     """A fresh install with no config is idle, not a critical policy failure."""
     monkeypatch.setattr(
         init_register.config,
@@ -340,9 +331,7 @@ def test_register_missing_config_stays_idle(
         "last_inspection_state",
         lambda: (False, _inspection_diagnostics(init_register, "source-missing")),
     )
-    monkeypatch.setattr(
-        init_register.config, "resolve_config_path", lambda: tmp_path / "absent"
-    )
+    monkeypatch.setattr(init_register.config, "resolve_config_path", lambda: tmp_path / "absent")
 
     with caplog.at_level(logging.INFO):
         init_register.register(MagicMock())
@@ -382,9 +371,7 @@ def test_register_complete_inspection_keeps_policy_line(
     config_dir.mkdir()
     monkeypatch.setattr(init_register.config, "load_config", lambda: dict(BLOCK_CONFIG))
     monkeypatch.setattr(init_register.config, "resolve_config_path", lambda: config_dir)
-    monkeypatch.setattr(
-        init_register.config, "last_inspection_state", lambda: (True, ())
-    )
+    monkeypatch.setattr(init_register.config, "last_inspection_state", lambda: (True, ()))
     ctx = MagicMock()
 
     with caplog.at_level(logging.INFO):
@@ -627,15 +614,21 @@ def test_rule_key_is_stable_across_description_edits(init_register):
     """
     hook_before = _hook(
         init_register,
-        {"patterns": [{"pattern": r"\bvultr\b", "description": "Old label"}],
-         "allow_patterns": [], "deny_patterns": []},
+        {
+            "patterns": [{"pattern": r"\bvultr\b", "description": "Old label"}],
+            "allow_patterns": [],
+            "deny_patterns": [],
+        },
     )
     key_before = hook_before("terminal", {"command": "vultr instance list"})["rule_key"]
 
     hook_after = _hook(
         init_register,
-        {"patterns": [{"pattern": r"\bvultr\b", "description": "Totally new label"}],
-         "allow_patterns": [], "deny_patterns": []},
+        {
+            "patterns": [{"pattern": r"\bvultr\b", "description": "Totally new label"}],
+            "allow_patterns": [],
+            "deny_patterns": [],
+        },
     )
     key_after = hook_after("terminal", {"command": "vultr instance list"})["rule_key"]
 
@@ -645,15 +638,21 @@ def test_rule_key_is_stable_across_description_edits(init_register):
 def test_rule_key_changes_when_regex_changes(init_register):
     hook_a = _hook(
         init_register,
-        {"patterns": [{"pattern": r"\bvultr\b", "description": "A"}],
-         "allow_patterns": [], "deny_patterns": []},
+        {
+            "patterns": [{"pattern": r"\bvultr\b", "description": "A"}],
+            "allow_patterns": [],
+            "deny_patterns": [],
+        },
     )
     key_a = hook_a("terminal", {"command": "vultr x"})["rule_key"]
 
     hook_b = _hook(
         init_register,
-        {"patterns": [{"pattern": r"\baws\b", "description": "A"}],
-         "allow_patterns": [], "deny_patterns": []},
+        {
+            "patterns": [{"pattern": r"\baws\b", "description": "A"}],
+            "allow_patterns": [],
+            "deny_patterns": [],
+        },
     )
     key_b = hook_b("terminal", {"command": "aws x"})["rule_key"]
 
@@ -702,7 +701,7 @@ def test_rule_key_format(init_register):
     confusing in the user's config."""
     key = init_register._rule_key_for(r"\bvultr\b")
     assert key.startswith("cdp:")
-    digest = key[len("cdp:"):]
+    digest = key[len("cdp:") :]
     assert len(digest) == 12
     assert all(c in "0123456789abcdef" for c in digest)
 
@@ -714,9 +713,7 @@ def test_rule_key_format(init_register):
 
 def test_hook_logs_block_match(init_register, monkeypatch):
     seen: list[tuple] = []
-    monkeypatch.setattr(
-        init_register, "log_match", lambda *a: seen.append(a), raising=False
-    )
+    monkeypatch.setattr(init_register, "log_match", lambda *a: seen.append(a), raising=False)
     hook = _hook(init_register, BLOCK_CONFIG)
     hook("terminal", {"command": "vultr instance list"})
     assert seen
@@ -725,9 +722,7 @@ def test_hook_logs_block_match(init_register, monkeypatch):
 
 def test_hook_logs_deny_match(init_register, monkeypatch):
     seen: list[tuple] = []
-    monkeypatch.setattr(
-        init_register, "log_match", lambda *a: seen.append(a), raising=False
-    )
+    monkeypatch.setattr(init_register, "log_match", lambda *a: seen.append(a), raising=False)
     hook = _hook(init_register, DENY_CONFIG)
     hook("terminal", {"command": "ruby -e 'system(\"ls\")'"})
     assert seen
@@ -825,12 +820,8 @@ def test_dependency_contract_pyproject_matches_plugin_manifest():
     import tomllib
 
     project = tomllib.loads((PLUGIN_DIR / "pyproject.toml").read_text(encoding="utf-8"))
-    manifest = YAML(typ="safe").load(
-        (PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8")
-    )
-    assert sorted(project["project"]["dependencies"]) == sorted(
-        manifest["python_dependencies"]
-    )
+    manifest = YAML(typ="safe").load((PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8"))
+    assert sorted(project["project"]["dependencies"]) == sorted(manifest["python_dependencies"])
 
 
 def test_dependency_contract_fixture_loaders_use_ruamel():

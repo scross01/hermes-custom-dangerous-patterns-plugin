@@ -609,14 +609,14 @@ def test_log_source_contract_two_homes_stay_separate(logs_modules, tmp_path):
 def test_log_source_contract_fractional_timestamp_since(logs_modules):
     """A millisecond suffix is parsed, not silently exempted from --since."""
     (logs_modules.log_dir / "agent.log").write_text(
-        _plugin_log_line("2026-06-20 10:00:00,123", "INFO", "old") + "\n"
-        + _plugin_log_line("2026-06-22 10:00:00,456", "INFO", "new") + "\n",
+        _plugin_log_line("2026-06-20 10:00:00,123", "INFO", "old")
+        + "\n"
+        + _plugin_log_line("2026-06-22 10:00:00,456", "INFO", "new")
+        + "\n",
         encoding="utf-8",
     )
 
-    entries = logs_modules.logs.extract_logs(
-        log_path=logs_modules.log_dir, since="2026-06-21"
-    )
+    entries = logs_modules.logs.extract_logs(log_path=logs_modules.log_dir, since="2026-06-21")
 
     assert [e["message"] for e in entries] == ["new"]
 
@@ -624,30 +624,24 @@ def test_log_source_contract_fractional_timestamp_since(logs_modules):
 def test_log_source_contract_invalid_timestamp_not_treated_as_recent(logs_modules):
     """An unparseable timestamp is dropped by a date filter, never kept as new."""
     (logs_modules.log_dir / "agent.log").write_text(
-        _plugin_log_line("2026-13-40 10:00:00", "INFO", "broken") + "\n"
-        + _plugin_log_line("2026-06-22 10:00:00", "INFO", "ok") + "\n",
+        _plugin_log_line("2026-13-40 10:00:00", "INFO", "broken")
+        + "\n"
+        + _plugin_log_line("2026-06-22 10:00:00", "INFO", "ok")
+        + "\n",
         encoding="utf-8",
     )
 
-    entries = logs_modules.logs.extract_logs(
-        log_path=logs_modules.log_dir, since="2026-06-21"
-    )
+    entries = logs_modules.logs.extract_logs(log_path=logs_modules.log_dir, since="2026-06-21")
 
     assert [e["message"] for e in entries] == ["ok"]
 
 
 def test_log_source_contract_timezone_record_normalized(logs_modules):
     """A timezone-bearing match record parses and compares on the local clock."""
-    _write_match_line(
-        logs_modules.match_log, "2026-06-22T09:00:00.123456+02:00", command="tz-cmd"
-    )
+    _write_match_line(logs_modules.match_log, "2026-06-22T09:00:00.123456+02:00", command="tz-cmd")
 
-    included = logs_modules.logfile.read_match_log_entries(
-        since_dt=datetime(2020, 1, 1)
-    )
-    excluded = logs_modules.logfile.read_match_log_entries(
-        since_dt=datetime(2030, 1, 1)
-    )
+    included = logs_modules.logfile.read_match_log_entries(since_dt=datetime(2020, 1, 1))
+    excluded = logs_modules.logfile.read_match_log_entries(since_dt=datetime(2030, 1, 1))
 
     assert len(included) == 1
     assert included[0]["timestamp"].endswith(",123")
@@ -682,8 +676,10 @@ def test_log_source_contract_limit_negative_raises(logs_modules, reader):
 def test_log_source_contract_limit_one_returns_most_recent(logs_modules):
     """limit=1 keeps exactly the most recent merged entry."""
     (logs_modules.log_dir / "agent.log").write_text(
-        _plugin_log_line("2026-06-22 10:00:00", "INFO", "early") + "\n"
-        + _plugin_log_line("2026-06-22 12:00:00", "INFO", "late") + "\n",
+        _plugin_log_line("2026-06-22 10:00:00", "INFO", "early")
+        + "\n"
+        + _plugin_log_line("2026-06-22 12:00:00", "INFO", "late")
+        + "\n",
         encoding="utf-8",
     )
 
@@ -695,8 +691,10 @@ def test_log_source_contract_limit_one_returns_most_recent(logs_modules):
 def test_log_source_contract_limit_above_cap_reads_all(logs_modules):
     """A limit over the 10000 cap is capped, not rejected."""
     (logs_modules.log_dir / "agent.log").write_text(
-        _plugin_log_line("2026-06-22 10:00:00", "INFO", "a") + "\n"
-        + _plugin_log_line("2026-06-22 10:01:00", "INFO", "b") + "\n",
+        _plugin_log_line("2026-06-22 10:00:00", "INFO", "a")
+        + "\n"
+        + _plugin_log_line("2026-06-22 10:01:00", "INFO", "b")
+        + "\n",
         encoding="utf-8",
     )
 
@@ -720,11 +718,16 @@ def test_log_source_contract_malformed_records_skipped(logs_modules):
     )
     logs_modules.match_log.write_text(
         "not json at all\n"
-        + json.dumps([1, 2, 3]) + "\n"
-        + json.dumps({"timestamp": "2026-06-01T10:00:00", "pattern": "not-a-map"}) + "\n"
-        + json.dumps({"timestamp": "2026-06-01T10:00:00", "type": 5}) + "\n"
-        + json.dumps({"timestamp": "not-a-date", "type": "block"}) + "\n"
-        + good + "\n",
+        + json.dumps([1, 2, 3])
+        + "\n"
+        + json.dumps({"timestamp": "2026-06-01T10:00:00", "pattern": "not-a-map"})
+        + "\n"
+        + json.dumps({"timestamp": "2026-06-01T10:00:00", "type": 5})
+        + "\n"
+        + json.dumps({"timestamp": "not-a-date", "type": "block"})
+        + "\n"
+        + good
+        + "\n",
         encoding="utf-8",
     )
 
@@ -741,8 +744,10 @@ def test_log_source_contract_malformed_records_skipped(logs_modules):
 def test_log_source_contract_mixed_sources_sorted(logs_modules):
     """Standard and match entries merge into one chronological sequence."""
     (logs_modules.log_dir / "agent.log").write_text(
-        _plugin_log_line("2026-06-22 10:00:00", "INFO", "standard-early") + "\n"
-        + _plugin_log_line("2026-06-22 12:00:00", "INFO", "standard-late") + "\n",
+        _plugin_log_line("2026-06-22 10:00:00", "INFO", "standard-early")
+        + "\n"
+        + _plugin_log_line("2026-06-22 12:00:00", "INFO", "standard-late")
+        + "\n",
         encoding="utf-8",
     )
     _write_match_line(logs_modules.match_log, "2026-06-22T11:00:00", command="match-mid")
@@ -820,8 +825,10 @@ def test_log_source_contract_follow_truncation_resets(logs_modules, monkeypatch,
     """An in-place truncation resets the offset instead of stalling."""
     agent = logs_modules.log_dir / "agent.log"
     agent.write_text(
-        _plugin_log_line("2026-06-22 09:00:00", "INFO", "old-long-content") + "\n"
-        + _plugin_log_line("2026-06-22 09:01:00", "INFO", "old-more-content") + "\n",
+        _plugin_log_line("2026-06-22 09:00:00", "INFO", "old-long-content")
+        + "\n"
+        + _plugin_log_line("2026-06-22 09:01:00", "INFO", "old-more-content")
+        + "\n",
         encoding="utf-8",
     )
 

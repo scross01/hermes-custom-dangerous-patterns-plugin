@@ -136,10 +136,7 @@ def extract_logs(
     # 1. Extract from Hermes *.log files (standard Python logging). The match
     # log has its own structured reader below and must not be scanned here.
     log_files = sorted(
-        [
-            f for f in log_path.glob("*.log") if f.is_file()
-            and f.name != _MATCH_LOG_FILENAME
-        ],
+        [f for f in log_path.glob("*.log") if f.is_file() and f.name != _MATCH_LOG_FILENAME],
         key=lambda p: p.stat().st_mtime,
     )
 
@@ -158,9 +155,7 @@ def extract_logs(
 
                     # Date filter. An unknown timestamp cannot be proven to
                     # pass, so it is dropped rather than treated as recent.
-                    if since_dt is not None and (
-                        entry_dt is None or entry_dt < since_dt
-                    ):
+                    if since_dt is not None and (entry_dt is None or entry_dt < since_dt):
                         continue
 
                     entry["source"] = log_file.name
@@ -262,11 +257,7 @@ def _poll_follow_sources(
             states.pop(path, None)
             continue
         state = states.get(path)
-        if (
-            state is None
-            or state["inode"] != stat.st_ino
-            or stat.st_size < state["offset"]
-        ):
+        if state is None or state["inode"] != stat.st_ino or stat.st_size < state["offset"]:
             # New, replaced or truncated: read it from the beginning.
             state = {"offset": 0, "inode": stat.st_ino, "buffer": b""}
             states[path] = state

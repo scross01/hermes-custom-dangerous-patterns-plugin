@@ -197,9 +197,7 @@ def _linux_start_info(pid: int) -> tuple[str | None, str | None]:
                 boot_time = int(line.split()[1])
                 break
         if boot_time is not None:
-            started = datetime.fromtimestamp(
-                boot_time + start_ticks / clock_ticks, tz=UTC
-            )
+            started = datetime.fromtimestamp(boot_time + start_ticks / clock_ticks, tz=UTC)
             started_at = started.strftime(_ISO_FORMAT)
     except (OSError, ValueError, IndexError):
         started_at = None
@@ -350,9 +348,7 @@ def _validated_record(data: Any) -> dict[str, Any] | None:
 
     start_token = data.get("start_token")
     started_at = data.get("started_at")
-    if start_token is not None and (
-        not isinstance(start_token, str) or len(start_token) > 200
-    ):
+    if start_token is not None and (not isinstance(start_token, str) or len(start_token) > 200):
         return None
     if started_at is not None and not isinstance(started_at, str):
         return None
@@ -643,8 +639,7 @@ def write_activation_record(
         revision = identities.get("revision", "")
         if not revision:
             logger.warning(
-                "custom-dangerous-patterns: not recording activation without a "
-                "policy revision"
+                "custom-dangerous-patterns: not recording activation without a policy revision"
             )
             return None
 

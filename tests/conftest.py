@@ -229,9 +229,7 @@ def init_register(monkeypatch, tmp_path):
     if logfile_mod is not None:
         log_dir = tmp_path / "logs"
         monkeypatch.setattr(logfile_mod, "_LOG_DIR", log_dir)
-        monkeypatch.setattr(
-            logfile_mod, "_LOG_FILE", log_dir / "custom-dangerous-patterns.log"
-        )
+        monkeypatch.setattr(logfile_mod, "_LOG_FILE", log_dir / "custom-dangerous-patterns.log")
         assert Path(logfile_mod._LOG_DIR).resolve().is_relative_to(tmp_path.resolve())
 
     # Reset module-level caches so each test starts fresh
