@@ -4652,3 +4652,182 @@ def test_optional_boundary_save_does_not_regenerate_stored_pair(tmp_path):
     assert overlay["patterns"][0]["pattern"] == _OLD_AZ_DOUBLE
     assert overlay["patterns"][0]["glob"] == "az **"
     assert overlay["patterns"][0]["enabled"] is False
+
+
+# ---------------------------------------------------------------------------
+# Plan 063: unreadable directories and normalized compilation
+# ---------------------------------------------------------------------------
+
+
+def _unreadable_directory(path: Path):
+    """Context manager making *path* unreadable, restoring it afterwards."""
+    import contextlib
+    import os
+
+    @contextlib.contextmanager
+    def locked():
+        path.chmod(0)
+        try:
+            if os.access(path, os.R_OK):
+                pytest.skip("permissions are not enforced in this environment")
+            yield
+        finally:
+            path.chmod(0o700)
+
+    return locked()
+
+
+def test_unreadable_directory_inspection_is_incomplete(tmp_path):
+    """A directory that cannot be enumerated is unreadable, not empty policy."""
+    from config import inspect_config
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    directory.mkdir()
+
+    with _unreadable_directory(directory):
+        report = inspect_config(directory)
+
+    assert report.complete is False
+    assert report.raw is None
+    assert report.config == _empty_policy()
+    assert report.revision == ()
+    assert [d.code for d in report.diagnostics] == ["source-unreadable"]
+    assert report.diagnostics[0].source == str(directory)
+
+
+def test_unreadable_directory_keeps_integrity_baseline(monkeypatch, tmp_path):
+    """An unreadable directory must never refresh the baseline with empty input."""
+    from config import last_inspection_state, load_config
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    directory.mkdir()
+    _write_source(
+        directory,
+        "10-source.yaml",
+        "patterns:\n  - pattern: '\\becho\\b'\n    description: Echo\n",
+    )
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(directory))
+    load_config(force=True)
+    assert last_inspection_state() == (True, ())
+
+    hash_path = tmp_path / ".custom-patterns-hash"
+    assert hash_path.is_file()
+    baseline = hash_path.read_bytes()
+
+    with _unreadable_directory(directory):
+        result = load_config(force=True)
+
+    assert result == _empty_policy()
+    assert hash_path.read_bytes() == baseline
+    complete, diagnostics = last_inspection_state()
+    assert complete is False
+    assert [d.code for d in diagnostics] == ["source-unreadable"]
+    # A cache hit must not overwrite the state of the last real read.
+    load_config()
+    assert last_inspection_state()[0] is False
+
+
+def test_unreadable_directory_remove_raises(tmp_path):
+    """remove_entry_from_file must raise, never report 'not found', when blind."""
+    from config import remove_entry_from_file
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    directory.mkdir()
+
+    with _unreadable_directory(directory):
+        with pytest.raises(OSError):
+            remove_entry_from_file({"pattern": r"\becho\b"}, directory)
+
+
+def test_unreadable_directory_display_does_not_raise(monkeypatch, tmp_path):
+    """The path display degrades to 'unreadable' instead of a bogus count."""
+    from config import get_config_path_display
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    directory.mkdir()
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(directory))
+
+    with _unreadable_directory(directory):
+        display = get_config_path_display()
+
+    assert str(directory) in display
+    assert "unreadable" in display
+    assert "files" not in display
+
+
+def test_validation_normalizes_before_compiling(tmp_path):
+    """A padded inline flag is compiled as stored, so it stays valid."""
+    from config import inspect_config
+
+    path = _write_source(
+        tmp_path,
+        "10-source.yaml",
+        "deny_patterns:\n  - pattern: ' (?i)echo'\n    description: Padded\n",
+    )
+
+    report = inspect_config(path)
+
+    assert report.complete is True
+    assert [e["pattern"] for e in report.config["deny_patterns"]] == ["(?i)echo"]
+
+
+def test_validation_keeps_escaped_trailing_space(tmp_path):
+    """A regex ending in an escaped space is not padding: keep it compilable."""
+    from config import inspect_config
+    from patterns import compile_block_patterns
+
+    path = _write_source(
+        tmp_path,
+        "10-source.yaml",
+        'patterns:\n  - pattern: "foo\\\\ "\n    description: Escaped space\n',
+    )
+
+    report = inspect_config(path)
+
+    assert report.complete is True
+    entries = report.config["patterns"]
+    assert [e["pattern"] for e in entries] == ["foo\\ "]
+    compiled = compile_block_patterns(entries)
+    assert [rule.pattern for rule, _description in compiled] == ["foo\\ "]
+
+
+def test_validation_drops_leading_padding_around_escaped_space(tmp_path):
+    """Only leading padding is dropped when the trailing space is escaped."""
+    from config import inspect_config
+
+    path = _write_source(
+        tmp_path,
+        "10-source.yaml",
+        'patterns:\n  - pattern: " foo\\\\ "\n    description: Padded\n',
+    )
+
+    report = inspect_config(path)
+
+    assert report.complete is True
+    assert [e["pattern"] for e in report.config["patterns"]] == ["foo\\ "]
+
+
+def test_directory_dedup_whitespace_variant_keeps_valid_rule(tmp_path):
+    """A whitespace-variant override must not leave an uncompilable survivor."""
+    from config import inspect_config
+    from patterns import compile_deny_patterns
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    _write_source(
+        directory,
+        "00-base.yaml",
+        'deny_patterns:\n  - pattern: "foo\\\\ "\n    description: Base\n',
+    )
+    _write_source(
+        directory,
+        "99-custom.yaml",
+        'deny_patterns:\n  - pattern: " foo\\\\ "\n    description: Override\n',
+    )
+
+    report = inspect_config(directory)
+
+    entries = report.config["deny_patterns"]
+    assert len(entries) == 1
+    # The surviving rule is usable: before normalizing before compilation the
+    # override replaced the valid base with the uncompilable ``foo\``.
+    assert [rule.pattern for rule, _description in compile_deny_patterns(entries)]

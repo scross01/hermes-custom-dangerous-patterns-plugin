@@ -41,6 +41,9 @@ _MIGRATION_MARKER_PREFIX = "# custom-dangerous-patterns: migrated from "
 
 # Module-level cache — loaded once per process, never stale within a run.
 _config_cache: dict[str, Any] | None = None
+# Inspection behind the cached policy: describes the last real disk read, so
+# registration can disclose a partial load without reading the disk again.
+_last_inspection: ConfigInspection | None = None
 # One-shot resolution result: migration is attempted at most once per process.
 _migration_result: Path | None = None
 
@@ -376,7 +379,10 @@ def get_config_path_display() -> str:
     """
     path = _resolve_config_path()
     if path.is_dir():
-        yaml_files = sorted(path.glob("*.yaml"))
+        try:
+            yaml_files = _directory_yaml_files(path)
+        except OSError:
+            return f"{path} (unreadable)"
         return f"{path} ({len(yaml_files)} files)"
     if path.is_file():
         return f"{path} (legacy single-file fallback; migration did not complete)"
@@ -547,6 +553,15 @@ def _sibling_config_file(path: Path) -> Path:
     return path.parent / (path.stem + ".yaml")
 
 
+def _directory_yaml_files(path: Path) -> list[Path]:
+    """Return *path*'s ``*.yaml`` members in filename order.
+
+    Enumeration failures propagate as :class:`OSError`: an unreadable policy
+    directory must be reported as unreadable, never mistaken for an empty one.
+    """
+    return [path / name for name in sorted(os.listdir(path)) if name.endswith(".yaml")]
+
+
 def _config_source_files(
     path: Path,
     exclude_filename: str | None = None,
@@ -562,7 +577,9 @@ def _config_source_files(
     member sorts after it lexically. *exclude_filename* drops that basename
     from the result (used to inspect the user baseline without CLI deltas).
 
-    Missing paths yield no sources; enumeration is never recursive.
+    Missing paths yield no sources; enumeration is never recursive. A
+    directory that cannot be enumerated raises :class:`OSError` instead of
+    looking empty.
     """
     path = Path(path)
     if path.is_file():
@@ -580,7 +597,7 @@ def _config_source_files(
         sources.append(migrated)
 
     reserved = path / _CLI_WRITE_FILENAME
-    for candidate in sorted(path.glob("*.yaml")):
+    for candidate in _directory_yaml_files(path):
         if not candidate.is_file():
             continue
         if candidate in (reserved, migrated) or candidate.name == exclude_filename:
@@ -687,6 +704,19 @@ def inspect_config(path: Path | None = None) -> ConfigInspection:
     return _inspect_config(path)
 
 
+def last_inspection_state() -> tuple[bool, tuple[ConfigDiagnostic, ...]]:
+    """Return ``(complete, diagnostics)`` for the startup policy.
+
+    Describes the last real disk read performed by :func:`load_config`; a
+    cache hit never changes it. Registration uses this to disclose a partial
+    load without reading the disk again. Before any load it reports a
+    complete, diagnostic-free state.
+    """
+    if _last_inspection is None:
+        return True, ()
+    return _last_inspection.complete, tuple(_last_inspection.diagnostics)
+
+
 def _inspect_config(
     path: Path | None = None,
     exclude_filename: str | None = None,
@@ -704,7 +734,25 @@ def _inspect_config(
         # Combined mode: the sibling .yaml file is the baseline and directory
         # files merge on top (later files win through dedup).
         sibling_file = _sibling_config_file(path)
-        sources = _config_source_files(path, exclude_filename)
+        try:
+            sources = _config_source_files(path, exclude_filename)
+        except OSError as exc:
+            logger.error(
+                "custom-dangerous-patterns: configuration directory %s could not be read: %s",
+                path,
+                exc,
+            )
+            _add_diagnostic(
+                diagnostics,
+                "error",
+                path,
+                None,
+                None,
+                "source-unreadable",
+                "configuration directory could not be read "
+                f"({exc.strerror or type(exc).__name__})",
+            )
+            return ConfigInspection(_empty_config(), None, diagnostics, False, ())
         yaml_files = [source for source in sources if source.parent == path]
         if not sources:
             logger.debug(
@@ -890,8 +938,8 @@ def _resolve_pattern_text(
     converted. ``error`` is None, ``"glob"`` (glob present but unconvertible),
     ``"glob-empty"`` (conversion produced nothing) or ``"missing"`` (no usable
     pattern or glob); ``detail`` carries the conversion exception for logging.
-    ``effective`` is unstripped, matching the text validation compiles;
-    identity callers strip it.
+    ``effective`` is unstripped; validation normalizes it before compiling
+    and identity callers strip it.
 
     Shared by :func:`_validate_pattern` and :func:`_entry_identity` so
     precedence and glob conversion cannot drift apart.
@@ -1004,15 +1052,31 @@ def _validate_pattern(
 
     import re
 
-    try:
-        re.compile(pattern, re.IGNORECASE | re.DOTALL)
-    except EXPECTED_REGEX_ERRORS as exc:
+    # Normalize before compiling: validation must prove the exact expression
+    # it stores, and the stripped form is also the dedup identity. An escaped
+    # trailing space is part of the regex, not padding -- stripping ``foo\ ``
+    # yields the invalid ``foo\`` -- so drop only leading padding, and finally
+    # keep the resolved text, when that is what compiles. Either way the stored
+    # value is the compiled one.
+    normalized_pattern = pattern.strip()
+    compile_error: BaseException | None = None
+    for candidate in dict.fromkeys((normalized_pattern, pattern.lstrip(), pattern)):
+        try:
+            re.compile(candidate, re.IGNORECASE | re.DOTALL)
+        except EXPECTED_REGEX_ERRORS as exc:
+            normalized_pattern = candidate
+            compile_error = exc
+            continue
+        normalized_pattern = candidate
+        compile_error = None
+        break
+    if compile_error is not None:
         logger.warning(
             "custom-dangerous-patterns: %s[%d] invalid regex %r: %s — skipping",
             field,
             index,
-            pattern,
-            exc,
+            normalized_pattern,
+            compile_error,
         )
         reject("regex-invalid", "pattern is not a valid regular expression")
         return None
@@ -1022,7 +1086,7 @@ def _validate_pattern(
     if diagnostics is not None:
         _report_optional_field_types(entry, field, index, diagnostics, source)
 
-        stripped_pattern = pattern.strip()
+        stripped_pattern = normalized_pattern
         if stripped_pattern in _MATCH_EVERYTHING_PATTERNS:
             _add_diagnostic(
                 diagnostics,
@@ -1095,7 +1159,7 @@ def _validate_pattern(
         glob_str = None
 
     result = {
-        "pattern": pattern.strip(),
+        "pattern": normalized_pattern,
         "description": description.strip(),
         "examples": examples,
         "enabled": enabled,
@@ -1484,10 +1548,12 @@ def _entry_identity(entry: Any) -> str | None:
 
     Mirrors :func:`_validate_pattern`'s precedence: a non-empty explicit
     ``pattern`` wins over ``glob``; otherwise a non-empty ``glob`` is
-    converted to its regex. The identity is the exact normalized regex text
-    validation stores -- never raw glob text, a description, or a
-    semantically equivalent spelling -- so a glob-only entry and its
-    regenerated regex compare equal.
+    converted to its regex. The identity is the normalized regex text used as
+    the dedup key -- never raw glob text, a description, or a semantically
+    equivalent spelling -- so a glob-only entry and its regenerated regex
+    compare equal. Validation normally stores that same form; a regex whose
+    trailing escaped space is significant is the one case where validation
+    keeps the resolved text instead.
 
     Entries without a usable, compilable identity return None: invalid
     entries must never enter a lookup map, and a malformed (mapping or
@@ -1878,7 +1944,10 @@ def remove_entry_from_file(
         raise OSError(
             f"refusing to remove from {config_path}: not a config directory"
         )
-    files_to_scan = sorted(config_path.glob("*.yaml"))
+    try:
+        files_to_scan = _directory_yaml_files(config_path)
+    except OSError as exc:
+        raise OSError(f"cannot read config directory {config_path}: {exc}") from exc
 
     yaml = YAML()
     yaml.indent(mapping=2, sequence=4, offset=2)
@@ -2546,13 +2615,14 @@ def load_config(force: bool = False, integrity_check: bool = True) -> dict[str, 
     Pass force=True to bypass the cache (useful for testing).
     Pass integrity_check=False to skip hash tracking (v0.2.0).
     """
-    global _config_cache
+    global _config_cache, _last_inspection
 
     if _config_cache is not None and not force:
         return _config_cache
 
     path = _resolve_config_path()
     inspection = inspect_config(path)
+    _last_inspection = inspection
     result = inspection.config
 
     # Integrity is detective, not preventive: an incomplete read still keeps

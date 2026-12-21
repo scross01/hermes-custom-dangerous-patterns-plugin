@@ -1311,6 +1311,25 @@ def _config_content_files(config_path: Path) -> list[Path]:
     return files or [config_path]
 
 
+def _source_revision(inspection: Any) -> str | None:
+    """12-hex digest of the exact source contents captured by *inspection*.
+
+    Distinguishes a comment-only edit (source changes, policy revision does
+    not) from a rule edit (both change). ``None`` when any source was
+    unreadable: a partial read has no stable identity to display.
+    """
+    digest = hashlib.sha256()
+    if not inspection.revision and not inspection.complete:
+        # Nothing was readable: an empty-input digest would look like a real
+        # (empty) policy identity.
+        return None
+    for source, source_digest in inspection.revision:
+        if source_digest is None:
+            return None
+        digest.update(f"{source.name}\0{source_digest}\n".encode())
+    return digest.hexdigest()[:12]
+
+
 def cmd_info(check: bool = False) -> tuple[str | Text, int]:
     """Show plugin configuration dashboard.
 
@@ -1322,16 +1341,23 @@ def cmd_info(check: bool = False) -> tuple[str | Text, int]:
       unknown).
     - 2: unknown -- no live record, or any unverified record (an unverified
       record is never evaluated for staleness: its revision cannot be
-      attributed to a live process incarnation), or no config.
+      attributed to a live process incarnation), no config, or a disk policy
+      that could not be inspected completely.
 
     Human output is identical with or without it.
     """
+    from .activation import (
+        activation_exit_code,
+        classify_activation_records,
+        identities_for_config,
+        short_revision,
+    )
     from .config import (
         _load_hash_data,
         _load_raw_config_text,
         _resolve_hash_path,
         get_config_path_display,
-        load_config,
+        inspect_config,
         resolve_config_path,
     )
     from .display import Output, cross, muted, path_info, warn_mark
@@ -1350,6 +1376,32 @@ def cmd_info(check: bool = False) -> tuple[str | Text, int]:
 
     path_display = get_config_path_display()
     lines.append(path_info("Config", path_display))
+
+    # One inspection supplies every disk-derived line below and the activation
+    # comparison, so no section can describe a different read than another.
+    inspection = inspect_config(config_path)
+    config = inspection.config
+
+    disk: dict[str, Any] | None = None
+    if inspection.complete:
+        disk = identities_for_config(config)
+        lines.append(
+            muted(f"  Disk policy revision: {short_revision(disk['revision'])}")
+        )
+    else:
+        error_count = sum(
+            1 for diagnostic in inspection.diagnostics if diagnostic.severity == "error"
+        )
+        lines.append(
+            warn_mark(
+                f"Disk policy incomplete: {error_count} error(s); run "
+                "`hermes custom-dangerous-patterns validate`."
+            )
+        )
+        lines.append(muted("  Disk policy revision: unavailable"))
+    source_revision = _source_revision(inspection)
+    if source_revision is not None:
+        lines.append(muted(f"  Disk source revision: {source_revision}"))
 
     # Integrity check. Works for single-file AND directory configs: the hash
     # is computed over the same raw text the runtime hashes
@@ -1380,21 +1432,24 @@ def cmd_info(check: bool = False) -> tuple[str | Text, int]:
                                 "runtime load (not current activation)"
                             )
                         )
-            # Last-changed time: newest constituent file for a directory
-            # (content edits), the file itself otherwise. Combined-mode
-            # sibling included so edits there are reflected too.
-            content_files = _config_content_files(config_path)
-            mtime = max(os.path.getmtime(str(p)) for p in content_files)
-            lines.append(
-                muted(
-                    f"  Last changed: {datetime.fromtimestamp(mtime).strftime('%Y-%m-%d %H:%M:%S')}"
-                )
-            )
         except Exception:
             lines.append(muted("  Integrity: unknown"))
 
-    # Load config for counts
-    config = load_config(force=True, integrity_check=False)
+    # Last-changed time is shown exactly once, with or without an integrity
+    # baseline: newest constituent file for a directory (content edits), the
+    # file itself otherwise. Combined-mode sibling included so edits there are
+    # reflected too.
+    try:
+        content_files = _config_content_files(config_path)
+        mtime = max(os.path.getmtime(str(p)) for p in content_files)
+        lines.append(
+            muted(
+                f"  Last changed: {datetime.fromtimestamp(mtime).strftime('%Y-%m-%d %H:%M:%S')}"
+            )
+        )
+    except OSError:
+        lines.append(muted("  Last changed: unavailable"))
+
     lines.append(Output())
     lines.append(Output().add("◆ Pattern Counts", "subheading"))
     count_sections = [
@@ -1408,9 +1463,9 @@ def cmd_info(check: bool = False) -> tuple[str | Text, int]:
         disabled = len(entries) - active
         count_line = Output().add(f"  {label:<18}: ", "bold").add(f"{len(entries):>3}")
         if active and disabled:
-            count_line.add(f" ({active} active, {disabled} disabled)", "dim")
+            count_line.add(f" ({active} enabled, {disabled} disabled)", "dim")
         elif active:
-            count_line.add(f" ({active} active)", "dim")
+            count_line.add(f" ({active} enabled)", "dim")
         elif entries:
             count_line.add(f" ({disabled} disabled)", "dim")
         lines.append(count_line)
@@ -1430,7 +1485,7 @@ def cmd_info(check: bool = False) -> tuple[str | Text, int]:
             Output()
             .add(f"  {len(protected_entries)} registered", "bold")
             .add(", ")
-            .add(f"{active_protected} active", "dim")
+            .add(f"{active_protected} enabled", "dim")
         )
         for entry in protected_entries:
             if entry.get("enabled", True):
@@ -1462,27 +1517,26 @@ def cmd_info(check: bool = False) -> tuple[str | Text, int]:
                 Output()
                 .add(f"  {grp:<18}: ", "bold")
                 .add(f"{stats['total']:>2} patterns ")
-                .add(f"({stats['active']} active{extra})", "dim")
+                .add(f"({stats['active']} enabled{extra})", "dim")
             )
 
-    # Activation freshness. The disk policy is compiled once through the same
-    # path the runtime uses, then compared with every live self-reported
+    # Activation freshness. The disk policy is identified through the same
+    # helper the runtime uses, then compared with every live self-reported
     # record. A record proves what was LOADED, never what is enforced, and a
-    # process that never loaded the plugin has no record at all.
-    from .activation import (
-        activation_exit_code,
-        classify_activation_records,
-        policy_identities,
-    )
-    from .patterns import compile_all, get_block_patterns, get_deny_patterns
-
-    compile_all(config)
-    disk = policy_identities(get_block_patterns(), get_deny_patterns())
-    classified = classify_activation_records(config_path, disk)
-    activation_exit = activation_exit_code(classified)
+    # process that never loaded the plugin has no record at all. An incomplete
+    # disk policy cannot be compared at all: a partial or empty-on-error read
+    # would manufacture stale/missing/extra claims.
 
     lines.append(Output())
     lines.append(Output().add("◆ Activation", "subheading"))
+    if disk is None:
+        lines.append(Output().add("  ? ", "muted").add("Activation: unknown", "warning"))
+        lines.append(muted("    disk policy is incomplete; cannot compare"))
+        return Output().extend_lines(lines).render(), (2 if check else 0)
+
+    classified = classify_activation_records(config_path, disk)
+    activation_exit = activation_exit_code(classified)
+
     if not classified:
         lines.append(Output().add("  ? ", "muted").add("Activation: unknown", "warning"))
         lines.append(
@@ -2113,8 +2167,16 @@ def _protected_add_conflict(
         # The delta goes to 99-custom.yaml, enumerated last: it wins.
         wins = True
     else:
-        sources = _config_source_files(config_path)
         target = config_path / target_file
+        try:
+            sources = _config_source_files(config_path)
+        except OSError:
+            # The real order cannot be established. Refuse conservatively:
+            # assuming the new rule is shadowed could weaken the protected one.
+            description = current.get("description", "")
+            if not entry.get("enabled", True):
+                return f'would disable protected rule "{description}"'
+            return f'would drop protected: true from "{description}"'
         target_exists = target in sources
         if target_exists:
             target_position = sources.index(target)
@@ -2892,17 +2954,21 @@ def _activation_snapshot(
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     """Return ``(disk identities, classified live records)``.
 
-    ``policy`` is the already-loaded config when the caller has one; otherwise
-    the path is inspected directly. ``(None, [])`` means the snapshot itself
-    failed and the caller should say "unknown" rather than claim a state.
+    ``policy`` is the already-loaded config when the caller has one; the path
+    is still inspected for completeness, because an unreadable or invalid
+    policy must never be mistaken for an empty one. ``(None, [])`` means the
+    snapshot itself failed and the caller should say "unknown" rather than
+    claim a state.
     """
     try:
         from .activation import classify_activation_records, identities_for_config
+        from .config import inspect_config
 
+        inspection = inspect_config(config_path)
+        if not inspection.complete:
+            return None, []
         if policy is None:
-            from .config import inspect_config
-
-            policy = inspect_config(config_path).config
+            policy = inspection.config
         disk = identities_for_config(policy)
         return disk, classify_activation_records(config_path, disk)
     except Exception:
