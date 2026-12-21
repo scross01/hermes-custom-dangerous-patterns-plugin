@@ -388,7 +388,9 @@ def test_load_config_missing_defaults(reset_config_cache, mock_hermes_constants)
 
 
 def test_load_config_with_valid_config(
-    reset_config_cache, config_with_content, mock_hermes_constants,
+    reset_config_cache,
+    config_with_content,
+    mock_hermes_constants,
 ):
     """Valid config returns loaded patterns."""
     from config import load_config
@@ -527,13 +529,7 @@ def test_check_protected_patterns_modified(caplog):
             }
         ]
     }
-    previous = {
-        "protected": {
-            "0:Critical Pattern": hashlib.sha256(
-                br"\bOldPattern\b"
-            ).hexdigest()
-        }
-    }
+    previous = {"protected": {"0:Critical Pattern": hashlib.sha256(rb"\bOldPattern\b").hexdigest()}}
 
     with caplog.at_level("CRITICAL"):
         _check_protected_patterns(validated, previous)
@@ -557,11 +553,7 @@ def test_check_protected_patterns_unchanged(caplog):
             }
         ]
     }
-    previous = {
-        "protected": {
-            "0:Vultr CLI": hashlib.sha256(br"\bvultr\b").hexdigest()
-        }
-    }
+    previous = {"protected": {"0:Vultr CLI": hashlib.sha256(rb"\bvultr\b").hexdigest()}}
 
     with caplog.at_level("CRITICAL"):
         _check_protected_patterns(validated, previous)
@@ -619,9 +611,7 @@ def test_check_config_integrity_hash_changed(caplog, tmp_path):
     hash_path.write_text(json.dumps(hash_data), encoding="utf-8")
 
     with caplog.at_level("WARNING"):
-        _check_config_integrity(
-            config_path, _complete_inspection(validated), validated, True
-        )
+        _check_config_integrity(config_path, _complete_inspection(validated), validated, True)
 
     assert any("CONFIG CHANGED" in r.message for r in caplog.records)
 
@@ -634,9 +624,7 @@ def test_check_config_integrity_first_run_no_warning(caplog, tmp_path):
     validated = {"patterns": [], "allow_patterns": [], "deny_patterns": []}
 
     with caplog.at_level("WARNING"):
-        _check_config_integrity(
-            config_path, _complete_inspection(validated), validated, True
-        )
+        _check_config_integrity(config_path, _complete_inspection(validated), validated, True)
 
     assert not any("CONFIG CHANGED" in r.message for r in caplog.records)
 
@@ -649,15 +637,15 @@ def test_check_config_integrity_disabled(caplog, tmp_path):
     validated = {"patterns": [], "allow_patterns": [], "deny_patterns": []}
 
     with caplog.at_level("WARNING"):
-        _check_config_integrity(
-            config_path, _complete_inspection(validated), validated, False
-        )
+        _check_config_integrity(config_path, _complete_inspection(validated), validated, False)
 
     assert not caplog.records
 
 
 def test_load_config_with_integrity_check(
-    reset_config_cache, config_with_content, mock_hermes_constants,
+    reset_config_cache,
+    config_with_content,
+    mock_hermes_constants,
 ):
     """load_config runs integrity checks by default."""
     from config import load_config
@@ -711,7 +699,10 @@ def test_load_raw_config_text_missing(tmp_path):
 
 
 def test_integrity_check_directory_mode(
-    reset_config_cache, mock_hermes_constants, tmp_hermes_home, caplog,
+    reset_config_cache,
+    mock_hermes_constants,
+    tmp_hermes_home,
+    caplog,
 ):
     import json
 
@@ -726,10 +717,12 @@ def test_integrity_check_directory_mode(
 
     hash_path = tmp_hermes_home / ".custom-patterns-hash"
     hash_path.write_text(
-        json.dumps({
-            "config_hash": "aaaa",
-            "pattern_counts": {"patterns": 0, "allow_patterns": 0, "deny_patterns": 0},
-        }),
+        json.dumps(
+            {
+                "config_hash": "aaaa",
+                "pattern_counts": {"patterns": 0, "allow_patterns": 0, "deny_patterns": 0},
+            }
+        ),
         encoding="utf-8",
     )
 
@@ -889,9 +882,7 @@ def test_load_yaml_combined_dir_only_no_sibling(tmp_path):
     d = tmp_path / "custom-dangerous-patterns"
     d.mkdir()
     (d / "10-test.yaml").write_text(
-        "patterns:\n"
-        "  - pattern: '\\\\btest\\\\b'\n"
-        "    description: 'Test pattern'\n",
+        "patterns:\n  - pattern: '\\\\btest\\\\b'\n    description: 'Test pattern'\n",
         encoding="utf-8",
     )
 
@@ -955,9 +946,7 @@ def test_resolve_config_path_combined_mode(tmp_path, monkeypatch):
     import types
 
     # Create sibling file
-    (tmp_path / "custom-dangerous-patterns.yaml").write_text(
-        "patterns: []\n", encoding="utf-8"
-    )
+    (tmp_path / "custom-dangerous-patterns.yaml").write_text("patterns: []\n", encoding="utf-8")
     # Create sibling dir
     (tmp_path / "custom-dangerous-patterns").mkdir()
     (tmp_path / "custom-dangerous-patterns" / "test.yaml").write_text(
@@ -970,6 +959,7 @@ def test_resolve_config_path_combined_mode(tmp_path, monkeypatch):
 
     # Clear cached config path by reimporting
     import config as cfg_mod
+
     monkeypatch.setitem(sys.modules, "config", cfg_mod)
     from config import _resolve_config_path
 
@@ -1121,9 +1111,7 @@ def test_compiler_boundary_glob_config_rejects_entries_and_keeps_neighbor(monkey
     """Repeated conversion failures reject only their entries."""
     import patterns
 
-    monkeypatch.setattr(
-        patterns, "glob_to_regex", _raising(RecursionError("bounded test failure"))
-    )
+    monkeypatch.setattr(patterns, "glob_to_regex", _raising(RecursionError("bounded test failure")))
 
     from config import _validate_config
 
@@ -1168,15 +1156,11 @@ def test_compiler_boundary_glob_config_disabled_entry_is_still_rejected(monkeypa
     """Disabled entries are validated too, so a bad glob still rejects one."""
     import patterns
 
-    monkeypatch.setattr(
-        patterns, "glob_to_regex", _raising(RecursionError("bounded test failure"))
-    )
+    monkeypatch.setattr(patterns, "glob_to_regex", _raising(RecursionError("bounded test failure")))
 
     from config import _validate_pattern
 
-    result = _validate_pattern(
-        {"glob": "{a,b}{a,b}", "enabled": False}, 0, "patterns"
-    )
+    result = _validate_pattern({"glob": "{a,b}{a,b}", "enabled": False}, 0, "patterns")
     assert result is None
 
 
@@ -1184,9 +1168,7 @@ def test_compiler_boundary_glob_config_unexpected_error_propagates(monkeypatch):
     """A programming error is not converted into an invalid-input skip."""
     import patterns
 
-    monkeypatch.setattr(
-        patterns, "glob_to_regex", _raising(ValueError("programming error"))
-    )
+    monkeypatch.setattr(patterns, "glob_to_regex", _raising(ValueError("programming error")))
 
     from config import _validate_pattern
 
@@ -1227,9 +1209,7 @@ def test_compiler_boundary_config_disabled_invalid_entry_is_still_rejected():
     """Disabled entries are validated, and the failure is contained."""
     from config import _validate_pattern
 
-    result = _validate_pattern(
-        {"pattern": _OVERSIZED_REPETITION, "enabled": False}, 0, "patterns"
-    )
+    result = _validate_pattern({"pattern": _OVERSIZED_REPETITION, "enabled": False}, 0, "patterns")
     assert result is None
 
 
@@ -1302,9 +1282,7 @@ def test_safe_inspection_missing_path_is_incomplete(tmp_path):
     assert report.complete is False
     assert report.raw is None
     assert report.config == _empty_policy()
-    assert [(d.code, d.source) for d in report.diagnostics] == [
-        ("source-missing", str(path))
-    ]
+    assert [(d.code, d.source) for d in report.diagnostics] == [("source-missing", str(path))]
 
 
 def test_safe_inspection_non_mapping_document_is_incomplete(tmp_path):
@@ -1353,9 +1331,7 @@ def test_safe_inspection_scalar_section_preserves_other_sections(tmp_path):
     report = inspect_config(path)
 
     assert report.complete is False
-    assert [entry["description"] for entry in report.config["allow_patterns"]] == [
-        "valid neighbor"
-    ]
+    assert [entry["description"] for entry in report.config["allow_patterns"]] == ["valid neighbor"]
     assert report.config["patterns"] == []
     assert [(d.section, d.index, d.code) for d in report.diagnostics] == [
         ("patterns", None, "section-invalid")
@@ -1378,9 +1354,7 @@ def test_safe_inspection_scalar_entries_are_skipped(tmp_path):
     report = inspect_config(path)
 
     assert report.complete is False
-    assert [entry["description"] for entry in report.config["patterns"]] == [
-        "valid neighbor"
-    ]
+    assert [entry["description"] for entry in report.config["patterns"]] == ["valid neighbor"]
     assert [(d.section, d.index, d.code) for d in report.diagnostics] == [
         ("patterns", 0, "entry-invalid")
     ]
@@ -1404,9 +1378,7 @@ def test_safe_inspection_mapping_identity_is_rejected(tmp_path):
     report = inspect_config(path)
 
     assert report.complete is False
-    assert [entry["description"] for entry in report.config["patterns"]] == [
-        "valid neighbor"
-    ]
+    assert [entry["description"] for entry in report.config["patterns"]] == ["valid neighbor"]
     assert [(d.section, d.index, d.code) for d in report.diagnostics] == [
         ("patterns", 0, "pattern-missing")
     ]
@@ -1543,9 +1515,7 @@ def test_safe_inspection_glob_conversion_failure_is_attributed(tmp_path, monkeyp
     report = inspect_config(path)
 
     assert report.complete is False
-    assert [entry["description"] for entry in report.config["patterns"]] == [
-        "valid neighbor"
-    ]
+    assert [entry["description"] for entry in report.config["patterns"]] == ["valid neighbor"]
     assert [(d.source, d.section, d.index, d.code) for d in report.diagnostics] == [
         (str(path), "patterns", 0, "glob-invalid")
     ]
@@ -1731,9 +1701,7 @@ def test_validate_report_missing_optional_fields_are_valid(tmp_path):
     path = _write_source(
         tmp_path,
         "minimal.yaml",
-        "patterns:\n"
-        "  - pattern: '\\becho\\b'\n"
-        "    future_metadata: anything\n",
+        "patterns:\n  - pattern: '\\becho\\b'\n    future_metadata: anything\n",
     )
 
     report = inspect_config(path)
@@ -1769,7 +1737,6 @@ def test_validate_report_warnings_do_not_make_inspection_incomplete(tmp_path):
         "matches everything",
         "mismatch",
     ]
-
 
 
 # ---------------------------------------------------------------------------
@@ -1888,17 +1855,13 @@ def test_identity_roundtrip_earlier_duplicate_diagnostic_survives(tmp_path):
     _write_source(
         directory,
         "10-good.yaml",
-        "patterns:\n"
-        "  - pattern: '\\becho\\b'\n"
-        "    description: 'second'\n",
+        "patterns:\n  - pattern: '\\becho\\b'\n    description: 'second'\n",
     )
 
     report = inspect_config(directory)
 
     assert [e["description"] for e in report.config["patterns"]] == ["second"]
-    assert [(d.severity, d.code) for d in report.diagnostics] == [
-        ("error", "field-invalid")
-    ]
+    assert [(d.severity, d.code) for d in report.diagnostics] == [("error", "field-invalid")]
 
 
 @pytest.mark.parametrize(
@@ -1943,9 +1906,7 @@ def test_identity_roundtrip_save_normalizes_glob_only_cli_entry(tmp_path, sectio
     directory.mkdir()
     cli_file = directory / "99-custom.yaml"
     cli_file.write_text(
-        f"{section}:\n"
-        "  - glob: 'echo *'\n"
-        "    description: 'legacy glob'\n",
+        f"{section}:\n  - glob: 'echo *'\n    description: 'legacy glob'\n",
         encoding="utf-8",
     )
     entry = _validated_entry({"glob": "echo *", "description": "legacy glob"}, section)
@@ -1982,13 +1943,9 @@ def test_identity_roundtrip_sections_stay_independent(tmp_path):
         encoding="utf-8",
     )
     config = _empty_policy()
-    config["patterns"] = [
-        _validated_entry({"pattern": r"\becho\b", "description": "block echo"})
-    ]
+    config["patterns"] = [_validated_entry({"pattern": r"\becho\b", "description": "block echo"})]
     config["deny_patterns"] = [
-        _validated_entry(
-            {"pattern": r"\becho\b", "description": "deny echo"}, "deny_patterns"
-        )
+        _validated_entry({"pattern": r"\becho\b", "description": "deny echo"}, "deny_patterns")
     ]
 
     save_config(config, directory)
@@ -2013,15 +1970,11 @@ def test_identity_roundtrip_description_change_replaces_same_key(tmp_path):
     directory.mkdir()
     cli_file = directory / "99-custom.yaml"
     cli_file.write_text(
-        "patterns:\n"
-        "  - pattern: '\\becho\\b'\n"
-        "    description: 'old label'\n",
+        "patterns:\n  - pattern: '\\becho\\b'\n    description: 'old label'\n",
         encoding="utf-8",
     )
     config = _empty_policy()
-    config["patterns"] = [
-        _validated_entry({"pattern": r"\becho\b", "description": "new label"})
-    ]
+    config["patterns"] = [_validated_entry({"pattern": r"\becho\b", "description": "new label"})]
 
     save_config(config, directory)
     saved = _load_single_yaml(cli_file)
@@ -2084,7 +2037,8 @@ _POST_054_GLOB_REGEXES = {
 
 @pytest.mark.parametrize("glob_str", sorted(_PRE_054_GLOB_REGEXES))
 def test_identity_roundtrip_pre_054_stored_pair_keeps_its_identity(
-    tmp_path, glob_str,
+    tmp_path,
+    glob_str,
 ):
     """A stored pre-054 pattern+glob pair is reviewed, not migrated.
 
@@ -2275,9 +2229,7 @@ def test_precedence_roundtrip_scalar_metadata_order(tmp_path):
     from config import inspect_config
 
     directory = tmp_path / "custom-dangerous-patterns"
-    (tmp_path / "custom-dangerous-patterns.yaml").write_text(
-        "version: 1\n", encoding="utf-8"
-    )
+    (tmp_path / "custom-dangerous-patterns.yaml").write_text("version: 1\n", encoding="utf-8")
     _write_source(directory, "00-source.yaml", "version: 2\n")
     _write_source(directory, "zz-source.yaml", "version: 3\n")
     _write_source(directory, "99-custom.yaml", "version: 4\n")
@@ -2354,9 +2306,7 @@ def test_precedence_roundtrip_unrelated_source_edit_after_save(tmp_path):
 
     # Remove Vultr through the CLI model: one disabled tombstone.
     removed = _empty_policy()
-    removed["patterns"] = [
-        _validated_entry({"pattern": r"\becho\b", "description": "echo"})
-    ]
+    removed["patterns"] = [_validated_entry({"pattern": r"\becho\b", "description": "echo"})]
     save_config(removed, directory)
     assert [e.get("enabled") for e in _load_single_yaml(_cli_file(directory))["patterns"]] == [
         False
@@ -2405,9 +2355,7 @@ def test_precedence_roundtrip_raw_hash_source_order(tmp_path):
     from config import _load_raw_config_text
 
     directory = tmp_path / "custom-dangerous-patterns"
-    (tmp_path / "custom-dangerous-patterns.yaml").write_text(
-        "# marker-sibling\n", encoding="utf-8"
-    )
+    (tmp_path / "custom-dangerous-patterns.yaml").write_text("# marker-sibling\n", encoding="utf-8")
     _write_source(directory, "00-source.yaml", "# marker-00\n")
     _write_source(directory, "zz-source.yaml", "# marker-zz\n")
     _write_source(directory, "99-custom.yaml", "# marker-cli\n")
@@ -2415,8 +2363,7 @@ def test_precedence_roundtrip_raw_hash_source_order(tmp_path):
     text = _load_raw_config_text(directory)
 
     positions = [
-        text.index(marker)
-        for marker in ("marker-sibling", "marker-00", "marker-zz", "marker-cli")
+        text.index(marker) for marker in ("marker-sibling", "marker-00", "marker-zz", "marker-cli")
     ]
     assert positions == sorted(positions)
 
@@ -2430,12 +2377,8 @@ def test_precedence_roundtrip_load_yaml_excluding_source_order(tmp_path):
         "patterns:\n" + _source_entry(r"\bsibling\b", "sibling"),
         encoding="utf-8",
     )
-    _write_source(
-        directory, "00-source.yaml", "patterns:\n" + _source_entry(r"\buser\b", "user")
-    )
-    _write_source(
-        directory, "99-custom.yaml", "patterns:\n" + _source_entry(r"\bcli\b", "cli")
-    )
+    _write_source(directory, "00-source.yaml", "patterns:\n" + _source_entry(r"\buser\b", "user"))
+    _write_source(directory, "99-custom.yaml", "patterns:\n" + _source_entry(r"\bcli\b", "cli"))
 
     merged = _load_yaml_excluding(directory, "99-custom.yaml")
 
@@ -2448,9 +2391,7 @@ def test_precedence_roundtrip_sections_keep_source_order(tmp_path, section):
     from config import inspect_config
 
     directory = tmp_path / "custom-dangerous-patterns"
-    _write_source(
-        directory, "zz-user.yaml", f"{section}:\n" + _source_entry(r"\becho\b", "user")
-    )
+    _write_source(directory, "zz-user.yaml", f"{section}:\n" + _source_entry(r"\becho\b", "user"))
     _write_source(
         directory,
         "99-custom.yaml",
@@ -2483,11 +2424,7 @@ def _seed_hash(
                     "allow_patterns": 0,
                     "deny_patterns": 0,
                 },
-                "protected": (
-                    {"0:Protected rule": "deadbeef"}
-                    if protected is None
-                    else protected
-                ),
+                "protected": ({"0:Protected rule": "deadbeef"} if protected is None else protected),
             }
         ),
         encoding="utf-8",
@@ -2606,9 +2543,7 @@ def test_integrity_boundary_direct_protected_metadata_never_raises(caplog, previ
         _check_protected_patterns(validated, previous)
 
 
-def test_integrity_boundary_first_run_absence_is_quiet(
-    monkeypatch, tmp_path, caplog
-):
+def test_integrity_boundary_first_run_absence_is_quiet(monkeypatch, tmp_path, caplog):
     """No policy and no metadata stays quiet and writes nothing."""
     config_path = tmp_path / "custom-dangerous-patterns"
     config_path.mkdir()
@@ -2618,15 +2553,12 @@ def test_integrity_boundary_first_run_absence_is_quiet(
 
     assert result == _empty_policy()
     assert not any(
-        "CONFIG" in record.message or "PROTECTED" in record.message
-        for record in caplog.records
+        "CONFIG" in record.message or "PROTECTED" in record.message for record in caplog.records
     )
     assert not (tmp_path / ".custom-patterns-hash").exists()
 
 
-def test_integrity_boundary_confirmed_disappearance_reports_missing(
-    monkeypatch, tmp_path, caplog
-):
+def test_integrity_boundary_confirmed_disappearance_reports_missing(monkeypatch, tmp_path, caplog):
     """A deleted entire source is confirmed absence, not unverifiable state."""
     config_path = tmp_path / "custom-dangerous-patterns"
     source = _write_source(
@@ -2700,9 +2632,7 @@ def test_integrity_boundary_complete_empty_policy_updates_baseline(
     assert _load_hash_data(tmp_path / ".custom-patterns-hash")["protected"] == {}
 
 
-def test_integrity_boundary_unparseable_file_keeps_baseline(
-    monkeypatch, tmp_path, caplog
-):
+def test_integrity_boundary_unparseable_file_keeps_baseline(monkeypatch, tmp_path, caplog):
     """Invalid policy is unverifiable, never proof of deletion."""
     config_path = tmp_path / "custom-dangerous-patterns.yaml"
     config_path.write_text("patterns: []\n", encoding="utf-8")
@@ -2721,9 +2651,7 @@ def test_integrity_boundary_unparseable_file_keeps_baseline(
     assert hash_path.read_bytes() == baseline
 
 
-def test_integrity_boundary_unreadable_member_with_valid_survivors(
-    monkeypatch, tmp_path, caplog
-):
+def test_integrity_boundary_unreadable_member_with_valid_survivors(monkeypatch, tmp_path, caplog):
     """A rejected member does not hide valid survivors or reset the baseline."""
     config_path = tmp_path / "custom-dangerous-patterns"
     _write_source(
@@ -2745,9 +2673,7 @@ def test_integrity_boundary_unreadable_member_with_valid_survivors(
     assert hash_path.read_bytes() == baseline
 
 
-def test_integrity_boundary_recovery_after_failed_read(
-    monkeypatch, tmp_path, caplog
-):
+def test_integrity_boundary_recovery_after_failed_read(monkeypatch, tmp_path, caplog):
     """A later complete read restores normal baseline updates."""
     from config import _load_hash_data, _parse_protected_record
 
@@ -2770,14 +2696,12 @@ def test_integrity_boundary_recovery_after_failed_read(
     assert not any("UNVERIFIABLE" in r.message for r in caplog.records)
     metadata = _load_hash_data(hash_path)
     assert metadata["protected_format"] == 2
-    assert [
-        _parse_protected_record(key)[:2] for key in metadata["protected"]
-    ] == [("patterns", "Protected rule")]
+    assert [_parse_protected_record(key)[:2] for key in metadata["protected"]] == [
+        ("patterns", "Protected rule")
+    ]
 
 
-def test_integrity_boundary_repeated_failed_reads_keep_warning(
-    monkeypatch, tmp_path, caplog
-):
+def test_integrity_boundary_repeated_failed_reads_keep_warning(monkeypatch, tmp_path, caplog):
     """Every failed load warns again and never rewrites the baseline."""
     config_path = tmp_path / "custom-dangerous-patterns.yaml"
     config_path.write_text("{{{{ not yaml", encoding="utf-8")
@@ -2792,9 +2716,7 @@ def test_integrity_boundary_repeated_failed_reads_keep_warning(
         assert hash_path.read_bytes() == baseline
 
 
-def test_integrity_boundary_disabled_skips_all_hash_io(
-    monkeypatch, tmp_path
-):
+def test_integrity_boundary_disabled_skips_all_hash_io(monkeypatch, tmp_path):
     """integrity_check=False performs no metadata reads or writes."""
     import config as config_module
 
@@ -2802,12 +2724,8 @@ def test_integrity_boundary_disabled_skips_all_hash_io(
     config_path.write_text("patterns: []\n", encoding="utf-8")
     calls: list[str] = []
     monkeypatch.setattr(config_module, "_load_hash_data", lambda path: calls.append("load"))
-    monkeypatch.setattr(
-        config_module, "_save_hash_data", lambda path, data: calls.append("save")
-    )
-    monkeypatch.setattr(
-        config_module, "_compute_config_hash", lambda text: calls.append("hash")
-    )
+    monkeypatch.setattr(config_module, "_save_hash_data", lambda path, data: calls.append("save"))
+    monkeypatch.setattr(config_module, "_compute_config_hash", lambda text: calls.append("hash"))
 
     config_module.load_config(force=True, integrity_check=False)
 
@@ -2883,9 +2801,7 @@ def _seed_v2(monkeypatch, tmp_path: Path, config_path: Path, **sections) -> None
     assert _metadata(tmp_path)["protected_format"] == 2
 
 
-def test_protected_identity_reorder_and_insertion_stable(
-    monkeypatch, tmp_path, caplog
-):
+def test_protected_identity_reorder_and_insertion_stable(monkeypatch, tmp_path, caplog):
     """After a v2 seed, reordering and unrelated insertion cause no alarms."""
     config_path = tmp_path / "custom-dangerous-patterns.yaml"
     _seed_v2(
@@ -2942,9 +2858,7 @@ def test_protected_identity_cross_section_equal_description_independent(
     assert "patterns:same" not in alarms[0].replace("deny_patterns:same", "")
 
 
-def test_protected_identity_duplicate_descriptions_stay_distinct(
-    monkeypatch, tmp_path, caplog
-):
+def test_protected_identity_duplicate_descriptions_stay_distinct(monkeypatch, tmp_path, caplog):
     """Two rules with one description but different regexes are two records."""
     config_path = tmp_path / "custom-dangerous-patterns"
     _seed_v2(
@@ -2958,9 +2872,7 @@ def test_protected_identity_duplicate_descriptions_stay_distinct(
     )
     assert len(_metadata(tmp_path)["protected"]) == 2
 
-    _write_policy(
-        config_path, patterns=[_protected_entry(r"\balpha\b", "dup")]
-    )
+    _write_policy(config_path, patterns=[_protected_entry(r"\balpha\b", "dup")])
     caplog.clear()
     with caplog.at_level("WARNING"):
         _load_with_override(monkeypatch, config_path)
@@ -2971,9 +2883,7 @@ def test_protected_identity_duplicate_descriptions_stay_distinct(
     assert "PROTECTED PATTERN MODIFIED" not in alarms[0]
 
 
-def test_protected_identity_unchanged_glob_key_stable(
-    monkeypatch, tmp_path, caplog
-):
+def test_protected_identity_unchanged_glob_key_stable(monkeypatch, tmp_path, caplog):
     """An unchanged glob-derived identity survives a reload without alarms."""
     config_path = tmp_path / "custom-dangerous-patterns.yaml"
     _seed_v2(
@@ -2990,9 +2900,7 @@ def test_protected_identity_unchanged_glob_key_stable(
     assert _protected_alarms(caplog) == []
 
 
-def test_protected_identity_regenerated_glob_reports_modified(
-    monkeypatch, tmp_path, caplog
-):
+def test_protected_identity_regenerated_glob_reports_modified(monkeypatch, tmp_path, caplog):
     """A changed generated regex is a MODIFIED protected rule, not a pass."""
     import hashlib
 
@@ -3001,7 +2909,7 @@ def test_protected_identity_regenerated_glob_reports_modified(
         config_path,
         patterns=[{"glob": "az *", "description": "az", "protected": True}],
     )
-    old_digest = hashlib.sha256(br"\bold-az-regex\b").hexdigest()
+    old_digest = hashlib.sha256(rb"\bold-az-regex\b").hexdigest()
     key = json.dumps(
         ["patterns", "az", old_digest],
         ensure_ascii=True,
@@ -3026,9 +2934,7 @@ def test_protected_identity_regenerated_glob_reports_modified(
     assert "PROTECTED PATTERN MODIFIED" in alarms[0]
 
 
-def test_protected_identity_explicit_pattern_ignores_glob_changes(
-    monkeypatch, tmp_path, caplog
-):
+def test_protected_identity_explicit_pattern_ignores_glob_changes(monkeypatch, tmp_path, caplog):
     """A historical explicit pattern stays authoritative beside a glob."""
     config_path = tmp_path / "custom-dangerous-patterns.yaml"
     historical = r"\baz(?!/)(?:\s+\S+)?"
@@ -3064,9 +2970,7 @@ def test_protected_identity_explicit_pattern_ignores_glob_changes(
     assert _protected_alarms(caplog) == []
 
 
-def test_protected_identity_colon_quote_unicode_labels(
-    monkeypatch, tmp_path, caplog
-):
+def test_protected_identity_colon_quote_unicode_labels(monkeypatch, tmp_path, caplog):
     """Descriptions with separators, quotes and unicode round-trip exactly."""
     from config import _parse_protected_record
 
@@ -3077,8 +2981,7 @@ def test_protected_identity_colon_quote_unicode_labels(
         tmp_path,
         config_path,
         patterns=[
-            _protected_entry(f"\\bword{index}\\b", label)
-            for index, label in enumerate(labels)
+            _protected_entry(f"\\bword{index}\\b", label) for index, label in enumerate(labels)
         ],
     )
 
@@ -3093,9 +2996,7 @@ def test_protected_identity_colon_quote_unicode_labels(
     assert _protected_alarms(caplog) == []
 
 
-def test_protected_identity_regex_only_edit_is_modified(
-    monkeypatch, tmp_path, caplog
-):
+def test_protected_identity_regex_only_edit_is_modified(monkeypatch, tmp_path, caplog):
     """A unique same-description rule with a changed regex is MODIFIED."""
     config_path = tmp_path / "custom-dangerous-patterns"
     _seed_v2(
@@ -3105,9 +3006,7 @@ def test_protected_identity_regex_only_edit_is_modified(
         patterns=[_protected_entry(r"\balpha\b", "alpha rule")],
     )
 
-    _write_policy(
-        config_path, patterns=[_protected_entry(r"\balpha2\b", "alpha rule")]
-    )
+    _write_policy(config_path, patterns=[_protected_entry(r"\balpha2\b", "alpha rule")])
     caplog.clear()
     with caplog.at_level("WARNING"):
         _load_with_override(monkeypatch, config_path)
@@ -3118,9 +3017,7 @@ def test_protected_identity_regex_only_edit_is_modified(
     assert "alpha rule" in alarms[0]
 
 
-def test_protected_identity_description_only_edit_is_modified(
-    monkeypatch, tmp_path, caplog
-):
+def test_protected_identity_description_only_edit_is_modified(monkeypatch, tmp_path, caplog):
     """A unique same-regex rule with a changed description is MODIFIED."""
     config_path = tmp_path / "custom-dangerous-patterns"
     _seed_v2(
@@ -3130,9 +3027,7 @@ def test_protected_identity_description_only_edit_is_modified(
         patterns=[_protected_entry(r"\balpha\b", "old label")],
     )
 
-    _write_policy(
-        config_path, patterns=[_protected_entry(r"\balpha\b", "new label")]
-    )
+    _write_policy(config_path, patterns=[_protected_entry(r"\balpha\b", "new label")])
     caplog.clear()
     with caplog.at_level("WARNING"):
         _load_with_override(monkeypatch, config_path)
@@ -3175,9 +3070,7 @@ def test_protected_identity_disable_unprotect_remove_is_missing(
     assert "PROTECTED PATTERN MODIFIED" not in alarms[0]
 
 
-def test_protected_identity_ambiguous_change_is_missing(
-    monkeypatch, tmp_path, caplog
-):
+def test_protected_identity_ambiguous_change_is_missing(monkeypatch, tmp_path, caplog):
     """Two old rules and one new rule can never be guessed into a pair."""
     config_path = tmp_path / "custom-dangerous-patterns"
     _seed_v2(
@@ -3201,20 +3094,16 @@ def test_protected_identity_ambiguous_change_is_missing(
     assert "PROTECTED PATTERN MODIFIED" not in alarms[0]
 
 
-def test_protected_identity_legacy_unchanged_migrates(
-    monkeypatch, tmp_path, caplog
-):
+def test_protected_identity_legacy_unchanged_migrates(monkeypatch, tmp_path, caplog):
     """Legacy metadata is evaluated once, then migrated to v2."""
     import hashlib
 
     config_path = tmp_path / "custom-dangerous-patterns.yaml"
-    _write_policy(
-        config_path, patterns=[_protected_entry(r"\balpha\b", "alpha")]
-    )
+    _write_policy(config_path, patterns=[_protected_entry(r"\balpha\b", "alpha")])
     _seed_hash(
         config_path,
         protected={
-            "0:alpha": hashlib.sha256(br"\balpha\b").hexdigest(),
+            "0:alpha": hashlib.sha256(rb"\balpha\b").hexdigest(),
         },
     )
 
@@ -3227,19 +3116,15 @@ def test_protected_identity_legacy_unchanged_migrates(
     assert _metadata(tmp_path)["protected_format"] == 2
 
 
-def test_protected_identity_legacy_changed_reports_modified(
-    monkeypatch, tmp_path, caplog
-):
+def test_protected_identity_legacy_changed_reports_modified(monkeypatch, tmp_path, caplog):
     """Legacy signal is kept: a changed regex still reports MODIFIED."""
     import hashlib
 
     config_path = tmp_path / "custom-dangerous-patterns.yaml"
-    _write_policy(
-        config_path, patterns=[_protected_entry(r"\balpha\b", "alpha")]
-    )
+    _write_policy(config_path, patterns=[_protected_entry(r"\balpha\b", "alpha")])
     _seed_hash(
         config_path,
-        protected={"0:alpha": hashlib.sha256(br"\bOLD\b").hexdigest()},
+        protected={"0:alpha": hashlib.sha256(rb"\bOLD\b").hexdigest()},
     )
 
     with caplog.at_level("WARNING"):
@@ -3252,9 +3137,7 @@ def test_protected_identity_legacy_changed_reports_modified(
     assert any("migrating legacy protected metadata" in m for m in messages)
 
 
-def test_protected_identity_incomplete_migration_keeps_legacy_bytes(
-    monkeypatch, tmp_path, caplog
-):
+def test_protected_identity_incomplete_migration_keeps_legacy_bytes(monkeypatch, tmp_path, caplog):
     """An incomplete read never rewrites legacy metadata."""
     config_path = tmp_path / "custom-dangerous-patterns.yaml"
     config_path.write_text("{{{{ not yaml", encoding="utf-8")
@@ -3268,9 +3151,7 @@ def test_protected_identity_incomplete_migration_keeps_legacy_bytes(
     assert hash_path.read_bytes() == baseline
 
 
-def test_protected_identity_future_format_keeps_metadata(
-    monkeypatch, tmp_path, caplog
-):
+def test_protected_identity_future_format_keeps_metadata(monkeypatch, tmp_path, caplog):
     """An unknown future format is reported, never overwritten."""
     config_path = tmp_path / "custom-dangerous-patterns.yaml"
     _write_policy(config_path, patterns=[_protected_entry(r"\balpha\b", "alpha")])
@@ -3290,10 +3171,7 @@ def test_protected_identity_future_format_keeps_metadata(
     with caplog.at_level("WARNING"):
         _load_with_override(monkeypatch, config_path)
 
-    assert any(
-        "UNVERIFIABLE" in r.message and "format 3" in r.message
-        for r in caplog.records
-    )
+    assert any("UNVERIFIABLE" in r.message and "format 3" in r.message for r in caplog.records)
     assert hash_path.read_bytes() == baseline
 
 
@@ -3647,19 +3525,14 @@ def test_atomic_persistence_remove_refuses_unselected_protected(tmp_path):
     assert target.read_bytes() == before
 
 
-def test_atomic_persistence_directory_save_preserves_sources_and_metadata(
-    tmp_path, caplog
-):
+def test_atomic_persistence_directory_save_preserves_sources_and_metadata(tmp_path, caplog):
     from config import inspect_config, save_config
 
     directory = tmp_path / "custom-dangerous-patterns"
     directory.mkdir()
     source = directory / "10-source.yaml"
     source.write_text(
-        "# source comment\n"
-        "patterns:\n"
-        "  - pattern: '\\bvultr\\b'\n"
-        "    description: Vultr\n",
+        "# source comment\npatterns:\n  - pattern: '\\bvultr\\b'\n    description: Vultr\n",
         encoding="utf-8",
     )
     source_before = source.read_bytes()
@@ -3696,9 +3569,7 @@ def test_atomic_persistence_directory_save_preserves_sources_and_metadata(
     by_description = {e["description"]: e for e in reloaded.config["patterns"]}
     assert by_description["AWS"]["enabled"] is True
     assert by_description["Vultr"]["enabled"] is False
-    assert any(
-        "saved 2 changed entries" in record.getMessage() for record in caplog.records
-    )
+    assert any("saved 2 changed entries" in record.getMessage() for record in caplog.records)
 
 
 def test_atomic_persistence_directory_save_without_delta_keeps_bytes(tmp_path):
@@ -3737,9 +3608,7 @@ def test_atomic_persistence_directory_save_refuses_malformed_cli(tmp_path):
     assert cli_file.read_bytes() == before
 
 
-def test_protected_identity_repeated_load_is_byte_stable(
-    monkeypatch, tmp_path, caplog
-):
+def test_protected_identity_repeated_load_is_byte_stable(monkeypatch, tmp_path, caplog):
     """A second complete load rewrites the same baseline bytes."""
     config_path = tmp_path / "custom-dangerous-patterns.yaml"
     _seed_v2(
@@ -3841,10 +3710,7 @@ def test_legacy_migration_combined_policy_unchanged(
     )
     user_file = directory / "10-user.yaml"
     user_file.write_text(
-        "patterns:\n"
-        "  - pattern: '\\balpha\\b'\n"
-        "    description: user alpha\n"
-        "    enabled: false\n",
+        "patterns:\n  - pattern: '\\balpha\\b'\n    description: user alpha\n    enabled: false\n",
         encoding="utf-8",
     )
     user_before = user_file.read_bytes()
@@ -3886,9 +3752,7 @@ def test_legacy_migration_completes_after_simulated_crash(
     monkeypatch, mock_hermes_constants, tmp_hermes_home
 ):
     config = _reset_migration(monkeypatch)
-    source_text = (
-        "patterns:\n  - pattern: '\\balpha\\b'\n    description: alpha\n"
-    )
+    source_text = "patterns:\n  - pattern: '\\balpha\\b'\n    description: alpha\n"
     legacy = _legacy_policy(tmp_hermes_home, source_text)
     directory = config.resolve_config_path()
     target = directory / "00-legacy.yaml"
@@ -4024,9 +3888,7 @@ def test_legacy_migration_duplicate_collapse_warns(
     with caplog.at_level("WARNING"):
         result = config.resolve_config_path()
 
-    assert any(
-        "collapses 1 duplicate" in record.message for record in caplog.records
-    )
+    assert any("collapses 1 duplicate" in record.message for record in caplog.records)
     effective = config.inspect_config(result).config
     assert len(effective["patterns"]) == 1
 
@@ -4049,9 +3911,7 @@ def test_legacy_migration_env_override_is_normalized(monkeypatch, tmp_path):
     assert not legacy.exists()
 
 
-def test_legacy_migration_existing_yaml_named_directory_wins(
-    monkeypatch, tmp_path
-):
+def test_legacy_migration_existing_yaml_named_directory_wins(monkeypatch, tmp_path):
     config = _reset_migration(monkeypatch)
     weird = tmp_path / "cfg.yaml"
     weird.mkdir()
@@ -4060,9 +3920,7 @@ def test_legacy_migration_existing_yaml_named_directory_wins(
     assert config.resolve_config_path() == weird
 
 
-def test_legacy_migration_extensionless_file_is_read_only_fallback(
-    monkeypatch, tmp_path
-):
+def test_legacy_migration_extensionless_file_is_read_only_fallback(monkeypatch, tmp_path):
     config = _reset_migration(monkeypatch)
     legacy = tmp_path / "cfg"
     legacy.write_text(
@@ -4084,9 +3942,7 @@ def test_legacy_migration_preserves_cli_metadata(
     directory = tmp_hermes_home / "custom-dangerous-patterns"
     directory.mkdir()
     cli_file = directory / "99-custom.yaml"
-    cli_file.write_text(
-        "operator_version: 7\npatterns: []\n", encoding="utf-8"
-    )
+    cli_file.write_text("operator_version: 7\npatterns: []\n", encoding="utf-8")
     before = cli_file.read_bytes()
     _legacy_policy(
         tmp_hermes_home,
@@ -4116,11 +3972,7 @@ def test_legacy_migration_yaml_directive_stays_valid(
     monkeypatch, mock_hermes_constants, tmp_hermes_home
 ):
     config = _reset_migration(monkeypatch)
-    source_text = (
-        "%YAML 1.2\n"
-        "---\n"
-        "patterns:\n  - pattern: '\\balpha\\b'\n    description: alpha\n"
-    )
+    source_text = "%YAML 1.2\n---\npatterns:\n  - pattern: '\\balpha\\b'\n    description: alpha\n"
     legacy = _legacy_policy(tmp_hermes_home, source_text)
 
     directory = config.resolve_config_path()
@@ -4146,14 +3998,10 @@ def test_legacy_migration_integrity_warns_once_then_quiet(
     pattern = r"\balpha\b"
     _legacy_policy(
         tmp_hermes_home,
-        f"patterns:\n  - pattern: '{pattern}'\n"
-        "    description: alpha\n"
-        "    protected: true\n",
+        f"patterns:\n  - pattern: '{pattern}'\n    description: alpha\n    protected: true\n",
     )
     digest = hashlib.sha256(pattern.encode("utf-8")).hexdigest()
-    key = json.dumps(
-        ["patterns", "alpha", digest], separators=(",", ":")
-    )
+    key = json.dumps(["patterns", "alpha", digest], separators=(",", ":"))
     hash_path = tmp_hermes_home / ".custom-patterns-hash"
     hash_path.write_text(
         json.dumps(
@@ -4197,9 +4045,7 @@ def _revision_source_dir(tmp_path: Path) -> Path:
     directory = tmp_path / "custom-dangerous-patterns"
     directory.mkdir()
     (directory / "00-base.yaml").write_text(
-        "patterns:\n"
-        "  - pattern: '\\becho\\b'\n"
-        "    description: echo\n",
+        "patterns:\n  - pattern: '\\becho\\b'\n    description: echo\n",
         encoding="utf-8",
     )
     return directory
@@ -4207,9 +4053,7 @@ def _revision_source_dir(tmp_path: Path) -> Path:
 
 def _add_gcloud(policy: dict) -> dict:
     """The mutation a stale CLI command submits: one new entry."""
-    policy["patterns"].append(
-        _validated_entry({"pattern": r"\bgcloud\b", "description": "gcp"})
-    )
+    policy["patterns"].append(_validated_entry({"pattern": r"\bgcloud\b", "description": "gcp"}))
     return policy
 
 
@@ -4579,9 +4423,7 @@ def test_optional_boundary_unaffected_disabled_overlay_stays_disabled(tmp_path):
     directory = _optional_boundary_dir(
         tmp_path,
         {
-            "00-base.yaml": (
-                f"patterns:\n  - glob: '{_UNAFFECTED_GLOB}'\n    description: Echo\n"
-            ),
+            "00-base.yaml": (f"patterns:\n  - glob: '{_UNAFFECTED_GLOB}'\n    description: Echo\n"),
             "99-custom.yaml": (
                 f"patterns:\n  - glob: '{_UNAFFECTED_GLOB}'\n"
                 f"    pattern: '{_UNAFFECTED_GLOB_REGEX}'\n"
@@ -4841,11 +4683,7 @@ def test_directory_dedup_whitespace_variant_keeps_valid_rule(tmp_path):
 
 def _create_source(directory: Path, name: str) -> Path:
     """Create an empty YAML source; a name matching the sibling goes beside."""
-    path = (
-        directory.parent / name
-        if name == f"{directory.name}.yaml"
-        else directory / name
-    )
+    path = directory.parent / name if name == f"{directory.name}.yaml" else directory / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("{}\n", encoding="utf-8")
     return path
@@ -4874,14 +4712,10 @@ def test_source_order_prediction_matches_enumeration(tmp_path, existing, target)
     for name in existing:
         _create_source(directory, name)
     target_path = (
-        directory.parent / target
-        if target == f"{directory.name}.yaml"
-        else directory / target
+        directory.parent / target if target == f"{directory.name}.yaml" else directory / target
     )
 
-    predicted = _order_config_sources(
-        directory, [*_config_source_files(directory), target_path]
-    )
+    predicted = _order_config_sources(directory, [*_config_source_files(directory), target_path])
 
     target_path.write_text("{}\n", encoding="utf-8")
     assert predicted == _config_source_files(directory)
@@ -4957,8 +4791,7 @@ def test_directory_inline_flag_override_is_kept(tmp_path):
 
     assert report.complete is True
     assert [
-        (entry["pattern"], entry["description"])
-        for entry in report.config["deny_patterns"]
+        (entry["pattern"], entry["description"]) for entry in report.config["deny_patterns"]
     ] == [("(?i)echo", "Override")]
 
 

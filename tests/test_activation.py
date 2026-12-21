@@ -227,14 +227,10 @@ def test_malformed_record_is_ignored_without_raising(activation_module, tmp_path
         {"profile": ""},
     ],
 )
-def test_malformed_identity_fields_are_ignored(
-    activation_module, tmp_path, overrides
-):
+def test_malformed_identity_fields_are_ignored(activation_module, tmp_path, overrides):
     """Identity fields have a canonical grammar; odd text never reaches output."""
     config_path = _config_dir(tmp_path)
-    _write_record(
-        activation_module, config_path, _record(os.getpid(), **overrides)
-    )
+    _write_record(activation_module, config_path, _record(os.getpid(), **overrides))
     assert activation_module.read_activation_records(config_path) == []
 
 
@@ -408,12 +404,12 @@ def test_classification_counts_missing_and_extra(activation_module, tmp_path):
 def test_activation_exit_codes(activation_module):
     assert activation_module.activation_exit_code([]) == 2
     assert activation_module.activation_exit_code([{"state": "current"}]) == 0
-    assert activation_module.activation_exit_code(
-        [{"state": "current"}, {"state": "unverified"}]
-    ) == 2
-    assert activation_module.activation_exit_code(
-        [{"state": "unverified"}, {"state": "stale"}]
-    ) == 1
+    assert (
+        activation_module.activation_exit_code([{"state": "current"}, {"state": "unverified"}]) == 2
+    )
+    assert (
+        activation_module.activation_exit_code([{"state": "unverified"}, {"state": "stale"}]) == 1
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -25,20 +25,40 @@ import pytest
 # ---------------------------------------------------------------------------
 
 SIMPLE_BLOCK_PATTERNS = [
-    {"pattern": r"\bvultr\b", "description": "Vultr CLI",
-     "enabled": True, "group": "", "protected": False},
-    {"pattern": r"\baws\b", "description": "AWS CLI",
-     "enabled": True, "group": "cloud", "protected": False},
+    {
+        "pattern": r"\bvultr\b",
+        "description": "Vultr CLI",
+        "enabled": True,
+        "group": "",
+        "protected": False,
+    },
+    {
+        "pattern": r"\baws\b",
+        "description": "AWS CLI",
+        "enabled": True,
+        "group": "cloud",
+        "protected": False,
+    },
 ]
 
 SIMPLE_ALLOW_PATTERNS = [
-    {"pattern": r"\bvultr\s+info\b", "description": "Vultr info",
-     "enabled": True, "group": "", "protected": False},
+    {
+        "pattern": r"\bvultr\s+info\b",
+        "description": "Vultr info",
+        "enabled": True,
+        "group": "",
+        "protected": False,
+    },
 ]
 
 SIMPLE_DENY_PATTERNS = [
-    {"pattern": r"\bruby\s+-e\s+.*system\b", "description": "Ruby exec",
-     "enabled": True, "group": "", "protected": False},
+    {
+        "pattern": r"\bruby\s+-e\s+.*system\b",
+        "description": "Ruby exec",
+        "enabled": True,
+        "group": "",
+        "protected": False,
+    },
 ]
 
 
@@ -136,9 +156,6 @@ def hermes_home(monkeypatch, tmp_path) -> Path:
     return home
 
 
-
-
-
 # ---------------------------------------------------------------------------
 # Directory-only mode
 # ---------------------------------------------------------------------------
@@ -176,7 +193,9 @@ class TestDirMode:
         self.setup_dir(hermes_home, _config(SIMPLE_BLOCK_PATTERNS))
 
         output, exit_code = cli_module.cmd_add(
-            pattern_type="block", pattern=r"\bgcloud\b", description="GCP CLI",
+            pattern_type="block",
+            pattern=r"\bgcloud\b",
+            description="GCP CLI",
         )
         assert exit_code == 0
 
@@ -196,7 +215,9 @@ class TestDirMode:
         self.setup_dir(hermes_home, _config())
 
         output, exit_code = cli_module.cmd_add(
-            pattern_type="deny", pattern=r"\bdanger\b", description="Danger",
+            pattern_type="deny",
+            pattern=r"\bdanger\b",
+            description="Danger",
         )
         assert exit_code == 0
 
@@ -287,7 +308,9 @@ class TestDirMode:
         cli_module.cmd_remove(target="1", force=True)
         # Add new pattern -> writes new entry alongside existing disabled
         cli_module.cmd_add(
-            pattern_type="block", pattern=r"\bgcloud\b", description="GCP CLI",
+            pattern_type="block",
+            pattern=r"\bgcloud\b",
+            description="GCP CLI",
         )
 
         cli = _read_yaml(self.cli_file(hermes_home))
@@ -301,7 +324,9 @@ class TestDirMode:
         assert gcp[0].get("enabled", True) is True
 
     def test_manually_removed_pattern_stays_removed_after_add(
-        self, cli_module, hermes_home,
+        self,
+        cli_module,
+        hermes_home,
     ):
         """Pattern manually removed from source file stays removed after a CLI add.
 
@@ -325,7 +350,9 @@ class TestDirMode:
         # so "Vultr not re-added" held even if the regression returned. Deny is
         # supported, and its persistence is asserted below before the absence.
         output, exit_code = cli_module.cmd_add(
-            pattern_type="deny", pattern=r"\bazure\b", description="Azure CLI",
+            pattern_type="deny",
+            pattern=r"\bazure\b",
+            description="Azure CLI",
         )
         assert exit_code == 0, output
 
@@ -354,19 +381,13 @@ class TestInitDestination:
     @staticmethod
     def assert_starter_policy(config: dict[str, Any]) -> None:
         """The starter policy is present, disabled, and has no allow entries."""
-        assert [e["description"] for e in config["patterns"]] == [
-            "[TEST] Block any echo command"
-        ]
-        assert [e["description"] for e in config["deny_patterns"]] == [
-            "[TEST] Deny echo deny"
-        ]
+        assert [e["description"] for e in config["patterns"]] == ["[TEST] Block any echo command"]
+        assert [e["description"] for e in config["deny_patterns"]] == ["[TEST] Deny echo deny"]
         assert config["allow_patterns"] == []
         for section in ("patterns", "deny_patterns"):
             assert all(e.get("enabled") is False for e in config[section])
 
-    def test_init_destination_reload_from_default_directory(
-        self, cli_module, hermes_home
-    ):
+    def test_init_destination_reload_from_default_directory(self, cli_module, hermes_home):
         """Success is verifiable by an ordinary fresh load."""
         output, exit_code = cli_module.cmd_init()
         assert exit_code == 0, output
@@ -389,9 +410,7 @@ class TestInitDestination:
         config = self.config_module().load_config(force=True, integrity_check=False)
         self.assert_starter_policy(config)
 
-    def test_init_destination_migrates_combined_sibling(
-        self, cli_module, hermes_home
-    ):
+    def test_init_destination_migrates_combined_sibling(self, cli_module, hermes_home):
         """Combined mode migrates the sibling, then init writes the directory."""
         sibling = hermes_home / "custom-dangerous-patterns.yaml"
         _write_yaml(sibling, _config([SIMPLE_BLOCK_PATTERNS[0]]))
@@ -434,9 +453,7 @@ class TestInitDestination:
 class TestDirectoryOnlyModel:
     """The directory is the only supported model; a legacy file is a fallback."""
 
-    def test_legacy_migration_combined_fallback_reads_both(
-        self, cli_module, hermes_home
-    ):
+    def test_legacy_migration_combined_fallback_reads_both(self, cli_module, hermes_home):
         """A failed migration still reads the sibling plus the directory."""
         directory = hermes_home / "custom-dangerous-patterns"
         directory.mkdir()
@@ -445,9 +462,7 @@ class TestDirectoryOnlyModel:
         sibling = hermes_home / "custom-dangerous-patterns.yaml"
         _write_yaml(sibling, _config([SIMPLE_BLOCK_PATTERNS[0]]))
 
-        config = sys.modules["hermes_plugins.config"].load_config(
-            force=True, integrity_check=False
-        )
+        config = sys.modules["hermes_plugins.config"].load_config(force=True, integrity_check=False)
 
         assert "Vultr CLI" in _pattern_descriptions(config["patterns"])
 
@@ -499,7 +514,9 @@ class TestEdgeCases:
         _write_yaml(yaml_path, _config(SIMPLE_BLOCK_PATTERNS))
 
         output, exit_code = cli_module.cmd_add(
-            pattern_type="block", pattern="[invalid", description="Bad regex",
+            pattern_type="block",
+            pattern="[invalid",
+            description="Bad regex",
         )
         assert exit_code == 1
         assert "invalid" in output.lower()
@@ -510,9 +527,7 @@ class TestEdgeCases:
 # ---------------------------------------------------------------------------
 
 
-def test_validate_report_bad_directory_member_beside_good_file(
-    cli_module, hermes_home
-):
+def test_validate_report_bad_directory_member_beside_good_file(cli_module, hermes_home):
     """A bad directory member fails validation while the good file survives."""
     directory = hermes_home / "custom-dangerous-patterns"
     good = directory / "00-good.yaml"
@@ -535,15 +550,11 @@ def test_validate_report_invalid_overridden_source_entry(cli_module, hermes_home
     bad = directory / "00-bad.yaml"
     _write_yaml(
         bad,
-        _config(
-            [{"pattern": r"\becho\b", "description": "overridden", "enabled": 1}]
-        ),
+        _config([{"pattern": r"\becho\b", "description": "overridden", "enabled": 1}]),
     )
     _write_yaml(
         directory / "99-custom.yaml",
-        _config(
-            [{"pattern": r"\becho\b", "description": "overridden", "enabled": False}]
-        ),
+        _config([{"pattern": r"\becho\b", "description": "overridden", "enabled": False}]),
     )
 
     output, exit_code = cli_module.cmd_validate(path=str(directory))
@@ -577,7 +588,9 @@ _SERIALIZED_FIELDS = {
 
 @pytest.mark.parametrize("section", ["patterns", "allow_patterns", "deny_patterns"])
 def test_identity_roundtrip_glob_only_toggle_cycle(
-    cli_module, hermes_home, section,
+    cli_module,
+    hermes_home,
+    section,
 ):
     """Glob-only source: disable, remove and enable reload as one entry."""
     from config import inspect_config
@@ -612,7 +625,9 @@ def test_identity_roundtrip_glob_only_toggle_cycle(
 
 @pytest.mark.parametrize("section", ["patterns", "allow_patterns", "deny_patterns"])
 def test_identity_roundtrip_glob_only_cli_entry_survives_repeated_saves(
-    cli_module, hermes_home, section,
+    cli_module,
+    hermes_home,
+    section,
 ):
     """Legacy glob-only 99-custom entries persist through unrelated writes."""
     directory = hermes_home / "custom-dangerous-patterns"
@@ -640,9 +655,7 @@ def test_identity_roundtrip_glob_only_cli_entry_survives_repeated_saves(
     assert exit_code == 0, output
 
     saved_again = _read_yaml(cli_file)
-    legacy_again = [
-        e for e in saved_again[section] if e.get("description") == "legacy glob"
-    ]
+    legacy_again = [e for e in saved_again[section] if e.get("description") == "legacy glob"]
     assert len(legacy_again) == 1, "repeated save duplicated the entry"
     assert set(legacy_again[0]) <= _SERIALIZED_FIELDS
 
@@ -666,9 +679,7 @@ class TestGlobalRuleIndices:
     @staticmethod
     def _effective(hermes_home: Path) -> dict[str, Any]:
         config_module = sys.modules["hermes_plugins.config"]
-        return config_module.inspect_config(
-            hermes_home / "custom-dangerous-patterns"
-        ).config
+        return config_module.inspect_config(hermes_home / "custom-dangerous-patterns").config
 
     def _full_config(self) -> dict[str, Any]:
         return _config(
@@ -765,16 +776,16 @@ class TestGlobalRuleIndices:
         _write_yaml(path, _config(SIMPLE_BLOCK_PATTERNS, SIMPLE_ALLOW_PATTERNS))
 
         output, exit_code = cli_module.cmd_add(
-            pattern_type="deny", pattern=r"\bdanger\b", description="Danger command",
+            pattern_type="deny",
+            pattern=r"\bdanger\b",
+            description="Danger command",
         )
         assert exit_code == 0, output
         assert "Index: [4]" in output
 
         listing, _ = cli_module.cmd_list()
         assert _listed_indices(listing) == [1, 2, 3, 4]
-        assert any(
-            "[4]" in line and "Danger command" in line for line in listing.splitlines()
-        )
+        assert any("[4]" in line and "Danger command" in line for line in listing.splitlines())
 
     def test_global_index_add_reports_effective_index_dir_mode(self, cli_module, hermes_home):
         """A directory-mode addition reports the merged effective index."""
@@ -782,7 +793,9 @@ class TestGlobalRuleIndices:
         _write_yaml(directory / "00-source.yaml", _config(SIMPLE_BLOCK_PATTERNS))
 
         output, exit_code = cli_module.cmd_add(
-            pattern_type="deny", pattern=r"\bdanger\b", description="Danger command",
+            pattern_type="deny",
+            pattern=r"\bdanger\b",
+            description="Danger command",
         )
         assert exit_code == 0, output
         assert "Index: [3]" in output
@@ -807,9 +820,7 @@ class TestGlobalRuleIndices:
         listing, _ = cli_module.cmd_list()
         assert _listed_indices(listing) == [1, 2, 3]
 
-    def test_global_index_add_shadowed_override_reports_unavailable(
-        self, cli_module, hermes_home
-    ):
+    def test_global_index_add_shadowed_override_reports_unavailable(self, cli_module, hermes_home):
         """An addition a later source overrides is reported as shadowed, not indexed."""
         directory = self.dir_path(hermes_home)
         _write_yaml(directory / "00-source.yaml", _config([SIMPLE_BLOCK_PATTERNS[0]]))
@@ -871,9 +882,7 @@ class TestGroupToggles:
     @staticmethod
     def _effective(hermes_home: Path) -> dict[str, Any]:
         config_module = sys.modules["hermes_plugins.config"]
-        return config_module.inspect_config(
-            hermes_home / "custom-dangerous-patterns"
-        ).config
+        return config_module.inspect_config(hermes_home / "custom-dangerous-patterns").config
 
     @staticmethod
     def _group_config() -> dict[str, Any]:
@@ -921,9 +930,7 @@ class TestGroupToggles:
         # Outside the group: untouched and still enabled.
         assert by_desc["Three"].get("enabled", True) is True
 
-    def test_group_toggle_all_already_enabled_is_noop_without_write(
-        self, cli_module, hermes_home
-    ):
+    def test_group_toggle_all_already_enabled_is_noop_without_write(self, cli_module, hermes_home):
         path = self.yaml_path(hermes_home)
         _write_yaml(
             path,
@@ -936,9 +943,7 @@ class TestGroupToggles:
         assert "already enabled" in output.lower()
         assert path.read_text(encoding="utf-8") == before
 
-    def test_group_toggle_all_already_disabled_is_noop_without_write(
-        self, cli_module, hermes_home
-    ):
+    def test_group_toggle_all_already_disabled_is_noop_without_write(self, cli_module, hermes_home):
         path = self.yaml_path(hermes_home)
         _write_yaml(
             path,
@@ -1005,10 +1010,7 @@ class TestGroupToggles:
         assert exit_code == 0, output
         assert "Enabled 2 pattern(s)" in output
         assert "Already enabled" not in output
-        assert all(
-            e.get("enabled", True)
-            for e in self._effective(hermes_home)["patterns"]
-        )
+        assert all(e.get("enabled", True) for e in self._effective(hermes_home)["patterns"])
 
     def test_group_toggle_protected_changing_member_rejects_atomically(
         self, cli_module, hermes_home
@@ -1035,9 +1037,7 @@ class TestGroupToggles:
         assert "protected" in output.lower()
         assert path.read_text(encoding="utf-8") == before
 
-    def test_group_toggle_protected_changing_member_rejects_dry_run(
-        self, cli_module, hermes_home
-    ):
+    def test_group_toggle_protected_changing_member_rejects_dry_run(self, cli_module, hermes_home):
         path = self.yaml_path(hermes_home)
         _write_yaml(
             path,
@@ -1085,9 +1085,7 @@ class TestGroupToggles:
         assert exit_code == 0, output
         assert "Disabled 1 pattern(s)" in output
 
-        by_desc = {
-            e["description"]: e for e in self._effective(hermes_home)["patterns"]
-        }
+        by_desc = {e["description"]: e for e in self._effective(hermes_home)["patterns"]}
         assert by_desc["One"].get("enabled") is False
         assert by_desc["Two"].get("enabled") is False
 
@@ -1145,9 +1143,7 @@ class TestGroupToggles:
         assert exit_code == 1
         assert "No patterns found in group" in output
 
-    def test_group_toggle_directory_mode_writes_only_changed_delta(
-        self, cli_module, hermes_home
-    ):
+    def test_group_toggle_directory_mode_writes_only_changed_delta(self, cli_module, hermes_home):
         directory = self.dir_path(hermes_home)
         source = directory / "00-source.yaml"
         _write_yaml(source, self._group_config())
@@ -1271,9 +1267,7 @@ class TestStaleSnapshot:
         assert "Second rule" in _pattern_descriptions(_read_yaml(source)["patterns"])
         assert not (self.dir_path(hermes_home) / "99-custom.yaml").exists()
 
-    def test_stale_snapshot_add_target_rejects_created_target(
-        self, cli_module, hermes_home
-    ):
+    def test_stale_snapshot_add_target_rejects_created_target(self, cli_module, hermes_home):
         config_module = sys.modules["hermes_plugins.config"]
         directory = self.dir_path(hermes_home)
         directory.mkdir(parents=True)
@@ -1305,9 +1299,7 @@ class TestStaleSnapshot:
         assert "reload and retry" in output
         assert target.read_bytes() == before
 
-    def test_stale_snapshot_combined_sibling_edit_rejects_add(
-        self, cli_module, hermes_home
-    ):
+    def test_stale_snapshot_combined_sibling_edit_rejects_add(self, cli_module, hermes_home):
         config_module = sys.modules["hermes_plugins.config"]
         directory = self.dir_path(hermes_home)
         directory.mkdir(parents=True)
@@ -1342,9 +1334,7 @@ class TestStaleSnapshot:
         assert "reload and retry" in output
         assert not (directory / "99-custom.yaml").exists()
 
-    def test_stale_snapshot_unchanged_sources_allow_toggle(
-        self, cli_module, hermes_home
-    ):
+    def test_stale_snapshot_unchanged_sources_allow_toggle(self, cli_module, hermes_home):
         self.setup_dir(hermes_home, _config(SIMPLE_BLOCK_PATTERNS))
 
         output, exit_code = cli_module.cmd_disable(target="1")
@@ -1400,9 +1390,7 @@ class TestAddProtectedGuard:
         policy = config_module.load_config(force=True, integrity_check=False)
         return policy.get(section, [])
 
-    def test_add_protected_same_identity_unprotected_refused(
-        self, cli_module, hermes_home
-    ):
+    def test_add_protected_same_identity_unprotected_refused(self, cli_module, hermes_home):
         directory = self.setup_dir(hermes_home, _config([_protected_rule()]))
         before = self.snapshot(directory)
 
@@ -1417,9 +1405,7 @@ class TestAddProtectedGuard:
         assert "Protected echo" in output
         assert self.snapshot(directory) == before
 
-    def test_add_protected_same_identity_disabled_refused(
-        self, cli_module, hermes_home
-    ):
+    def test_add_protected_same_identity_disabled_refused(self, cli_module, hermes_home):
         directory = self.setup_dir(hermes_home, _config([_protected_rule()]))
         before = self.snapshot(directory)
 
@@ -1451,9 +1437,7 @@ class TestAddProtectedGuard:
         assert exit_code == 1
         assert self.snapshot(directory) == before
 
-    def test_add_protected_force_overrides_protection_loss(
-        self, cli_module, hermes_home
-    ):
+    def test_add_protected_force_overrides_protection_loss(self, cli_module, hermes_home):
         directory = self.setup_dir(hermes_home, _config([_protected_rule()]))
 
         output, exit_code = cli_module.cmd_add(
@@ -1489,9 +1473,7 @@ class TestAddProtectedGuard:
         assert added["enabled"] is False
         assert added["protected"] is True
 
-    def test_add_protected_force_overrides_disabled_unprotected(
-        self, cli_module, hermes_home
-    ):
+    def test_add_protected_force_overrides_disabled_unprotected(self, cli_module, hermes_home):
         directory = self.setup_dir(hermes_home, _config([_protected_rule()]))
 
         output, exit_code = cli_module.cmd_add(
@@ -1508,9 +1490,7 @@ class TestAddProtectedGuard:
         assert added["enabled"] is False
         assert added.get("protected", False) is False
 
-    def test_add_protected_metadata_only_rename_allowed(
-        self, cli_module, hermes_home
-    ):
+    def test_add_protected_metadata_only_rename_allowed(self, cli_module, hermes_home):
         directory = self.setup_dir(hermes_home, _config([_protected_rule()]))
 
         output, exit_code = cli_module.cmd_add(
@@ -1555,9 +1535,7 @@ class TestAddProtectedGuard:
         assert self.snapshot(directory) == before
 
     def test_add_protected_sections_are_independent(self, cli_module, hermes_home):
-        directory = self.setup_dir(
-            hermes_home, _config(deny=[_protected_rule("Protected deny")])
-        )
+        directory = self.setup_dir(hermes_home, _config(deny=[_protected_rule("Protected deny")]))
         deny_before = (directory / "00-test.yaml").read_bytes()
 
         output, exit_code = cli_module.cmd_add(
@@ -1584,25 +1562,13 @@ class TestAddProtectedGuard:
         )
         assert exit_code == 0
         assert "Overriding protected-rule guard" in output
-        assert any(
-            entry.get("description") == "Block twin"
-            for entry in self.effective("patterns")
-        )
-        deny_overlay = _read_yaml(directory / "99-custom.yaml").get(
-            "deny_patterns", []
-        )
-        assert any(
-            entry.get("description") == "Deny replacement"
-            for entry in deny_overlay
-        )
+        assert any(entry.get("description") == "Block twin" for entry in self.effective("patterns"))
+        deny_overlay = _read_yaml(directory / "99-custom.yaml").get("deny_patterns", [])
+        assert any(entry.get("description") == "Deny replacement" for entry in deny_overlay)
 
     def test_add_protected_shadowed_target_allowed(self, cli_module, hermes_home):
-        directory = self.setup_dir(
-            hermes_home, _config([_protected_rule("Base protected")])
-        )
-        _write_yaml(
-            directory / "99-custom.yaml", _config([_protected_rule("Later protected")])
-        )
+        directory = self.setup_dir(hermes_home, _config([_protected_rule("Base protected")]))
+        _write_yaml(directory / "99-custom.yaml", _config([_protected_rule("Later protected")]))
 
         output, exit_code = cli_module.cmd_add(
             pattern_type="block",
@@ -1614,9 +1580,7 @@ class TestAddProtectedGuard:
         assert exit_code == 0
         assert "shadows it" in output
         winners = [
-            entry
-            for entry in self.effective()
-            if entry.get("description") == "Later protected"
+            entry for entry in self.effective() if entry.get("description") == "Later protected"
         ]
         assert winners and winners[0]["protected"] is True
 
@@ -1659,9 +1623,7 @@ class TestAddProtectedGuard:
         assert not target.exists()
         assert self.snapshot(directory) == before
 
-    def test_add_protected_missing_earlier_target_shadowed_allowed(
-        self, cli_module, hermes_home
-    ):
+    def test_add_protected_missing_earlier_target_shadowed_allowed(self, cli_module, hermes_home):
         """A missing ordinary target that sorts first stays shadowed: allow it."""
         directory = self.setup_dir(hermes_home, _config([_protected_rule()]))
 
@@ -1677,9 +1639,7 @@ class TestAddProtectedGuard:
         winners = [e for e in self.effective() if e.get("protected")]
         assert winners and winners[0]["description"] == "Protected echo"
 
-    def test_add_protected_forced_write_reloads_to_predicted_winner(
-        self, cli_module, hermes_home
-    ):
+    def test_add_protected_forced_write_reloads_to_predicted_winner(self, cli_module, hermes_home):
         """After --force the written rule is the effective winner, as predicted."""
         self.setup_dir(hermes_home, _config([_protected_rule()]))
 
@@ -1714,9 +1674,7 @@ class TestAddProtectedGuard:
         assert exit_code == 1
         assert self.snapshot(directory) == before
 
-    def test_add_protected_missing_later_target_wins_refused(
-        self, cli_module, hermes_home
-    ):
+    def test_add_protected_missing_later_target_wins_refused(self, cli_module, hermes_home):
         directory = self.setup_dir(hermes_home, _config([_protected_rule()]))
         before = self.snapshot(directory)
 
@@ -1773,9 +1731,7 @@ class TestAddProtectedGuard:
         self, cli_module, hermes_home, monkeypatch
     ):
         self.setup_dir(hermes_home, _config([_protected_rule()]))
-        answers = iter(
-            ["1", "", PROTECTED_ECHO, "", "Interactive replacement", "", "", ""]
-        )
+        answers = iter(["1", "", PROTECTED_ECHO, "", "Interactive replacement", "", "", ""])
         monkeypatch.setattr("builtins.input", lambda *args: next(answers))
 
         output, exit_code = cli_module.cmd_add()
@@ -1783,9 +1739,7 @@ class TestAddProtectedGuard:
         assert exit_code == 1
         assert "--force" in output
 
-    def test_add_protected_unprotected_control_allowed(
-        self, cli_module, hermes_home
-    ):
+    def test_add_protected_unprotected_control_allowed(self, cli_module, hermes_home):
         directory = self.setup_dir(
             hermes_home, _config([_protected_rule(protected=False, description="Unprotected")])
         )
@@ -1829,9 +1783,7 @@ class TestOptionalBoundary:
     def dir_path(hermes_home: Path) -> Path:
         return hermes_home / "custom-dangerous-patterns"
 
-    def test_optional_boundary_add_glob_writes_regenerated_pair(
-        self, cli_module, hermes_home
-    ):
+    def test_optional_boundary_add_glob_writes_regenerated_pair(self, cli_module, hermes_home):
         directory = self.dir_path(hermes_home)
         directory.mkdir(parents=True)
         _write_yaml(directory / "00-test.yaml", _config())
@@ -1846,9 +1798,7 @@ class TestOptionalBoundary:
         assert entry["glob"] == "az **"
         assert entry["pattern"] == r"\baz\b(?!/)(?:\s+.*)?"
 
-    def test_optional_boundary_validate_reports_stored_pair_mismatch(
-        self, cli_module, hermes_home
-    ):
+    def test_optional_boundary_validate_reports_stored_pair_mismatch(self, cli_module, hermes_home):
         directory = self.dir_path(hermes_home)
         directory.mkdir(parents=True)
         _write_yaml(
@@ -1897,9 +1847,7 @@ class TestActivationFreshness:
 
     @classmethod
     def disk(cls, cli_module) -> dict[str, Any]:
-        policy = sys.modules["hermes_plugins.config"].load_config(
-            force=True, integrity_check=False
-        )
+        policy = sys.modules["hermes_plugins.config"].load_config(force=True, integrity_check=False)
         return cls.activation(cli_module).identities_for_config(policy)
 
     @classmethod
@@ -1936,9 +1884,7 @@ class TestActivationFreshness:
     def write_record(cls, cli_module, config_path: Path, record: dict[str, Any]) -> None:
         directory = cls.activation(cli_module).activation_dir(config_path)
         directory.mkdir(parents=True, exist_ok=True)
-        (directory / f"{record['pid']}.json").write_text(
-            json.dumps(record), encoding="utf-8"
-        )
+        (directory / f"{record['pid']}.json").write_text(json.dumps(record), encoding="utf-8")
 
     @classmethod
     def current_record(cls, cli_module, config_path: Path, **overrides) -> dict[str, Any]:
@@ -1957,9 +1903,7 @@ class TestActivationFreshness:
 
     def test_activation_freshness_info_current(self, cli_module, hermes_home):
         config_path = self.config_path(hermes_home)
-        self.write_policy(
-            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
-        )
+        self.write_policy(config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}])
         record = self.current_record(cli_module, config_path)
 
         output, exit_code = cli_module.cmd_info()
@@ -1998,9 +1942,7 @@ class TestActivationFreshness:
 
     def test_activation_freshness_info_stale_extra(self, cli_module, hermes_home):
         config_path = self.config_path(hermes_home)
-        self.write_policy(
-            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
-        )
+        self.write_policy(config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}])
         disk = self.disk(cli_module)
         other = self.activation(cli_module).rule_key_for(r"\baws\b")
         self.write_record(
@@ -2020,9 +1962,7 @@ class TestActivationFreshness:
 
     def test_activation_freshness_info_stale_both(self, cli_module, hermes_home):
         config_path = self.config_path(hermes_home)
-        self.write_policy(
-            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
-        )
+        self.write_policy(config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}])
         other = self.activation(cli_module).rule_key_for(r"\baws\b")
         self.write_record(
             cli_module,
@@ -2037,9 +1977,7 @@ class TestActivationFreshness:
 
     def test_activation_freshness_info_unverified(self, cli_module, hermes_home):
         config_path = self.config_path(hermes_home)
-        self.write_policy(
-            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
-        )
+        self.write_policy(config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}])
         record = self.current_record(cli_module, config_path, start_token=None)
 
         output, _exit_code = cli_module.cmd_info()
@@ -2049,9 +1987,7 @@ class TestActivationFreshness:
 
     def test_activation_freshness_info_no_records(self, cli_module, hermes_home):
         config_path = self.config_path(hermes_home)
-        self.write_policy(
-            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
-        )
+        self.write_policy(config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}])
 
         output, _exit_code = cli_module.cmd_info()
 
@@ -2071,9 +2007,7 @@ class TestActivationFreshness:
 
     def test_info_disk_revisions_match_activation_record(self, cli_module, hermes_home):
         config_path = self.config_path(hermes_home)
-        self.write_policy(
-            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
-        )
+        self.write_policy(config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}])
         record = self.current_record(cli_module, config_path)
 
         output, exit_code = cli_module.cmd_info()
@@ -2086,9 +2020,7 @@ class TestActivationFreshness:
 
     def test_info_comment_edit_changes_source_not_policy(self, cli_module, hermes_home):
         config_path = self.config_path(hermes_home)
-        self.write_policy(
-            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
-        )
+        self.write_policy(config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}])
         before = self.revisions(cli_module.cmd_info()[0])
 
         with (config_path / "00-test.yaml").open("a", encoding="utf-8") as handle:
@@ -2100,26 +2032,18 @@ class TestActivationFreshness:
 
     def test_info_regex_edit_changes_both_revisions(self, cli_module, hermes_home):
         config_path = self.config_path(hermes_home)
-        self.write_policy(
-            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
-        )
+        self.write_policy(config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}])
         before = self.revisions(cli_module.cmd_info()[0])
 
-        self.write_policy(
-            config_path, block=[{"pattern": r"\becho\s+hi\b", "description": "Echo"}]
-        )
+        self.write_policy(config_path, block=[{"pattern": r"\becho\s+hi\b", "description": "Echo"}])
         after = self.revisions(cli_module.cmd_info()[0])
 
         assert after["source"] != before["source"]
         assert after["policy"] != before["policy"]
 
-    def test_info_incomplete_policy_is_unknown_and_check_exits_two(
-        self, cli_module, hermes_home
-    ):
+    def test_info_incomplete_policy_is_unknown_and_check_exits_two(self, cli_module, hermes_home):
         config_path = self.config_path(hermes_home)
-        self.write_policy(
-            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
-        )
+        self.write_policy(config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}])
         self.current_record(cli_module, config_path)
         (config_path / "00-test.yaml").write_text("patterns: [unclosed\n", encoding="utf-8")
 
@@ -2137,9 +2061,7 @@ class TestActivationFreshness:
 
     def test_info_unreadable_directory_is_unknown(self, cli_module, hermes_home):
         config_path = self.config_path(hermes_home)
-        self.write_policy(
-            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
-        )
+        self.write_policy(config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}])
         config_path.chmod(0)
         try:
             if os.access(config_path, os.R_OK):
@@ -2198,62 +2120,44 @@ class TestActivationFreshness:
 
     def test_activation_check_current_exits_zero(self, cli_module, hermes_home):
         config_path = self.config_path(hermes_home)
-        self.write_policy(
-            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
-        )
+        self.write_policy(config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}])
         self.current_record(cli_module, config_path)
 
         assert cli_module.cmd_info(check=True)[1] == 0
 
     def test_activation_check_stale_wins_over_unverified(self, cli_module, hermes_home):
         config_path = self.config_path(hermes_home)
-        self.write_policy(
-            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
-        )
+        self.write_policy(config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}])
         self.write_record(
             cli_module,
             config_path,
             self.record(cli_module, revision="policy:000000000000"),
         )
         # A second, different live process with no start token: unverified.
-        self.current_record(
-            cli_module, config_path, start_token=None, pid=os.getppid()
-        )
+        self.current_record(cli_module, config_path, start_token=None, pid=os.getppid())
 
         assert cli_module.cmd_info(check=True)[1] == 1
 
     def test_activation_check_unverified_exits_two(self, cli_module, hermes_home):
         config_path = self.config_path(hermes_home)
-        self.write_policy(
-            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
-        )
+        self.write_policy(config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}])
         self.current_record(cli_module, config_path, start_token=None)
 
         assert cli_module.cmd_info(check=True)[1] == 2
 
-    def test_activation_check_current_plus_unverified_exits_two(
-        self, cli_module, hermes_home
-    ):
+    def test_activation_check_current_plus_unverified_exits_two(self, cli_module, hermes_home):
         """0 requires no unverified record, even beside a current one."""
         config_path = self.config_path(hermes_home)
-        self.write_policy(
-            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
-        )
+        self.write_policy(config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}])
         self.current_record(cli_module, config_path)
-        self.current_record(
-            cli_module, config_path, start_token=None, pid=os.getppid()
-        )
+        self.current_record(cli_module, config_path, start_token=None, pid=os.getppid())
 
         assert cli_module.cmd_info(check=True)[1] == 2
 
-    def test_activation_check_unverified_mismatch_is_not_stale(
-        self, cli_module, hermes_home
-    ):
+    def test_activation_check_unverified_mismatch_is_not_stale(self, cli_module, hermes_home):
         """An unverified record is not attributed to a live process as stale."""
         config_path = self.config_path(hermes_home)
-        self.write_policy(
-            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
-        )
+        self.write_policy(config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}])
         self.write_record(
             cli_module,
             config_path,
@@ -2268,9 +2172,7 @@ class TestActivationFreshness:
 
     def test_activation_check_no_records_exits_two(self, cli_module, hermes_home):
         config_path = self.config_path(hermes_home)
-        self.write_policy(
-            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
-        )
+        self.write_policy(config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}])
 
         assert cli_module.cmd_info(check=True)[1] == 2
 
@@ -2285,22 +2187,16 @@ class TestActivationFreshness:
 
     # -- notices ----------------------------------------------------------
 
-    def test_activation_freshness_list_notice_only_when_stale(
-        self, cli_module, hermes_home
-    ):
+    def test_activation_freshness_list_notice_only_when_stale(self, cli_module, hermes_home):
         config_path = self.config_path(hermes_home)
-        self.write_policy(
-            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
-        )
+        self.write_policy(config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}])
         disk = self.disk(cli_module)
 
         self.current_record(cli_module, config_path)
         current_output, _ = cli_module.cmd_list()
         assert "differs from" not in current_output
 
-        record = self.record(
-            cli_module, revision="policy:000000000000", pid=os.getppid()
-        )
+        record = self.record(cli_module, revision="policy:000000000000", pid=os.getppid())
         self.write_record(cli_module, config_path, record)
         stale_output, _ = cli_module.cmd_list()
         short = disk["revision"].removeprefix("policy:")
@@ -2309,13 +2205,9 @@ class TestActivationFreshness:
             "Restart the gateway and active sessions." in stale_output
         )
 
-    def test_activation_freshness_validate_notice_only_when_stale(
-        self, cli_module, hermes_home
-    ):
+    def test_activation_freshness_validate_notice_only_when_stale(self, cli_module, hermes_home):
         config_path = self.config_path(hermes_home)
-        self.write_policy(
-            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
-        )
+        self.write_policy(config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}])
 
         self.current_record(cli_module, config_path)
         current_output, _ = cli_module.cmd_validate()
@@ -2329,13 +2221,9 @@ class TestActivationFreshness:
         stale_output, _ = cli_module.cmd_validate()
         assert "differs from 1 running process(es)" in stale_output
 
-    def test_activation_freshness_logs_notice_only_when_stale(
-        self, cli_module, hermes_home
-    ):
+    def test_activation_freshness_logs_notice_only_when_stale(self, cli_module, hermes_home):
         config_path = self.config_path(hermes_home)
-        self.write_policy(
-            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
-        )
+        self.write_policy(config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}])
         log_dir = hermes_home / "logs"
         log_dir.mkdir()
         (log_dir / "hermes.log").write_text(
@@ -2350,9 +2238,7 @@ class TestActivationFreshness:
         self.write_record(
             cli_module,
             config_path,
-            self.record(
-                cli_module, revision="policy:000000000000", pid=os.getppid()
-            ),
+            self.record(cli_module, revision="policy:000000000000", pid=os.getppid()),
         )
         _output, footer, exit_code = cli_module.cmd_logs()
 
@@ -2361,9 +2247,7 @@ class TestActivationFreshness:
 
     def test_activation_freshness_test_preview_unknown(self, cli_module, hermes_home):
         config_path = self.config_path(hermes_home)
-        self.write_policy(
-            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
-        )
+        self.write_policy(config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}])
         disk = self.disk(cli_module)
         short = disk["revision"].removeprefix("policy:")
 
@@ -2376,9 +2260,7 @@ class TestActivationFreshness:
 
     def test_activation_freshness_test_preview_stale_count(self, cli_module, hermes_home):
         config_path = self.config_path(hermes_home)
-        self.write_policy(
-            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
-        )
+        self.write_policy(config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}])
         self.write_record(
             cli_module,
             config_path,
@@ -2389,13 +2271,9 @@ class TestActivationFreshness:
 
         assert "1 running process(es) hold older policy." in _plain(output)
 
-    def test_activation_freshness_write_reminder_names_stale(
-        self, cli_module, hermes_home
-    ):
+    def test_activation_freshness_write_reminder_names_stale(self, cli_module, hermes_home):
         config_path = self.config_path(hermes_home)
-        self.write_policy(
-            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
-        )
+        self.write_policy(config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}])
         self.write_record(
             cli_module,
             config_path,
@@ -2406,14 +2284,10 @@ class TestActivationFreshness:
 
         assert "1 running process(es) still hold policy 123456789abc." in reminder
 
-    def test_activation_freshness_profile_label_is_reported(
-        self, cli_module, hermes_home
-    ):
+    def test_activation_freshness_profile_label_is_reported(self, cli_module, hermes_home):
         """A record from another profile in the same config path keeps its label."""
         config_path = self.config_path(hermes_home)
-        self.write_policy(
-            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
-        )
+        self.write_policy(config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}])
         self.current_record(cli_module, config_path)
         self.write_record(
             cli_module,
@@ -2430,13 +2304,9 @@ class TestActivationFreshness:
 
         assert "(work)" in output
 
-    def test_activation_freshness_read_only_commands_do_not_write(
-        self, cli_module, hermes_home
-    ):
+    def test_activation_freshness_read_only_commands_do_not_write(self, cli_module, hermes_home):
         config_path = self.config_path(hermes_home)
-        self.write_policy(
-            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
-        )
+        self.write_policy(config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}])
         log_dir = hermes_home / "logs"
         log_dir.mkdir()
         (log_dir / "hermes.log").write_text(
@@ -2459,9 +2329,7 @@ class TestActivationFreshness:
 
         assert target.read_bytes() == before_bytes
         assert target.stat().st_mtime_ns == before_mtime
-        assert sorted(p.name for p in act.activation_dir(config_path).iterdir()) == (
-            before_entries
-        )
+        assert sorted(p.name for p in act.activation_dir(config_path).iterdir()) == (before_entries)
 
 
 # ---------------------------------------------------------------------------
@@ -2497,9 +2365,7 @@ class TestIncompletePolicySurfaces:
     def test_test_command_warns_when_policy_incomplete(self, cli_module, hermes_home):
         config_path = self.config_path(hermes_home)
         config_path.mkdir(parents=True)
-        (config_path / "00-test.yaml").write_text(
-            "patterns: [unclosed\n", encoding="utf-8"
-        )
+        (config_path / "00-test.yaml").write_text("patterns: [unclosed\n", encoding="utf-8")
 
         output, exit_code = cli_module.cmd_test("echo hi")
 
@@ -2522,7 +2388,5 @@ class TestIncompletePolicySurfaces:
         )
 
         assert exit_code == 0, output
-        policy = sys.modules["hermes_plugins.config"].load_config(
-            force=True, integrity_check=False
-        )
+        policy = sys.modules["hermes_plugins.config"].load_config(force=True, integrity_check=False)
         assert [entry["pattern"] for entry in policy["patterns"]] == ["(?i)echo"]

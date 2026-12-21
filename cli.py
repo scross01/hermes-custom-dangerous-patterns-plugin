@@ -103,8 +103,7 @@ def cmd_list(
             indexed = [
                 (idx, e)
                 for idx, e in indexed
-                if term in e.get("description", "").lower()
-                or term in e.get("pattern", "").lower()
+                if term in e.get("description", "").lower() or term in e.get("pattern", "").lower()
             ]
 
         if not indexed:
@@ -315,8 +314,7 @@ def cmd_test(
             add(approval_message(authoritative[0], command))
             add("\n")
             add(
-                "+ harness adds '<terminal> (plugin approval rule)' and the "
-                "approval actions",
+                "+ harness adds '<terminal> (plugin approval rule)' and the approval actions",
                 "muted",
             )
             add("\n")
@@ -462,8 +460,7 @@ def _assemble_test_output(pieces: list[tuple[Any, str | None]]) -> str | Text:
         from rich.text import Text
     except ImportError:
         return "".join(
-            fragment if isinstance(fragment, str) else fragment.plain
-            for fragment, _style in pieces
+            fragment if isinstance(fragment, str) else fragment.plain for fragment, _style in pieces
         )
 
     output = Text()
@@ -1071,9 +1068,7 @@ def _toggle_interactive(
     if not visible_entries:
         from .display import Output
 
-        out = Output().add(
-            f"All patterns are already {action_past}. Nothing to {action}.", "dim"
-        )
+        out = Output().add(f"All patterns are already {action_past}. Nothing to {action}.", "dim")
         out.add("\n")
         return out.render(), 0
 
@@ -1098,9 +1093,7 @@ def _toggle_interactive(
         from .display import Output
 
         return (
-            Output()
-            .add(f"Invalid index: {idx}. Valid range: visible pattern indices.\n")
-            .render(),
+            Output().add(f"Invalid index: {idx}. Valid range: visible pattern indices.\n").render(),
             1,
         )
 
@@ -1161,9 +1154,7 @@ def _toggle_interactive(
 
     from .display import Output
 
-    out = Output().add(
-        f"\u2713 {action_past.capitalize()} {type_label} pattern [{idx}]: "
-    )
+    out = Output().add(f"\u2713 {action_past.capitalize()} {type_label} pattern [{idx}]: ")
     out.add(f'"{entry["description"]}"\n')
     out.extend(_config_update_reminder())
     return out.render(), 0
@@ -1231,9 +1222,7 @@ def cmd_validate(
         lines.append(check("YAML syntax: valid"))
 
     if schema_errors:
-        lines.append(
-            cross(f"Schema: {len(schema_errors)} rejected section/entry diagnostic(s)")
-        )
+        lines.append(cross(f"Schema: {len(schema_errors)} rejected section/entry diagnostic(s)"))
     elif source_errors:
         # Neutral statement: a failing report must not carry a success claim.
         lines.append(muted("Schema: no rejected entries in loaded sources"))
@@ -1246,9 +1235,7 @@ def cmd_validate(
     deny_count = len(validated.get("deny_patterns", []))
 
     lines.append(Output())
-    lines.append(
-        muted(f"Survivors: {block_count} block, {allow_count} allow, {deny_count} deny")
-    )
+    lines.append(muted(f"Survivors: {block_count} block, {allow_count} allow, {deny_count} deny"))
 
     for title, group, mark in (
         ("Errors", errors, cross),
@@ -1291,11 +1278,7 @@ def cmd_validate(
             )
         )
         lines.append(Output())
-        lines.append(
-            Output()
-            .add("Result: VALID", "bold green")
-            .add(" — config is well-formed")
-        )
+        lines.append(Output().add("Result: VALID", "bold green").add(" — config is well-formed"))
     else:
         lines.append(
             Output()
@@ -1399,9 +1382,7 @@ def cmd_info(check: bool = False) -> tuple[str | Text, int]:
     disk: dict[str, Any] | None = None
     if inspection.complete:
         disk = identities_for_config(config)
-        lines.append(
-            muted(f"  Disk policy revision: {short_revision(disk['revision'])}")
-        )
+        lines.append(muted(f"  Disk policy revision: {short_revision(disk['revision'])}"))
     else:
         error_count = sum(
             1 for diagnostic in inspection.diagnostics if diagnostic.severity == "error"
@@ -1457,9 +1438,7 @@ def cmd_info(check: bool = False) -> tuple[str | Text, int]:
         content_files = _config_content_files(config_path)
         mtime = max(os.path.getmtime(str(p)) for p in content_files)
         lines.append(
-            muted(
-                f"  Last changed: {datetime.fromtimestamp(mtime).strftime('%Y-%m-%d %H:%M:%S')}"
-            )
+            muted(f"  Last changed: {datetime.fromtimestamp(mtime).strftime('%Y-%m-%d %H:%M:%S')}")
         )
     except OSError:
         lines.append(muted("  Last changed: unavailable"))
@@ -1553,9 +1532,7 @@ def cmd_info(check: bool = False) -> tuple[str | Text, int]:
 
     if not classified:
         lines.append(Output().add("  ? ", "muted").add("Activation: unknown", "warning"))
-        lines.append(
-            muted("    No live process has recorded loading this policy.")
-        )
+        lines.append(muted("    No live process has recorded loading this policy."))
     else:
         order = {"current": 0, "stale": 1, "unverified": 2}
         for record in sorted(classified, key=lambda r: (order[r["state"]], r["pid"])):
@@ -1577,22 +1554,18 @@ def cmd_info(check: bool = False) -> tuple[str | Text, int]:
                 if record["missing"]:
                     lines.append(
                         Output().add(
-                            f"      does not enforce {record['missing']} rule(s) "
-                            "present on disk",
+                            f"      does not enforce {record['missing']} rule(s) present on disk",
                             "warning",
                         )
                     )
                 if record["extra"]:
                     lines.append(
                         Output().add(
-                            f"      still enforces {record['extra']} rule(s) "
-                            "removed from disk",
+                            f"      still enforces {record['extra']} rule(s) removed from disk",
                             "muted",
                         )
                     )
-                lines.append(
-                    muted("      Restart the gateway and any active CLI/TUI sessions.")
-                )
+                lines.append(muted("      Restart the gateway and any active CLI/TUI sessions."))
             else:
                 line = Output().add("  ? ", "muted")
                 line.add(f"pid {record['pid']} ({record['profile']})")
@@ -1901,8 +1874,7 @@ def _add_interactive(
                         from .display import Output
 
                         return Output().add(
-                            f"Error: could not convert glob to a regex: {exc}\n"
-                            "Pattern not added.\n"
+                            f"Error: could not convert glob to a regex: {exc}\nPattern not added.\n"
                         ).render(), 1
                     print(f"Generated regex: {pattern}")
                     confirm2 = input("Accept generated regex? [Y/n/edit]: ").strip().lower()
@@ -2216,8 +2188,7 @@ def _protected_add_conflict(
             if not isinstance(section, list):
                 continue
             if any(
-                isinstance(item, dict) and _entry_identity(item) == identity
-                for item in section
+                isinstance(item, dict) and _entry_identity(item) == identity for item in section
             ):
                 last_position = position
         # Appending in the winning file wins ties: the new entry is last there.
@@ -2290,9 +2261,7 @@ def _add_noninteractive(
     # Protected-rule guard (plan 057/061): evaluate before any write, including
     # dry run, so the preview can never promise a write the real command
     # refuses. --force is the only override.
-    conflict = _protected_add_conflict(
-        config, config_path, section_key, entry, target_file
-    )
+    conflict = _protected_add_conflict(config, config_path, section_key, entry, target_file)
     if conflict and not force:
         from .display import Output
 
@@ -2336,9 +2305,7 @@ def _add_noninteractive(
         prior_entries = list(config.get(section_key) or [])
         clean_entry = _clean_for_serialization([entry])[0]
         try:
-            append_to_yaml_file(
-                clean_entry, target_path, section_key, expected_revision=revision
-            )
+            append_to_yaml_file(clean_entry, target_path, section_key, expected_revision=revision)
         except OSError as exc:
             from .display import Output
 
@@ -2875,11 +2842,7 @@ def _format_builtins(
     lines = [Output().add("BUILT-IN patterns (Hermes):", "bold cyan")]
     builtins = _get_builtin_patterns()
     if builtins is None:
-        lines.append(
-            Output().add(
-                "  (built-in patterns unavailable — run inside Hermes)", "muted"
-            )
-        )
+        lines.append(Output().add("  (built-in patterns unavailable — run inside Hermes)", "muted"))
         return lines
 
     shown = 0
@@ -2900,9 +2863,7 @@ def _format_builtins(
             .add(f" {desc}")
         )
     if shown == 0:
-        lines.append(
-            Output().add("  (no built-in patterns match the filter)", "muted")
-        )
+        lines.append(Output().add("  (no built-in patterns match the filter)", "muted"))
     return lines
 
 
@@ -3053,9 +3014,7 @@ def _stale_activation_note(config_path: Path | None = None) -> Output | None:
 
     from .activation import short_revision
 
-    revisions = ", ".join(
-        sorted({short_revision(record["revision"]) for record in stale})
-    )
+    revisions = ", ".join(sorted({short_revision(record["revision"]) for record in stale}))
     return Output().add(
         f"{len(stale)} running process(es) still hold policy {revisions}.", "warning"
     )
@@ -3297,8 +3256,7 @@ def register_cli(subparser: argparse.ArgumentParser) -> None:
     add_p.add_argument(
         "--force",
         action="store_true",
-        help="Override the protected-rule guard (may drop protection or "
-        "disable a protected rule)",
+        help="Override the protected-rule guard (may drop protection or disable a protected rule)",
     )
     add_p.add_argument(
         "--dry-run",

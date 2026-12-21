@@ -25,9 +25,7 @@ from ruamel.yaml import YAML
 # the inline literals they replaced. Loaded through ruamel.yaml: it is the
 # plugin's only declared YAML dependency, so tests must not lean on PyYAML.
 _SCAN_SAFE = YAML(typ="safe").load(
-    (Path(__file__).parent / "fixtures" / "scan_safe_patterns.yaml").read_text(
-        encoding="utf-8"
-    )
+    (Path(__file__).parent / "fixtures" / "scan_safe_patterns.yaml").read_text(encoding="utf-8")
 )
 
 
@@ -368,9 +366,7 @@ def test_global_index_filtered_views_keep_global_numbers(monkeypatch, cli_module
 def test_global_index_enumeration_does_not_mutate_config(cli_module):
     """The shared enumerator is read-only and yields the flat mutation order."""
     config = _four_entry_config()
-    snapshot = {
-        key: [dict(entry) for entry in entries] for key, entries in config.items()
-    }
+    snapshot = {key: [dict(entry) for entry in entries] for key, entries in config.items()}
 
     ordered = cli_module._ordered_entries(config)
 
@@ -393,10 +389,10 @@ def test_global_index_enumeration_does_not_mutate_config(cli_module):
 
 def test_global_index_enumerator_tolerates_missing_sections(cli_module):
     """A partial config still enumerates in block/allow/deny order."""
-    ordered = cli_module._ordered_entries(
-        {"deny_patterns": [{"pattern": "x", "description": "X"}]}
-    )
+    ordered = cli_module._ordered_entries({"deny_patterns": [{"pattern": "x", "description": "X"}]})
     assert [(section, idx) for section, idx, _ in ordered] == [("deny_patterns", 1)]
+
+
 # ---------------------------------------------------------------------------
 # cmd_test tests
 # ---------------------------------------------------------------------------
@@ -446,9 +442,7 @@ def test_cmd_test_no_patterns(monkeypatch, cli_module, tmp_path):
     # A readable-but-empty built-in table is what "no built-ins matched" means.
     # Without this the table is UNREADABLE here, and PASS would be an overclaim
     # -- the distinction this test previously got wrong.
-    monkeypatch.setattr(
-        cli_module, "_check_builtins_for_test", lambda command, verbose: []
-    )
+    monkeypatch.setattr(cli_module, "_check_builtins_for_test", lambda command, verbose: [])
 
     output, exit_code = cli_module.cmd_test("echo hello")
 
@@ -514,9 +508,7 @@ def _stub_test_command(monkeypatch, cli_module, *, allow=None, block=None, deny=
             "deny_patterns": [],
         },
     )
-    monkeypatch.setattr(
-        sys.modules["hermes_plugins.patterns"], "compile_all", lambda config: None
-    )
+    monkeypatch.setattr(sys.modules["hermes_plugins.patterns"], "compile_all", lambda config: None)
     monkeypatch.setattr(
         sys.modules["hermes_plugins.patterns"],
         "is_deny_pattern",
@@ -538,9 +530,7 @@ def _stub_test_command(monkeypatch, cli_module, *, allow=None, block=None, deny=
     )
     # find_block_match is the runtime's authoritative selection; give it the
     # same compiled rules instead of replacing it with all-match data.
-    monkeypatch.setattr(
-        sys.modules["hermes_plugins.patterns"], "_block_compiled", block_patterns
-    )
+    monkeypatch.setattr(sys.modules["hermes_plugins.patterns"], "_block_compiled", block_patterns)
 
 
 def test_cmd_test_never_reports_allow_verdict(monkeypatch, cli_module, tmp_path):
@@ -587,9 +577,7 @@ def test_cmd_test_reports_block_verdict_despite_allow_match(monkeypatch, cli_mod
 
 def test_cmd_test_reports_pass_despite_allow_match(monkeypatch, cli_module, tmp_path):
     """Only a retired allow pattern matches -> PASS, because nothing gates it."""
-    _stub_test_command(
-        monkeypatch, cli_module, allow=(r"\bvultr\b", "Read-only Vultr")
-    )
+    _stub_test_command(monkeypatch, cli_module, allow=(r"\bvultr\b", "Read-only Vultr"))
 
     output, exit_code = cli_module.cmd_test("vultr account info", skip_builtins=True)
 
@@ -872,9 +860,7 @@ def test_init_destination_custom_directory(monkeypatch, cli_module, tmp_path):
     assert not (tmp_path / "custom-dangerous-patterns").exists()
 
 
-def test_init_destination_missing_yaml_path_refused(
-    monkeypatch, cli_module, tmp_path
-):
+def test_init_destination_missing_yaml_path_refused(monkeypatch, cli_module, tmp_path):
     """A missing YAML-shaped destination is refused before mkdir."""
     config_path = tmp_path / "policy.yaml"
     _patch_init_resolver(monkeypatch, config_path)
@@ -888,9 +874,7 @@ def test_init_destination_missing_yaml_path_refused(
     assert not (tmp_path / "custom-dangerous-patterns").exists()
 
 
-def test_init_destination_existing_file_refused(
-    monkeypatch, cli_module, tmp_path
-):
+def test_init_destination_existing_file_refused(monkeypatch, cli_module, tmp_path):
     """An existing file destination is refused with its bytes untouched."""
     config_path = tmp_path / "policy.yaml"
     config_path.write_text("patterns: []\n", encoding="utf-8")
@@ -905,9 +889,7 @@ def test_init_destination_existing_file_refused(
     assert not (tmp_path / "custom-dangerous-patterns").exists()
 
 
-def test_init_destination_existing_file_refused_even_with_force(
-    monkeypatch, cli_module, tmp_path
-):
+def test_init_destination_existing_file_refused_even_with_force(monkeypatch, cli_module, tmp_path):
     """--force does not bypass the file-destination refusal."""
     config_path = tmp_path / "policy.yaml"
     config_path.write_text("patterns: []\n", encoding="utf-8")
@@ -921,9 +903,7 @@ def test_init_destination_existing_file_refused_even_with_force(
     assert not (tmp_path / "custom-dangerous-patterns").exists()
 
 
-def test_init_destination_directory_with_yaml_name(
-    monkeypatch, cli_module, tmp_path
-):
+def test_init_destination_directory_with_yaml_name(monkeypatch, cli_module, tmp_path):
     """An existing directory wins over suffix-based inference."""
     dir_path = tmp_path / "policy.yaml"
     dir_path.mkdir()
@@ -950,9 +930,7 @@ def test_init_destination_symlink_refused(monkeypatch, cli_module, tmp_path):
     assert link.is_symlink()
 
 
-def test_legacy_migration_init_refuses_unmigrated_sibling(
-    monkeypatch, cli_module, tmp_path
-):
+def test_legacy_migration_init_refuses_unmigrated_sibling(monkeypatch, cli_module, tmp_path):
     """An un-migrated sibling is refused before init changes combined policy."""
     hermes = tmp_path / ".hermes"
     hermes.mkdir()
@@ -971,9 +949,7 @@ def test_legacy_migration_init_refuses_unmigrated_sibling(
     assert sibling.read_bytes() == before
 
 
-def test_init_destination_writer_failure_not_success(
-    monkeypatch, cli_module, tmp_path
-):
+def test_init_destination_writer_failure_not_success(monkeypatch, cli_module, tmp_path):
     """A writer failure returns status 1 and never announces success."""
     dir_path = tmp_path / "policy"
     _patch_init_resolver(monkeypatch, dir_path)
@@ -989,9 +965,7 @@ def test_init_destination_writer_failure_not_success(
     assert "disk full (simulated)" in output
 
 
-def test_init_destination_mkdir_failure_reports_error(
-    monkeypatch, cli_module, tmp_path
-):
+def test_init_destination_mkdir_failure_reports_error(monkeypatch, cli_module, tmp_path):
     """A destination below a regular file reports failure instead of raising."""
     blocker = tmp_path / "blocker"
     blocker.write_text("not a directory\n", encoding="utf-8")
@@ -1004,9 +978,7 @@ def test_init_destination_mkdir_failure_reports_error(
     assert str(dir_path) in output
 
 
-def test_init_destination_parser_dispatch(
-    monkeypatch, cli_module, tmp_path, capsys
-):
+def test_init_destination_parser_dispatch(monkeypatch, cli_module, tmp_path, capsys):
     """The parser adapter reports the refusal status and final output."""
     config_path = tmp_path / "policy.yaml"
     config_path.write_text("patterns: []\n", encoding="utf-8")
@@ -1032,7 +1004,8 @@ def test_cmd_validate_glob_mismatch_warning(cli_module, tmp_path):
     config_path.write_text(
         "patterns:\n"
         "  - glob: 'echo hello'\n"
-        r"    pattern: '\becho\s+world\b'" "\n"
+        r"    pattern: '\becho\s+world\b'"
+        "\n"
         "    description: 'Mismatch test'\n",
         encoding="utf-8",
     )
@@ -1066,7 +1039,8 @@ def test_cmd_validate_no_glob_no_warning(cli_module, tmp_path):
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
         "patterns:\n"
-        r"  - pattern: '\becho\s+hello\b'" "\n"
+        r"  - pattern: '\becho\s+hello\b'"
+        "\n"
         "    description: 'No glob here'\n",
         encoding="utf-8",
     )
@@ -1118,9 +1092,7 @@ def test_validate_report_valid_empty_directory(cli_module, tmp_path):
     ["", "just-a-string\n", "- one\n- two\n"],
     ids=["empty-document", "scalar-document", "list-document"],
 )
-def test_validate_report_non_mapping_documents_are_invalid(
-    cli_module, tmp_path, text
-):
+def test_validate_report_non_mapping_documents_are_invalid(cli_module, tmp_path, text):
     """Empty or non-mapping YAML documents stay invalid, unlike {}."""
     path = tmp_path / "config.yaml"
     path.write_text(text, encoding="utf-8")
@@ -1181,9 +1153,7 @@ def test_validate_report_mixed_valid_invalid_entries(cli_module, tmp_path):
 
     # The tolerant runtime view still exposes the valid survivor.
     report = sys.modules["hermes_plugins.config"].inspect_config(path)
-    assert [entry["description"] for entry in report.config["patterns"]] == [
-        "valid [TEST] entry"
-    ]
+    assert [entry["description"] for entry in report.config["patterns"]] == ["valid [TEST] entry"]
     assert report.complete is False
 
 
@@ -1211,9 +1181,7 @@ def test_validate_report_warnings_only_is_valid(cli_module, tmp_path):
     assert "Result: VALID" in output
 
 
-def test_validate_report_invalid_glob_beside_valid_entry(
-    monkeypatch, cli_module, tmp_path
-):
+def test_validate_report_invalid_glob_beside_valid_entry(monkeypatch, cli_module, tmp_path):
     """A failed glob conversion is attributed; the valid neighbor survives."""
     path = _write_config_yaml(
         tmp_path,
@@ -1225,9 +1193,7 @@ def test_validate_report_invalid_glob_beside_valid_entry(
         },
     )
     patterns_mod = sys.modules["hermes_plugins.patterns"]
-    monkeypatch.setattr(
-        patterns_mod, "glob_to_regex", _raising(RecursionError("bounded"))
-    )
+    monkeypatch.setattr(patterns_mod, "glob_to_regex", _raising(RecursionError("bounded")))
 
     output, exit_code = cli_module.cmd_validate(path=str(path))
 
@@ -1254,9 +1220,7 @@ def test_validate_report_nonconvertible_glob_keeps_explicit_pattern(
         },
     )
     patterns_mod = sys.modules["hermes_plugins.patterns"]
-    monkeypatch.setattr(
-        patterns_mod, "glob_to_regex", _raising(RecursionError("bounded"))
-    )
+    monkeypatch.setattr(patterns_mod, "glob_to_regex", _raising(RecursionError("bounded")))
 
     output, exit_code = cli_module.cmd_validate(path=str(path))
 
@@ -1344,9 +1308,7 @@ def test_validate_report_writes_nothing(cli_module, tmp_path):
     assert exit_code == 0
     assert path.read_text(encoding="utf-8") == before
     assert not (tmp_path / ".custom-patterns-hash").exists()
-    assert [entry.name for entry in tmp_path.iterdir() if entry.name != "home"] == [
-        "config.yaml"
-    ]
+    assert [entry.name for entry in tmp_path.iterdir() if entry.name != "home"] == ["config.yaml"]
 
 
 # ---------------------------------------------------------------------------
@@ -1372,9 +1334,7 @@ def test_build_minimal_starter_config(cli_module):
     assert all(p["group"] == "testing" for p in config["deny_patterns"])
 
 
-def test_starter_config_does_not_trip_allow_retirement_notice(
-    cli_module, monkeypatch, tmp_path
-):
+def test_starter_config_does_not_trip_allow_retirement_notice(cli_module, monkeypatch, tmp_path):
     """A brand-new `init` must not emit the CRITICAL allow-retirement notice.
 
     allow_pattern_retirement_notice() fires on ANY allow entry -- disabled
@@ -1445,9 +1405,7 @@ def _write_plugin_log(log_dir: Path, message: str = "loaded patterns") -> Path:
     return log_file
 
 
-def test_cli_result_contract_logs_missing_directory(
-    cli_module, monkeypatch, tmp_path, capsys
-):
+def test_cli_result_contract_logs_missing_directory(cli_module, monkeypatch, tmp_path, capsys):
     """A missing log directory yields a triple and exit 1, not an unpack error."""
     logs_mod = _logs_module(cli_module)
     missing = tmp_path / "missing-logs"
@@ -1459,9 +1417,7 @@ def test_cli_result_contract_logs_missing_directory(
     assert "log directory not found" in capsys.readouterr().out.lower()
 
 
-def test_cli_result_contract_logs_empty_directory(
-    cli_module, monkeypatch, tmp_path, capsys
-):
+def test_cli_result_contract_logs_empty_directory(cli_module, monkeypatch, tmp_path, capsys):
     """An empty log directory yields a triple and exit 1."""
     logs_mod = _logs_module(cli_module)
     empty = tmp_path / "logs"
@@ -1492,9 +1448,7 @@ def test_cli_result_contract_logs_unrelated_file_no_entries(
     assert "Sources:" in out
 
 
-def test_cli_result_contract_logs_filtered_empty(
-    cli_module, monkeypatch, tmp_path, capsys
-):
+def test_cli_result_contract_logs_filtered_empty(cli_module, monkeypatch, tmp_path, capsys):
     """A level filter that hides every entry still dispatches Text output."""
     logs_mod = _logs_module(cli_module)
     log_dir = tmp_path / "logs"
@@ -1508,9 +1462,7 @@ def test_cli_result_contract_logs_filtered_empty(
     assert "No plugin-specific log entries found." in out
 
 
-def test_cli_result_contract_logs_normal_text_and_footer(
-    cli_module, monkeypatch, tmp_path, capsys
-):
+def test_cli_result_contract_logs_normal_text_and_footer(cli_module, monkeypatch, tmp_path, capsys):
     """A normal logs run emits the joined Text payload and the footer."""
     logs_mod = _logs_module(cli_module)
     log_dir = tmp_path / "logs"
@@ -1527,9 +1479,7 @@ def test_cli_result_contract_logs_normal_text_and_footer(
     assert "agent.log" in out
 
 
-def test_cli_result_contract_logs_follow_early_return(
-    cli_module, monkeypatch, tmp_path, capsys
-):
+def test_cli_result_contract_logs_follow_early_return(cli_module, monkeypatch, tmp_path, capsys):
     """Follow returns the empty triple without starting an unbounded loop."""
     logs_mod = _logs_module(cli_module)
     log_dir = tmp_path / "logs"
@@ -1675,7 +1625,7 @@ def test_get_builtin_patterns_none_when_unavailable(cli_module, monkeypatch):
 
 
 def test_format_builtins_distinguishes_unavailable_from_empty(cli_module, monkeypatch):
-    """"Unavailable" and "no patterns match the filter" are different answers."""
+    """ "Unavailable" and "no patterns match the filter" are different answers."""
     monkeypatch.setattr(cli_module, "_get_builtin_patterns", lambda: None)
     unavailable = "\n".join(_rendered(cli_module._format_builtins()))
     assert "unavailable" in unavailable.lower()
@@ -1883,12 +1833,11 @@ def _wire_cmd_test(monkeypatch, cli_module, block_pattern=r"\bvultr\b"):
             "deny_patterns": [],
         },
     )
-    monkeypatch.setattr(sys.modules["hermes_plugins.patterns"], "compile_all",
-                        lambda config: None)
-    monkeypatch.setattr(sys.modules["hermes_plugins.patterns"], "is_deny_pattern",
-                        lambda cmd: None)
-    monkeypatch.setattr(sys.modules["hermes_plugins.patterns"], "is_allow_pattern",
-                        lambda cmd: None)
+    monkeypatch.setattr(sys.modules["hermes_plugins.patterns"], "compile_all", lambda config: None)
+    monkeypatch.setattr(sys.modules["hermes_plugins.patterns"], "is_deny_pattern", lambda cmd: None)
+    monkeypatch.setattr(
+        sys.modules["hermes_plugins.patterns"], "is_allow_pattern", lambda cmd: None
+    )
     compiled = _re.compile(block_pattern, _re.IGNORECASE | _re.DOTALL)
     monkeypatch.setattr(
         sys.modules["hermes_plugins.patterns"],
@@ -1901,9 +1850,7 @@ def _wire_cmd_test(monkeypatch, cli_module, block_pattern=r"\bvultr\b"):
     )
 
 
-def test_cmd_test_reports_unknown_when_builtins_unreadable(
-    monkeypatch, cli_module, tmp_path
-):
+def test_cmd_test_reports_unknown_when_builtins_unreadable(monkeypatch, cli_module, tmp_path):
     """Cannot-ask must never be rendered as PASS.
 
     `_check_builtins_for_test()` returns None when Hermes's table cannot be
@@ -1913,8 +1860,7 @@ def test_cmd_test_reports_unknown_when_builtins_unreadable(
     output printed three lines earlier.
     """
     _wire_cmd_test(monkeypatch, cli_module, block_pattern=r"\bnothing-matches-this\b")
-    monkeypatch.setattr(cli_module, "_check_builtins_for_test",
-                        lambda command, verbose: None)
+    monkeypatch.setattr(cli_module, "_check_builtins_for_test", lambda command, verbose: None)
 
     output, _rc = cli_module.cmd_test("rm -rf /")
 
@@ -1927,13 +1873,10 @@ def test_cmd_test_reports_unknown_when_builtins_unreadable(
     assert "built-in patterns unavailable" in output
 
 
-def test_cmd_test_still_reports_block_match_without_builtins(
-    monkeypatch, cli_module, tmp_path
-):
+def test_cmd_test_still_reports_block_match_without_builtins(monkeypatch, cli_module, tmp_path):
     """A custom match is still knowable when the built-ins are unreadable."""
     _wire_cmd_test(monkeypatch, cli_module)
-    monkeypatch.setattr(cli_module, "_check_builtins_for_test",
-                        lambda command, verbose: None)
+    monkeypatch.setattr(cli_module, "_check_builtins_for_test", lambda command, verbose: None)
 
     output, _rc = cli_module.cmd_test("vultr instance delete")
 
@@ -1951,8 +1894,9 @@ def test_cmd_test_skip_builtins_still_reports_pass(monkeypatch, cli_module, tmp_
     claimed to have consulted the built-ins.
     """
     _wire_cmd_test(monkeypatch, cli_module, block_pattern=r"\bnothing-matches-this\b")
-    monkeypatch.setattr(cli_module, "_check_builtins_for_test",
-                        lambda command, verbose: ["Recursive delete"])
+    monkeypatch.setattr(
+        cli_module, "_check_builtins_for_test", lambda command, verbose: ["Recursive delete"]
+    )
 
     output, _rc = cli_module.cmd_test("echo hi", skip_builtins=True)
 
@@ -2012,9 +1956,7 @@ def _patch_add_config(monkeypatch, config_path):
     )
     writes: list[tuple] = []
     monkeypatch.setattr(cfg, "save_config", lambda *a, **k: writes.append(("save", a, k)))
-    monkeypatch.setattr(
-        cfg, "append_to_yaml_file", lambda *a, **k: writes.append(("append", a, k))
-    )
+    monkeypatch.setattr(cfg, "append_to_yaml_file", lambda *a, **k: writes.append(("append", a, k)))
     return cfg, writes
 
 
@@ -2024,9 +1966,7 @@ def test_compiler_boundary_glob_add_direct_rejects_without_writing(
     """A conversion failure on --glob exits 1 and saves nothing."""
     _cfg, writes = _patch_add_config(monkeypatch, tmp_path / "config.yaml")
     patterns_mod = sys.modules["hermes_plugins.patterns"]
-    monkeypatch.setattr(
-        patterns_mod, "glob_to_regex", _raising(RecursionError("bounded"))
-    )
+    monkeypatch.setattr(patterns_mod, "glob_to_regex", _raising(RecursionError("bounded")))
 
     output, exit_code = cli_module.cmd_add(
         pattern_type="block", glob_str="echo {a,b}", description="bad glob"
@@ -2044,9 +1984,7 @@ def test_compiler_boundary_glob_add_target_rejects_without_writing(
     target_dir.mkdir()
     _cfg, writes = _patch_add_config(monkeypatch, target_dir)
     patterns_mod = sys.modules["hermes_plugins.patterns"]
-    monkeypatch.setattr(
-        patterns_mod, "glob_to_regex", _raising(OverflowError("bounded"))
-    )
+    monkeypatch.setattr(patterns_mod, "glob_to_regex", _raising(OverflowError("bounded")))
 
     output, exit_code = cli_module.cmd_add(
         pattern_type="block",
@@ -2060,14 +1998,10 @@ def test_compiler_boundary_glob_add_target_rejects_without_writing(
     assert not (target_dir / "extra.yaml").exists()
 
 
-def test_compiler_boundary_glob_interactive_first_conversion(
-    monkeypatch, cli_module, tmp_path
-):
+def test_compiler_boundary_glob_interactive_first_conversion(monkeypatch, cli_module, tmp_path):
     """The first interactive conversion failure exits 1 without saving."""
     patterns_mod = sys.modules["hermes_plugins.patterns"]
-    monkeypatch.setattr(
-        patterns_mod, "glob_to_regex", _raising(RecursionError("bounded"))
-    )
+    monkeypatch.setattr(patterns_mod, "glob_to_regex", _raising(RecursionError("bounded")))
     answers = iter(["1", "echo {a,b}"])
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
 
@@ -2076,9 +2010,7 @@ def test_compiler_boundary_glob_interactive_first_conversion(
     assert "could not convert" in output
 
 
-def test_compiler_boundary_glob_interactive_retry(
-    monkeypatch, cli_module, tmp_path
-):
+def test_compiler_boundary_glob_interactive_retry(monkeypatch, cli_module, tmp_path):
     """A conversion failure on the retry exits 1 without saving."""
     patterns_mod = sys.modules["hermes_plugins.patterns"]
     calls = {"count": 0}
@@ -2099,9 +2031,7 @@ def test_compiler_boundary_glob_interactive_retry(
     assert calls["count"] == 2
 
 
-def test_compiler_boundary_glob_interactive_edit(
-    monkeypatch, cli_module, tmp_path
-):
+def test_compiler_boundary_glob_interactive_edit(monkeypatch, cli_module, tmp_path):
     """A conversion failure while editing the glob exits 1 without saving."""
     patterns_mod = sys.modules["hermes_plugins.patterns"]
     calls = {"count": 0}
@@ -2122,22 +2052,19 @@ def test_compiler_boundary_glob_interactive_edit(
     assert calls["count"] == 2
 
 
-def test_compiler_boundary_glob_validate_skips_comparison(
-    monkeypatch, cli_module, tmp_path
-):
+def test_compiler_boundary_glob_validate_skips_comparison(monkeypatch, cli_module, tmp_path):
     """validate warns and retains the stored pattern when comparison fails."""
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
         "patterns:\n"
         "  - glob: 'echo {a,b}'\n"
-        r"    pattern: '\becho\b'" "\n"
+        r"    pattern: '\becho\b'"
+        "\n"
         "    description: 'explicit wins'\n",
         encoding="utf-8",
     )
     patterns_mod = sys.modules["hermes_plugins.patterns"]
-    monkeypatch.setattr(
-        patterns_mod, "glob_to_regex", _raising(RecursionError("bounded"))
-    )
+    monkeypatch.setattr(patterns_mod, "glob_to_regex", _raising(RecursionError("bounded")))
 
     output, exit_code = cli_module.cmd_validate(path=str(config_path))
     assert exit_code == 0
@@ -2145,20 +2072,14 @@ def test_compiler_boundary_glob_validate_skips_comparison(
     assert "Result: VALID" in output
 
 
-def test_compiler_boundary_glob_unexpected_error_propagates(
-    monkeypatch, cli_module, tmp_path
-):
+def test_compiler_boundary_glob_unexpected_error_propagates(monkeypatch, cli_module, tmp_path):
     """A programming error in conversion is not turned into a CLI rejection."""
     _patch_add_config(monkeypatch, tmp_path / "config.yaml")
     patterns_mod = sys.modules["hermes_plugins.patterns"]
-    monkeypatch.setattr(
-        patterns_mod, "glob_to_regex", _raising(ValueError("programming error"))
-    )
+    monkeypatch.setattr(patterns_mod, "glob_to_regex", _raising(ValueError("programming error")))
 
     with pytest.raises(ValueError):
-        cli_module.cmd_add(
-            pattern_type="block", glob_str="echo hi", description="unexpected"
-        )
+        cli_module.cmd_add(pattern_type="block", glob_str="echo hi", description="unexpected")
 
 
 def test_compiler_boundary_add_noninteractive_rejects_oversized_repetition(
@@ -2232,9 +2153,7 @@ def test_compiler_boundary_interactive_retest_rejects_deep_nesting(
         return r"\becho\b" if calls["count"] == 1 else _DEEP_NESTING
 
     monkeypatch.setattr(patterns_mod, "glob_to_regex", convert)
-    answers = iter(
-        ["1", "echo hello", "y", "git status", "y", "deep glob", "desc", "", "", ""]
-    )
+    answers = iter(["1", "echo hello", "y", "git status", "y", "deep glob", "desc", "", "", ""])
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
 
     _output, exit_code = cli_module._add_interactive(
@@ -2244,9 +2163,7 @@ def test_compiler_boundary_interactive_retest_rejects_deep_nesting(
     assert writes == []
 
 
-def test_compiler_boundary_builtin_matching_skips_rejected_expression(
-    monkeypatch, cli_module
-):
+def test_compiler_boundary_builtin_matching_skips_rejected_expression(monkeypatch, cli_module):
     """A built-in expression the compiler rejects is skipped, not fatal."""
     monkeypatch.setattr(
         cli_module,
@@ -2284,9 +2201,7 @@ def _fail_save(monkeypatch) -> list[tuple]:
     return calls
 
 
-def test_atomic_persistence_toggle_failure_reports_no_success(
-    monkeypatch, cli_module, tmp_path
-):
+def test_atomic_persistence_toggle_failure_reports_no_success(monkeypatch, cli_module, tmp_path):
     directory = _atomic_policy_dir(tmp_path)
     monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(directory))
     calls = _fail_save(monkeypatch)
@@ -2299,15 +2214,15 @@ def test_atomic_persistence_toggle_failure_reports_no_success(
     assert len(calls) == 1
 
 
-def test_atomic_persistence_add_failure_reports_no_success(
-    monkeypatch, cli_module, tmp_path
-):
+def test_atomic_persistence_add_failure_reports_no_success(monkeypatch, cli_module, tmp_path):
     directory = _atomic_policy_dir(tmp_path)
     monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(directory))
     calls = _fail_save(monkeypatch)
 
     output, exit_code = cli_module.cmd_add(
-        pattern_type="block", pattern=r"\baws\b", description="AWS",
+        pattern_type="block",
+        pattern=r"\baws\b",
+        description="AWS",
     )
 
     assert exit_code == 1
@@ -2316,9 +2231,7 @@ def test_atomic_persistence_add_failure_reports_no_success(
     assert len(calls) == 1
 
 
-def test_atomic_persistence_remove_failure_reports_no_success(
-    monkeypatch, cli_module, tmp_path
-):
+def test_atomic_persistence_remove_failure_reports_no_success(monkeypatch, cli_module, tmp_path):
     directory = _atomic_policy_dir(tmp_path)
     monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(directory))
     calls = _fail_save(monkeypatch)
@@ -2331,9 +2244,7 @@ def test_atomic_persistence_remove_failure_reports_no_success(
     assert len(calls) == 1
 
 
-def test_atomic_persistence_dry_run_writes_nothing(
-    monkeypatch, cli_module, tmp_path
-):
+def test_atomic_persistence_dry_run_writes_nothing(monkeypatch, cli_module, tmp_path):
     directory = _atomic_policy_dir(tmp_path)
     monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(directory))
     source = directory / "10-source.yaml"
@@ -2346,17 +2257,21 @@ def test_atomic_persistence_dry_run_writes_nothing(
     monkeypatch.setattr(cfg, "save_config", forbid)
     monkeypatch.setattr(cfg, "append_to_yaml_file", forbid)
 
-    assert cli_module.cmd_add(
-        pattern_type="block", pattern=r"\baws\b", description="AWS", dry_run=True,
-    )[1] == 0
+    assert (
+        cli_module.cmd_add(
+            pattern_type="block",
+            pattern=r"\baws\b",
+            description="AWS",
+            dry_run=True,
+        )[1]
+        == 0
+    )
     assert cli_module.cmd_remove(target="1", dry_run=True, force=True)[1] == 0
     assert cli_module.cmd_disable(target="1", dry_run=True)[1] == 0
     assert source.read_bytes() == before
 
 
-def test_atomic_persistence_init_failure_preserves_existing(
-    monkeypatch, cli_module, tmp_path
-):
+def test_atomic_persistence_init_failure_preserves_existing(monkeypatch, cli_module, tmp_path):
     dir_path = tmp_path / "policy"
     dir_path.mkdir()
     target = dir_path / "00-test.yaml"
@@ -2377,9 +2292,7 @@ def test_atomic_persistence_init_failure_preserves_existing(
     assert target.read_text(encoding="utf-8") == "old\n"
 
 
-def test_legacy_migration_remove_fallback_refuses_and_preserves(
-    monkeypatch, cli_module, tmp_path
-):
+def test_legacy_migration_remove_fallback_refuses_and_preserves(monkeypatch, cli_module, tmp_path):
     legacy = tmp_path / "cfg"
     legacy.write_text(
         "patterns:\n  - pattern: '\\becho\\b'\n    description: Echo\n",
@@ -2395,9 +2308,7 @@ def test_legacy_migration_remove_fallback_refuses_and_preserves(
     assert legacy.read_bytes() == before
 
 
-def test_atomic_persistence_init_writers_use_primitive(
-    monkeypatch, cli_module, tmp_path
-):
+def test_atomic_persistence_init_writers_use_primitive(monkeypatch, cli_module, tmp_path):
     cfg = sys.modules["hermes_plugins.config"]
     seen: list[Path] = []
     monkeypatch.setattr(
@@ -2502,9 +2413,7 @@ def test_preview_parity_first_match_is_variant_first(
         "raw": (_compiled("raw-only"), "Rule B"),
     }
     ordered = [rules[name] for name in rule_order]
-    variants = [
-        "raw-only" if name == "raw" else "normalized-only" for name in variant_order
-    ]
+    variants = ["raw-only" if name == "raw" else "normalized-only" for name in variant_order]
     monkeypatch.setattr(patterns_mod, "get_block_patterns", lambda: ordered)
     monkeypatch.setattr(patterns_mod, "_block_compiled", ordered)
     monkeypatch.setattr(patterns_mod, "_normalized_variants", lambda command: variants)
@@ -2520,15 +2429,11 @@ def test_preview_parity_first_match_is_variant_first(
 
     # The case is only meaningful if the former rule-first scan would have
     # disagreed: assert that it picks the other rule.
-    rule_first = next(
-        desc for regex, desc in ordered if any(regex.search(v) for v in variants)
-    )
+    rule_first = next(desc for regex, desc in ordered if any(regex.search(v) for v in variants))
     assert rule_first == other
 
 
-def test_preview_parity_all_match_diagnostics_are_labeled(
-    monkeypatch, cli_module, tmp_path
-):
+def test_preview_parity_all_match_diagnostics_are_labeled(monkeypatch, cli_module, tmp_path):
     """The Checks row still reports every match and labels the list as such."""
     patterns_mod = _neutral_test_environment(monkeypatch, cli_module, tmp_path)
     rule_a = (_compiled("normalized-only"), "Rule A")
@@ -2619,9 +2524,7 @@ def test_preview_parity_literal_brackets_survive_final_emission(
         ("unknown-builtins", "UNKNOWN"),
     ],
 )
-def test_preview_parity_verdict_scenarios(
-    monkeypatch, cli_module, tmp_path, scenario, expected
-):
+def test_preview_parity_verdict_scenarios(monkeypatch, cli_module, tmp_path, scenario, expected):
     """Parser-to-stdout verdicts for every gate combination."""
     patterns_mod = _neutral_test_environment(monkeypatch, cli_module, tmp_path)
     command = "benign command"
@@ -2648,9 +2551,7 @@ def test_preview_parity_verdict_scenarios(
         assert "Presented — approval reason" in emitted
 
 
-def test_preview_parity_hook_message_matches_emitted(
-    monkeypatch, cli_module, tmp_path
-):
+def test_preview_parity_hook_message_matches_emitted(monkeypatch, cli_module, tmp_path):
     """The emitted Presented text is exactly the hook directive's message."""
     command = "benign command"
     patterns_mod = _neutral_test_environment(monkeypatch, cli_module, tmp_path)
@@ -2675,9 +2576,7 @@ def test_preview_parity_hook_message_matches_emitted(
             logfile, "_LOG_FILE", tmp_path / "logs" / "custom-dangerous-patterns.log"
         )
 
-    hook = init_mod._make_policy_hook(
-        patterns_mod.find_block_match, patterns_mod.find_deny_match
-    )
+    hook = init_mod._make_policy_hook(patterns_mod.find_block_match, patterns_mod.find_deny_match)
     directive = hook("terminal", {"command": command})
     assert directive is not None
     assert directive["action"] == "approve"
@@ -2810,9 +2709,7 @@ def test_literal_output_list_keeps_tags_groups_and_path(
     cli_module, monkeypatch, capsys, tmp_path, mode
 ):
     """A [TEST]/[prod] description, [grp] group and bracketed path survive."""
-    policy = _literal_policy(
-        tmp_path, [_literal_entry("[TEST] block [prod]", group="[grp]")]
-    )
+    policy = _literal_policy(tmp_path, [_literal_entry("[TEST] block [prod]", group="[grp]")])
     monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(policy))
 
     emitted = _literal_output(cli_module, monkeypatch, capsys, ["list"], mode)
@@ -2864,9 +2761,7 @@ def test_literal_output_validate_keeps_bracketed_source(
         encoding="utf-8",
     )
 
-    emitted = _literal_output(
-        cli_module, monkeypatch, capsys, ["validate", str(policy)], mode
-    )
+    emitted = _literal_output(cli_module, monkeypatch, capsys, ["validate", str(policy)], mode)
 
     assert "[prod].yaml" in emitted
     assert "Result: INVALID" in emitted
@@ -2929,9 +2824,7 @@ def test_literal_output_toggle_dry_run_keeps_description(
     policy = _literal_policy(tmp_path, [_literal_entry("[prod] toggle")])
     monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(policy))
 
-    emitted = _literal_output(
-        cli_module, monkeypatch, capsys, ["enable", "1", "--dry-run"], mode
-    )
+    emitted = _literal_output(cli_module, monkeypatch, capsys, ["enable", "1", "--dry-run"], mode)
 
     assert "Would enable the following patterns:" in emitted
     assert "[prod] toggle" in emitted
@@ -2952,9 +2845,7 @@ def test_literal_output_toggle_already_keeps_description(
 
 
 @pytest.mark.parametrize("mode", ["pipe", "tty", "no-rich"])
-def test_literal_output_remove_multiple_matches(
-    cli_module, monkeypatch, capsys, tmp_path, mode
-):
+def test_literal_output_remove_multiple_matches(cli_module, monkeypatch, capsys, tmp_path, mode):
     """The ambiguity list shows the bracketed target and every description."""
     policy = _literal_policy(
         tmp_path,
@@ -2991,16 +2882,13 @@ def test_literal_output_remove_confirmation_keeps_description_and_writes_nothing
 
 
 @pytest.mark.parametrize("mode", ["pipe", "tty"])
-def test_literal_output_logs_footer_and_body(
-    cli_module, monkeypatch, capsys, tmp_path, mode
-):
+def test_literal_output_logs_footer_and_body(cli_module, monkeypatch, capsys, tmp_path, mode):
     """A bracketed log filename and message survive body and footer."""
     logs_mod = importlib.import_module("hermes_plugins.logs")
     log_dir = tmp_path / "logs"
     log_dir.mkdir()
     (log_dir / "[prod].log").write_text(
-        "2026-06-22 10:00:00,000 INFO custom-dangerous-patterns: "
-        "[TEST] payload [prod]\n",
+        "2026-06-22 10:00:00,000 INFO custom-dangerous-patterns: [TEST] payload [prod]\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(logs_mod, "get_default_log_path", lambda: log_dir)
@@ -3055,15 +2943,11 @@ def test_literal_output_init_keeps_destination_path(
 
 
 @pytest.mark.parametrize("mode", ["pipe", "tty"])
-def test_literal_output_validate_missing_path(
-    cli_module, monkeypatch, capsys, tmp_path, mode
-):
+def test_literal_output_validate_missing_path(cli_module, monkeypatch, capsys, tmp_path, mode):
     """A missing bracketed path is reported verbatim, not as a tag."""
     missing = tmp_path / "[prod]-absent"
 
-    emitted = _literal_output(
-        cli_module, monkeypatch, capsys, ["validate", str(missing)], mode
-    )
+    emitted = _literal_output(cli_module, monkeypatch, capsys, ["validate", str(missing)], mode)
 
     assert str(missing) in emitted
 

@@ -76,7 +76,4 @@ def approval_message(description: str, command: str) -> str:
     cards show the message as the reason under a synthetic
     ``<terminal> (plugin approval rule)`` label. #6
     """
-    return (
-        f"{description} (custom-dangerous-patterns)\n"
-        f"Command: {display_command(command)}"
-    )
+    return f"{description} (custom-dangerous-patterns)\nCommand: {display_command(command)}"

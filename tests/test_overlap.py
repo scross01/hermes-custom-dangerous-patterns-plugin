@@ -134,8 +134,11 @@ def test_builtin_overlap_probe_does_not_mutate_core_table(init_register, fake_de
 
 def test_overlap_report_names_both_descriptions(init_register, fake_detector):
     init_register.patterns.compile_all(
-        {"patterns": [{"pattern": r"\brm\s+-rf\b", "description": "My rm rule"}],
-         "allow_patterns": [], "deny_patterns": []}
+        {
+            "patterns": [{"pattern": r"\brm\s+-rf\b", "description": "My rm rule"}],
+            "allow_patterns": [],
+            "deny_patterns": [],
+        }
     )
     report = init_register.patterns.builtin_overlap_report()
     assert report == [("My rm rule", "Recursive delete")]
@@ -158,11 +161,15 @@ def test_register_warns_once_per_overlapping_pattern(
     monkeypatch, tmp_path, init_register, fake_detector, caplog
 ):
     """The deferral cost must be disclosed at startup, per pattern."""
-    monkeypatch.setattr(init_register.config, "load_config", lambda: {
-        "patterns": [{"pattern": r"\brm\s+-rf\b", "description": "My rm rule"}],
-        "allow_patterns": [],
-        "deny_patterns": [],
-    })
+    monkeypatch.setattr(
+        init_register.config,
+        "load_config",
+        lambda: {
+            "patterns": [{"pattern": r"\brm\s+-rf\b", "description": "My rm rule"}],
+            "allow_patterns": [],
+            "deny_patterns": [],
+        },
+    )
 
     import logging
 
@@ -283,6 +290,8 @@ def test_read_match_log_entries_renders_deferred(logfile_mod):
     assert "deferred to Hermes built-in gate" in entries[0]["message"]
     assert "deferred" not in entries[1]["message"]
     assert json.dumps(entries)  # serialisable for the logs subcommand
+
+
 # ---------------------------------------------------------------------------
 # Overlap estimation precision (added after the 0.5.0 upgrade review)
 # ---------------------------------------------------------------------------
@@ -319,9 +328,9 @@ def test_overlap_is_precise_but_not_complete(init_register):
     assert callable(p._regexes_suspect_overlap)
     # The recall limit is load-bearing; assert the specific miss so it is
     # visible rather than folklore.
-    assert not p._regexes_suspect_overlap(
-        r"rm\s+-rf\s+/[^\s]", r"\brm\s+(-[^\s]*\s+)*/"
-    ), "if this now matches, the estimator improved and the docs should say so"
+    assert not p._regexes_suspect_overlap(r"rm\s+-rf\s+/[^\s]", r"\brm\s+(-[^\s]*\s+)*/"), (
+        "if this now matches, the estimator improved and the docs should say so"
+    )
 
 
 def test_normalized_tokens_strip_regex_syntax(init_register):
@@ -434,14 +443,11 @@ def test_overlap_matcher_still_detects_a_genuine_overlap(init_register, fake_det
     ]
     a, b = corpus[0], corpus[1]
     assert p._regexes_suspect_overlap(a, b), (
-        "the bigram overlap matcher stopped firing on the corpus's own "
-        "genuine-overlap pair"
+        "the bigram overlap matcher stopped firing on the corpus's own genuine-overlap pair"
     )
 
 
-def test_overlap_corpus_would_catch_a_regression_to_any_shared_token(
-    init_register, fake_detector
-):
+def test_overlap_corpus_would_catch_a_regression_to_any_shared_token(init_register, fake_detector):
     """The corpus must still fail under the OLD rule, or the guard is blind.
 
     A noise guard is only meaningful if loosening the matcher trips it. This

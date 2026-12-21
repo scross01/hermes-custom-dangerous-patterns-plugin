@@ -57,13 +57,38 @@ _GUARDED_TABLES = frozenset({"DANGEROUS_PATTERNS", "DANGEROUS_PATTERNS_COMPILED"
 # safe (a false positive naming the field to add), never silently.
 _KNOWN_MANIFEST_FIELDS = frozenset(
     {
-        "name", "version", "description", "author", "requires_env", "provides_tools",
-        "provides_hooks", "kind", "hooks", "label", "optional_env", "platforms",
-        "external_dependencies", "pip_dependencies", "provides_browser_providers",
-        "provides_web_providers", "manifest_version", "api_version", "requires_plugins",
-        "python_dependencies", "config_schema", "license", "homepage", "tags",
-        "capabilities", "emits", "listens", "hermes", "depends", "requires_hermes",
-        "python_runtime", "provides_locales",
+        "name",
+        "version",
+        "description",
+        "author",
+        "requires_env",
+        "provides_tools",
+        "provides_hooks",
+        "kind",
+        "hooks",
+        "label",
+        "optional_env",
+        "platforms",
+        "external_dependencies",
+        "pip_dependencies",
+        "provides_browser_providers",
+        "provides_web_providers",
+        "manifest_version",
+        "api_version",
+        "requires_plugins",
+        "python_dependencies",
+        "config_schema",
+        "license",
+        "homepage",
+        "tags",
+        "capabilities",
+        "emits",
+        "listens",
+        "hermes",
+        "depends",
+        "requires_hermes",
+        "python_runtime",
+        "provides_locales",
     }
 )
 
@@ -191,9 +216,8 @@ def _scan(source: str, filename: str = "<probe>") -> list[str]:
                 findings.append(f"table-write: {node.target.id} +=")
 
         # Attribute rebinding on a Hermes module object.
-        if (
-            isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign))
-            and isinstance(node, (ast.Assign, ast.AnnAssign))
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and isinstance(
+            node, (ast.Assign, ast.AnnAssign)
         ):
             for target in getattr(node, "targets", []) or []:
                 if (
@@ -374,8 +398,7 @@ def test_manifest_provides_hooks_matches_the_registered_hook():
     source = (PLUGIN_DIR / "__init__.py").read_text(encoding="utf-8")
     registered = _registered_hooks(source)
     assert declared == registered, (
-        f"plugin.yaml provides_hooks {declared} != hooks registered in __init__.py "
-        f"{registered}"
+        f"plugin.yaml provides_hooks {declared} != hooks registered in __init__.py {registered}"
     )
 
 
@@ -476,21 +499,15 @@ _VIOLATIONS: tuple[tuple[str, str], ...] = (
     ),
     (
         "attribute delete",
-        "def f():\n"
-        "    from tools import approval\n"
-        "    del approval.detect_dangerous_command\n",
+        "def f():\n    from tools import approval\n    del approval.detect_dangerous_command\n",
     ),
     (
         "setattr on core",
-        "def f():\n"
-        "    from tools import approval\n"
-        "    setattr(approval, 'x', 1)\n",
+        "def f():\n    from tools import approval\n    setattr(approval, 'x', 1)\n",
     ),
     (
         "sys.modules write",
-        "def f():\n"
-        "    import sys\n"
-        "    sys.modules['tools.approval'] = object()\n",
+        "def f():\n    import sys\n    sys.modules['tools.approval'] = object()\n",
     ),
 )
 

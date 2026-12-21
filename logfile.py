@@ -150,10 +150,7 @@ def parse_match_log_line(
     if not isinstance(deferred, bool):
         return None
 
-    ts_str = (
-        parsed_dt.strftime("%Y-%m-%d %H:%M:%S")
-        + f",{parsed_dt.microsecond // 1000:03d}"
-    )
+    ts_str = parsed_dt.strftime("%Y-%m-%d %H:%M:%S") + f",{parsed_dt.microsecond // 1000:03d}"
     parts = [f"[{match_type.upper()}] {command}"]
     parts.append(f"matched '{description}' ({regex})")
     if selection:
@@ -288,6 +285,4 @@ def log_match(
         with open(_LOG_FILE, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except OSError as exc:
-        logger.warning(
-            "custom-dangerous-patterns: failed to write match log: %s", exc
-        )
+        logger.warning("custom-dangerous-patterns: failed to write match log: %s", exc)

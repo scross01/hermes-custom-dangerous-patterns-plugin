@@ -43,9 +43,7 @@ except ImportError:
 def _policy_error_summary(diagnostics: Any) -> str:
     """``code×N`` summary of error diagnostics, most frequent code first."""
     counts = Counter(
-        diagnostic.code
-        for diagnostic in diagnostics
-        if diagnostic.severity == "error"
+        diagnostic.code for diagnostic in diagnostics if diagnostic.severity == "error"
     )
     if not counts:
         return "no error diagnostics"

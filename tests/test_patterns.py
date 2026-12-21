@@ -15,9 +15,7 @@ from ruamel.yaml import YAML
 # it is the plugin's only declared YAML dependency, so tests must not lean
 # on PyYAML.
 _SCAN_SAFE = YAML(typ="safe").load(
-    (Path(__file__).parent / "fixtures" / "scan_safe_patterns.yaml").read_text(
-        encoding="utf-8"
-    )
+    (Path(__file__).parent / "fixtures" / "scan_safe_patterns.yaml").read_text(encoding="utf-8")
 )
 
 
@@ -520,7 +518,7 @@ def test_glob_to_regex_compiles_valid_regex():
         "docker * rm",
         "docker ** rm",
         _SCAN_SAFE["ls_env_bak_glob"],
-"deploy {prod,staging}",
+        "deploy {prod,staging}",
         "git push --force",
         "touch file.txt",
         ".hidden",
@@ -883,10 +881,7 @@ def test_compiler_boundary_block_patterns_skip_deep_nesting():
     """A real RecursionError is contained like any other invalid regex."""
     from patterns import compile_block_patterns
 
-    assert (
-        compile_block_patterns([{"pattern": _DEEP_NESTING, "description": "deep"}])
-        == []
-    )
+    assert compile_block_patterns([{"pattern": _DEEP_NESTING, "description": "deep"}]) == []
 
 
 def test_compiler_boundary_deny_patterns_skip_oversized_repetition():
@@ -906,10 +901,7 @@ def test_compiler_boundary_allow_patterns_skip_deep_nesting():
     """The retained allow-report helper contains a real RecursionError."""
     from patterns import compile_allow_patterns
 
-    assert (
-        compile_allow_patterns([{"pattern": _DEEP_NESTING, "description": "deep"}])
-        == []
-    )
+    assert compile_allow_patterns([{"pattern": _DEEP_NESTING, "description": "deep"}]) == []
 
 
 def test_compiler_boundary_catch_all_reason_contains_compiler_failures():
@@ -927,9 +919,7 @@ def test_compiler_boundary_patterns_unexpected_error_propagates(monkeypatch):
     monkeypatch.setattr(re, "compile", _raising(RuntimeError("programming error")))
 
     with pytest.raises(RuntimeError):
-        patterns_mod.compile_block_patterns(
-            [{"pattern": r"\becho\b", "description": "valid"}]
-        )
+        patterns_mod.compile_block_patterns([{"pattern": r"\becho\b", "description": "valid"}])
 
 
 # ---------------------------------------------------------------------------

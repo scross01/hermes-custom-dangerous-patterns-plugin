@@ -42,23 +42,25 @@ except ImportError:
 # ── Theme & Console (only if Rich available) ─────────────────────────────
 
 if _has_rich:
-    _HERMES_THEME = Theme({
-        "heading": "bold cyan",
-        "subheading": "bold cyan",
-        "section": "bold cyan",
-        "info": "dim cyan",
-        "success": "bold green",
-        "error": "bold red",
-        "warning": "bold yellow",
-        "match": "green",
-        "no_match": "dim",
-        "label": "bold",
-        "value": "white",
-        "index": "dim cyan",
-        "path": "dim",
-        "muted": "dim",
-        "highlight": "bold white",
-    })
+    _HERMES_THEME = Theme(
+        {
+            "heading": "bold cyan",
+            "subheading": "bold cyan",
+            "section": "bold cyan",
+            "info": "dim cyan",
+            "success": "bold green",
+            "error": "bold red",
+            "warning": "bold yellow",
+            "match": "green",
+            "no_match": "dim",
+            "label": "bold",
+            "value": "white",
+            "index": "dim cyan",
+            "path": "dim",
+            "muted": "dim",
+            "highlight": "bold white",
+        }
+    )
     _console = Console(theme=_HERMES_THEME, highlight=False)
 else:
     _HERMES_THEME = None  # type: ignore
@@ -116,6 +118,7 @@ _s = styled
 
 
 # ── Structured output (literal transport) ───────────────────────────────
+
 
 class PlainText(str):
     """Already-plain output: written verbatim, never markup-stripped.
@@ -198,6 +201,7 @@ def print_output(output: Output) -> None:
 
 # ── Headings ─────────────────────────────────────────────────────────────
 
+
 def heading(title: str, subtitle: str | None = None) -> str:
     """Return a boxed heading panel string.
 
@@ -243,6 +247,7 @@ def section(text: str) -> str:
 
 # ── Status indicators ────────────────────────────────────────────────────
 
+
 def success(text: str) -> Output:
     return Output().add("  ✓ ", "success").add(text)
 
@@ -268,6 +273,7 @@ def warn_mark(text: str) -> Output:
 
 
 # ── Content formatting ───────────────────────────────────────────────────
+
 
 def key_value(key: str, value: str, indent: int = 2) -> Output:
     space = " " * indent
@@ -333,6 +339,7 @@ def literal(text: str) -> str:
 
 # ── Result panels ────────────────────────────────────────────────────────
 
+
 def result_panel(title: str, subtitle: str, colour: str) -> str:
     """Return a colored result panel for the test command.
 
@@ -360,6 +367,7 @@ def result_panel(title: str, subtitle: str, colour: str) -> str:
 
 # ── Divider ──────────────────────────────────────────────────────────────
 
+
 def divider() -> str:
     width = 60
     try:
@@ -374,11 +382,13 @@ def divider() -> str:
 
 # ── Config path display ──────────────────────────────────────────────────
 
+
 def path_info(label: str, path: str) -> Output:
     return Output().add(f"  {label}: ", "label").add(path, "path")
 
 
 # ── Internal rendering ───────────────────────────────────────────────────
+
 
 def _render(renderable: Any) -> str:
     """Render a Rich renderable to a string."""

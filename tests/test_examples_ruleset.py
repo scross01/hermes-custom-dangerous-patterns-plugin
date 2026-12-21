@@ -616,9 +616,7 @@ def _first_effective_match(command):
     EXAMPLE_COVERAGE_CASES,
     ids=[f"{i:02d}-{case[2]}" for i, case in enumerate(EXAMPLE_COVERAGE_CASES)],
 )
-def test_example_coverage_repair_named_rule_matches(
-    filename, description, command, should_match
-):
+def test_example_coverage_repair_named_rule_matches(filename, description, command, should_match):
     """Each repaired rule matches the advertised operation -- and only it."""
     regex = _rules_by_name().get((filename, description))
     assert regex is not None, f"{filename} :: {description!r} not found"
