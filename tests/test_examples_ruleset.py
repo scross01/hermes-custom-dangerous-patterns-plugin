@@ -835,7 +835,7 @@ CRITICAL_CASES = [
     ("[DESTRUCTIVE] Block mongodump with --drop", "mongodump --db production", False),
     ("[DESTRUCTIVE] Block rm -rf of home directory", "rm -rf ~", True),
     ("[DESTRUCTIVE] Block rm -rf of home directory", "rm -rf ${HOME}/", True),
-    ("[DESTRUCTIVE] Block rm -rf of home directory", "rm -rf ~/project", False),
+    ("[DESTRUCTIVE] Block rm -rf of home directory", "rm -rf ${HOME}/project", False),
 ]
 
 
