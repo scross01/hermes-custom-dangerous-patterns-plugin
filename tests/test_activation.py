@@ -459,12 +459,13 @@ def test_prune_caps_directory_and_drops_old_dead_records(activation_module, tmp_
     directory.mkdir()
 
     dead_pid = _dead_pid()
-    old_record = directory / "999999.json"
+    old_record = directory / f"{dead_pid}.json"
     old_record.write_text(json.dumps(_record(dead_pid)), encoding="utf-8")
     os.utime(old_record, (0, 0))
     for index in range(activation_module._MAX_RECORDS + 5):
-        entry = directory / f"8{index:06d}.json"
-        entry.write_text(json.dumps(_record(800000 + index)), encoding="utf-8")
+        pid = 800000 + index
+        entry = directory / f"{pid}.json"
+        entry.write_text(json.dumps(_record(pid)), encoding="utf-8")
 
     identities = _identities(activation_module, block=[(r"\becho\b", "Echo")])
     assert activation_module.write_activation_record(config_path, identities, "0.6.0")
@@ -472,3 +473,167 @@ def test_prune_caps_directory_and_drops_old_dead_records(activation_module, tmp_
     remaining = list(directory.glob("*.json"))
     assert len(remaining) <= activation_module._MAX_RECORDS
     assert not old_record.exists()
+
+
+# ---------------------------------------------------------------------------
+# Activation ownership (plan 068)
+# ---------------------------------------------------------------------------
+#
+# Records live in a directory the operator may have pointed at something
+# else: a symlink, a foreign JSON file, a future schema. Writes, reads and
+# pruning must only touch entries this plugin owns -- a canonical positive
+# PID filename whose validated payload names the same PID -- and must never
+# follow a symlink or overwrite unknown contents.
+
+
+def _activation_layout(activation_module, tmp_path: Path, legacy: bool):
+    """Return ``(config_path, activation_directory)`` for both layouts."""
+    if legacy:
+        config_path = tmp_path / "policy.yaml"
+        config_path.write_text("patterns: []\n", encoding="utf-8")
+    else:
+        config_path = tmp_path / "policy"
+        config_path.mkdir()
+    return config_path, activation_module.activation_dir(config_path)
+
+
+def _age(path: Path, seconds: float) -> None:
+    os.utime(path, (seconds, seconds))
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["directory", "file-fallback"])
+def test_activation_ownership_refuses_symlinked_directory(activation_module, tmp_path, legacy):
+    config_path, directory = _activation_layout(activation_module, tmp_path, legacy)
+    real = tmp_path / "elsewhere"
+    real.mkdir()
+    victim = real / "999999.json"
+    victim.write_text(json.dumps(_record(999999)), encoding="utf-8")
+    _age(victim, 0)
+    victim_before = victim.read_bytes()
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    directory.symlink_to(real, target_is_directory=True)
+    identities = _identities(activation_module, block=[(r"\becho\b", "Echo")])
+
+    assert activation_module.write_activation_record(config_path, identities, "0.6.0") is None
+    assert activation_module.read_activation_records(config_path) == []
+    assert sorted(entry.name for entry in real.iterdir()) == ["999999.json"]
+    assert victim.read_bytes() == victim_before
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["directory", "file-fallback"])
+def test_activation_ownership_refuses_symlinked_pid_file(activation_module, tmp_path, legacy):
+    config_path, directory = _activation_layout(activation_module, tmp_path, legacy)
+    directory.mkdir(parents=True, exist_ok=True)
+    victim = tmp_path / "victim.json"
+    victim.write_text(json.dumps(_record(424242)), encoding="utf-8")
+    victim_before = victim.read_bytes()
+    target = directory / f"{os.getpid()}.json"
+    target.symlink_to(victim)
+    identities = _identities(activation_module, block=[(r"\becho\b", "Echo")])
+
+    assert activation_module.write_activation_record(config_path, identities, "0.6.0") is None
+    assert target.is_symlink()
+    assert victim.read_bytes() == victim_before
+    assert activation_module.read_activation_records(config_path) == []
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["directory", "file-fallback"])
+def test_activation_ownership_preserves_foreign_entries(activation_module, tmp_path, legacy):
+    config_path, directory = _activation_layout(activation_module, tmp_path, legacy)
+    directory.mkdir(parents=True, exist_ok=True)
+    dead_pid = _dead_pid()
+    foreign = {
+        "notes.json": json.dumps(_record(dead_pid)),
+        "7.json": json.dumps(_record(8)),
+        "future.json": json.dumps(_record(9, schema=2)),
+        "broken.json": "{not json",
+        ".123.json.orphan.tmp": "ambiguous old temp",
+    }
+    for name, text in foreign.items():
+        entry = directory / name
+        entry.write_text(text, encoding="utf-8")
+        _age(entry, 0)
+    snapshots = {name: (directory / name).read_bytes() for name in foreign}
+    assert activation_module.read_activation_records(config_path) == []
+
+    identities = _identities(activation_module, block=[(r"\becho\b", "Echo")])
+    target = activation_module.write_activation_record(config_path, identities, "0.6.0")
+
+    assert target is not None
+    assert sorted(entry.name for entry in directory.iterdir()) == sorted([*foreign, target.name])
+    for name, data in snapshots.items():
+        assert (directory / name).read_bytes() == data
+    records = activation_module.read_activation_records(config_path)
+    assert [record["pid"] for record in records] == [os.getpid()]
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["directory", "file-fallback"])
+@pytest.mark.parametrize(
+    "contents",
+    [
+        "{not json",
+        json.dumps(_record(1, schema=2)),
+        json.dumps(_record(2)),
+    ],
+    ids=["malformed", "future-schema", "mismatched-pid"],
+)
+def test_activation_ownership_never_overwrites_current_pid_collision(
+    activation_module, tmp_path, legacy, contents
+):
+    config_path, directory = _activation_layout(activation_module, tmp_path, legacy)
+    directory.mkdir(parents=True, exist_ok=True)
+    collision = directory / f"{os.getpid()}.json"
+    collision.write_text(contents, encoding="utf-8")
+    before = collision.read_bytes()
+    identities = _identities(activation_module, block=[(r"\becho\b", "Echo")])
+
+    assert activation_module.write_activation_record(config_path, identities, "0.6.0") is None
+    assert collision.read_bytes() == before
+
+
+def test_activation_ownership_cap_counts_only_owned_records(
+    activation_module, tmp_path, monkeypatch
+):
+    config_path = _config_dir(tmp_path)
+    directory = activation_module.activation_dir(config_path)
+    directory.mkdir()
+    monkeypatch.setattr(activation_module, "_MAX_RECORDS", 4)
+
+    live = {4100001, 4100002, 4100003}
+    monkeypatch.setattr(
+        activation_module,
+        "process_is_alive",
+        lambda pid: pid in live or pid == os.getpid(),
+    )
+    monkeypatch.setattr(activation_module, "process_start_info", lambda pid: ("linux:1", None))
+
+    dead = 4100010
+    dead_entry = directory / f"{dead}.json"
+    dead_entry.write_text(json.dumps(_record(dead)), encoding="utf-8")
+    _age(dead_entry, 50)
+    for pid in sorted(live):
+        entry = directory / f"{pid}.json"
+        entry.write_text(json.dumps(_record(pid)), encoding="utf-8")
+        _age(entry, pid - 4100000)
+
+    foreign = {}
+    for index in range(6):
+        name = f"notes-{index}.json"
+        entry = directory / name
+        entry.write_text(json.dumps(_record(4100001 + index)), encoding="utf-8")
+        _age(entry, 10 + index)
+        foreign[name] = entry.read_bytes()
+
+    identities = _identities(activation_module, block=[(r"\becho\b", "Echo")])
+    assert activation_module.write_activation_record(config_path, identities, "0.6.0")
+
+    owned = {
+        entry.name: entry
+        for entry in directory.glob("*.json")
+        if entry.name in {f"{pid}.json" for pid in live | {os.getpid()}}
+    }
+    assert len(owned) == activation_module._MAX_RECORDS
+    assert not dead_entry.exists()
+    assert {f"{pid}.json" for pid in live} <= set(owned)
+    for name, data in foreign.items():
+        assert (directory / name).read_bytes() == data

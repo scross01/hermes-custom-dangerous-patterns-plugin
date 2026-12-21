@@ -244,6 +244,23 @@ def test_register_survives_unwritable_activation_dir(monkeypatch, tmp_path, init
     assert any("could not record" in message for message in caplog.messages)
 
 
+def test_register_survives_symlinked_activation_dir(monkeypatch, tmp_path, init_register):
+    """An unsafe activation directory is refused without failing registration."""
+    config_dir = tmp_path / "policy"
+    config_dir.mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (config_dir / "activation").symlink_to(elsewhere, target_is_directory=True)
+    monkeypatch.setattr(init_register.config, "load_config", lambda: dict(BLOCK_CONFIG))
+    monkeypatch.setattr(init_register.config, "resolve_config_path", lambda: config_dir)
+    ctx = MagicMock()
+
+    init_register.register(ctx)
+
+    assert ctx.register_hook.call_count == 1
+    assert list(elsewhere.iterdir()) == []
+
+
 def _inspection_diagnostics(init_register, *codes):
     """ConfigDiagnostic tuple for monkeypatched last_inspection_state."""
     diagnostic = init_register.config.ConfigDiagnostic
