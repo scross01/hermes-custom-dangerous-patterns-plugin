@@ -2,25 +2,6 @@
 
 ## Unreleased
 
-- Configuration inspection now fails closed: an unreadable policy directory is
-  reported as unreadable instead of as an empty policy, and the integrity
-  baseline is preserved. Patterns are normalized before compilation so a rule
-  cannot be stored in a form that later disappears silently, registration
-  discloses a partial or unavailable policy load with live counts, and `info`
-  shows disk policy/source revisions, labels counts enabled/disabled, and
-  reports activation as unknown when the disk policy is incomplete.
-- The `rich` upper bound is now `<16` instead of `<14`, so the plugin can be
-  admitted alongside Hermes cores that pin `rich` 14 (3.14+) or 15. The code
-  already ran on `rich` 15 in development; the old cap made `hermes plugins
-  enable` fail dependency resolution on hosts where Hermes pins `rich==14.3.4`.
-- `info` now reports activation freshness: every live process that loaded the
-  plugin self-reports its policy revision, so a stale gateway, worker, CLI or
-  TUI is visible before you trust it. `info --check` exits `0` (all current),
-  `1` (any stale) or `2` (unknown). `list`, `validate`, `logs`, `test` and the
-  write commands add short notices when a running process holds older policy.
-  Records are per-process evidence, not proof of enforcement, and this does not
-  fix issue #8: restarting remains the only reliable remedy.
-
 ## 0.6.0
 
 **Breaking.** The config directory is now the only supported configuration
@@ -75,7 +56,9 @@ log one expected integrity warning while the new baseline is recorded.
   migrated on the next complete load.
 - `add` refuses to replace a protected rule with one that drops protection or
   disables it; `add --force` overrides with a warning. Metadata-only changes
-  that keep protection and activation are allowed.
+  that keep protection and activation are allowed. Target-file prediction uses
+  the same source order as loading, so a new ordinary file cannot slip past a
+  protected rule that came from migration output.
 - Corrupt or partial integrity metadata can no longer interrupt config
   loading. An incomplete read keeps the previous baseline and warns that
   protected state is unverifiable instead of reporting a false removal.
@@ -106,6 +89,25 @@ log one expected integrity warning while the new baseline is recorded.
   dividers fit the terminal width, `info` columns align, dry-run toggle output
   shows the status glyph and group, and grammar, type labels and config-path
   displays are consistent.
+- Configuration inspection fails closed: an unreadable policy directory is
+  reported as unreadable instead of as an empty policy, and the integrity
+  baseline is preserved. Patterns are normalized before compilation so a rule
+  cannot be stored in a form that later disappears silently, registration
+  discloses a partial or unavailable policy load with live counts, and `info`
+  shows disk policy/source revisions, labels counts enabled/disabled, and
+  reports activation as unknown when the disk policy is incomplete.
+- The `rich` upper bound is now `<16` instead of `<14`, so the plugin can be
+  admitted alongside Hermes cores that pin `rich` 14 (3.14+) or 15. The code
+  already ran on `rich` 15 in development; the old cap made `hermes plugins
+  enable` fail dependency resolution on hosts where Hermes pins `rich==14.3.4`.
+- `info` now reports activation freshness: every live process that loaded the
+  plugin self-reports its policy revision, so a stale gateway, worker, CLI or
+  TUI is visible before you trust it. `info --check` exits `0` (all current),
+  `1` (any stale) or `2` (unknown). `list`, `validate`, `logs`, `test` and the
+  write commands add short notices when a running process holds older policy.
+  Records are per-process evidence, not proof of enforcement, and this does not
+  fix issue #8: restarting remains the only reliable remedy. A record reports
+  only the policy a process loaded, so restart existing workers after changes.
 
 ## 0.5.2
 

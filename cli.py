@@ -2137,6 +2137,7 @@ def _protected_add_conflict(
         _config_source_files,
         _entry_identity,
         _load_single_yaml,
+        _order_config_sources,
         _pattern_key,
     )
 
@@ -2177,24 +2178,19 @@ def _protected_add_conflict(
             if not entry.get("enabled", True):
                 return f'would disable protected rule "{description}"'
             return f'would drop protected: true from "{description}"'
+
+        # Place the real sources and the proposed target in ONE order, so the
+        # target and the last matching source share one coordinate system.
+        # The target is never created to predict its position.
+        ordered = _order_config_sources(config_path, [*sources, target])
         target_exists = target in sources
-        if target_exists:
-            target_position = sources.index(target)
-        else:
-            # Predict the new file's position under the same source order.
-            # A missing file is INSERTED at this index, so every later source
-            # shifts down by one (handled by the strict comparison below).
-            target_position = len(sources)
-            if target_file != "99-custom.yaml":
-                for position, source in enumerate(sources):
-                    if source.parent != config_path:
-                        continue
-                    if source.name == "99-custom.yaml" or source.name > target_file:
-                        target_position = position
-                        break
+        target_position = ordered.index(target)
 
         last_position = -1
-        for position, source in enumerate(sources):
+        for position, source in enumerate(ordered):
+            if source == target and not target_exists:
+                # Hypothetical file: it holds no rule yet.
+                continue
             raw = _load_single_yaml(source)
             if raw is None:
                 # Unreadable or malformed: never claim it cannot hold the
@@ -2210,15 +2206,8 @@ def _protected_add_conflict(
                 for item in section
             ):
                 last_position = position
-        # A protected winner exists, so an unlocatable source is not assumed
-        # harmless. An existing target is appended last within its own file; a
-        # missing target is inserted before the source at target_position.
-        if last_position < 0:
-            wins = True
-        elif target_exists:
-            wins = target_position >= last_position
-        else:
-            wins = target_position > last_position
+        # Appending in the winning file wins ties: the new entry is last there.
+        wins = target_position >= last_position
 
     if not wins:
         return None

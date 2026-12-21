@@ -562,6 +562,33 @@ def _directory_yaml_files(path: Path) -> list[Path]:
     return [path / name for name in sorted(os.listdir(path)) if name.endswith(".yaml")]
 
 
+def _order_config_sources(path: Path, candidates: list[Path]) -> list[Path]:
+    """Order *candidates* by the precedence used to read *path*'s config.
+
+    Precedence is fixed by role, never by filename alone: the combined-mode
+    sibling ``<stem>.yaml`` first, then the reserved migration output
+    ``00-legacy.yaml``, then ordinary directory members by filename, and the
+    reserved CLI override ``99-custom.yaml`` last.
+
+    Pure ordering: nothing is stat'ed, read or created, so a proposed write
+    target can be placed in the same coordinate system as the real sources.
+    Duplicates keep their first occurrence.
+    """
+    sibling = _sibling_config_file(path)
+
+    def rank(source: Path) -> tuple[int, str]:
+        if source == sibling:
+            return 0, source.name
+        if source.parent == path:
+            if source.name == _MIGRATED_FILENAME:
+                return 1, source.name
+            if source.name == _CLI_WRITE_FILENAME:
+                return 3, source.name
+        return 2, source.name
+
+    return sorted(dict.fromkeys(candidates), key=rank)
+
+
 def _config_source_files(
     path: Path,
     exclude_filename: str | None = None,
@@ -579,7 +606,8 @@ def _config_source_files(
 
     Missing paths yield no sources; enumeration is never recursive. A
     directory that cannot be enumerated raises :class:`OSError` instead of
-    looking empty.
+    looking empty. Ordering itself lives in :func:`_order_config_sources` so
+    write prediction cannot drift from this read order.
     """
     path = Path(path)
     if path.is_file():
@@ -587,25 +615,18 @@ def _config_source_files(
     if not path.is_dir():
         return []
 
-    sources: list[Path] = []
+    candidates: list[Path] = []
     sibling = _sibling_config_file(path)
-    if sibling.is_file() and sibling.name != exclude_filename:
-        sources.append(sibling)
-
-    migrated = path / _MIGRATED_FILENAME
-    if migrated.is_file() and migrated.name != exclude_filename:
-        sources.append(migrated)
-
-    reserved = path / _CLI_WRITE_FILENAME
+    if sibling.is_file():
+        candidates.append(sibling)
     for candidate in _directory_yaml_files(path):
-        if not candidate.is_file():
-            continue
-        if candidate in (reserved, migrated) or candidate.name == exclude_filename:
-            continue
-        sources.append(candidate)
-    if reserved.is_file() and reserved.name != exclude_filename:
-        sources.append(reserved)
-    return sources
+        if candidate.is_file():
+            candidates.append(candidate)
+    return [
+        source
+        for source in _order_config_sources(path, candidates)
+        if source.name != exclude_filename
+    ]
 
 
 # ---------------------------------------------------------------------------
