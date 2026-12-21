@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Configuration inspection now fails closed: an unreadable policy directory is
+  reported as unreadable instead of as an empty policy, and the integrity
+  baseline is preserved. Patterns are normalized before compilation so a rule
+  cannot be stored in a form that later disappears silently, registration
+  discloses a partial or unavailable policy load with live counts, and `info`
+  shows disk policy/source revisions, labels counts enabled/disabled, and
+  reports activation as unknown when the disk policy is incomplete.
 - The `rich` upper bound is now `<16` instead of `<14`, so the plugin can be
   admitted alongside Hermes cores that pin `rich` 14 (3.14+) or 15. The code
   already ran on `rich` 15 in development; the old cap made `hermes plugins

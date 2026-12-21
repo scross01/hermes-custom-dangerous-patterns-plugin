@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import logging
 import os
+from collections import Counter
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -39,10 +40,26 @@ except ImportError:
         pass
 
 
+def _policy_error_summary(diagnostics: Any) -> str:
+    """``code×N`` summary of error diagnostics, most frequent code first."""
+    counts = Counter(
+        diagnostic.code
+        for diagnostic in diagnostics
+        if diagnostic.severity == "error"
+    )
+    if not counts:
+        return "no error diagnostics"
+    return ", ".join(
+        f"{code}×{count}"
+        for code, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    )
+
+
 def register(ctx: Any) -> None:
     """Plugin entry point. Called by Hermes at startup."""
     from .config import (
         allow_pattern_retirement_notice,
+        last_inspection_state,
         load_config,
         resolve_config_path,
     )
@@ -104,7 +121,43 @@ def register(ctx: Any) -> None:
     identities = policy_identities(get_block_patterns(), get_deny_patterns())
     pid = os.getpid()
     write_activation_record(resolve_config_path(), identities, plugin_version())
-    if identities["block_count"] or identities["deny_count"]:
+
+    # A partial inspection still enforces every valid survivor, so it must not
+    # be reported as either a healthy policy or an idle plugin. The state comes
+    # from the startup read cached by load_config: never re-read the disk here.
+    complete, diagnostics = last_inspection_state()
+    errors = [d for d in diagnostics if d.severity == "error"]
+    # A not-yet-created config is a normal fresh-install state, not a broken
+    # policy: keep 062's idle line for it and stay loud only for real errors.
+    only_missing = bool(errors) and all(d.code == "source-missing" for d in errors)
+    if not complete and not only_missing:
+        summary = _policy_error_summary(errors)
+        if identities["block_count"] or identities["deny_count"]:
+            logger.error(
+                "custom-dangerous-patterns: PARTIAL POLICY in this process "
+                "(pid %d): %d block, %d deny rule(s) loaded from an incomplete "
+                "configuration inspection (%d error(s): %s). Valid rules are "
+                "still enforced. Run `hermes custom-dangerous-patterns validate` "
+                "to see every rejected source or entry.",
+                pid,
+                identities["block_count"],
+                identities["deny_count"],
+                len(errors),
+                summary,
+            )
+        else:
+            logger.critical(
+                "custom-dangerous-patterns: POLICY UNAVAILABLE in this process "
+                "(pid %d): no rules could be loaded and the configuration "
+                "inspection was incomplete (%d error(s): %s); nothing is "
+                "enforced in this process. Run `hermes "
+                "custom-dangerous-patterns validate` to see every rejected "
+                "source or entry.",
+                pid,
+                len(errors),
+                summary,
+            )
+    elif identities["block_count"] or identities["deny_count"]:
         logger.info(
             "custom-dangerous-patterns: policy %s active in this process (pid %d): "
             "%d block, %d deny. Other running Hermes processes may hold older "

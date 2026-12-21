@@ -559,6 +559,8 @@ Exit code 0 = valid (warnings allowed), 1 = errors found, 2 = path not found.
 
 Shows config path, pattern counts by type, integrity status, protected patterns, group breakdown, and activation freshness.
 
+Counts are labelled **enabled**/**disabled** (what the YAML says), not "active": a rule can be enabled and still fail to compile. The dashboard also prints the disk policy revision -- the same `policy:` identity activation records store -- and a disk source revision that changes with any source edit, including a comment-only one. When the policy cannot be inspected completely, it warns with the error count and points at `validate`, reports the policy revision as unavailable, and treats activation as unknown rather than comparing processes against a partial policy.
+
 ```bash
 hermes custom-dangerous-patterns info
 hermes custom-dangerous-patterns info --check   # exit code for scripts
@@ -590,9 +592,10 @@ to adopt a policy change; a gateway reload does not reach existing workers.
 `info --check` leaves human output unchanged and sets the exit code: `0` when
 at least one live record exists and every one matches disk, `1` when any
 verified process is stale (stale wins over unknown), `2` when nothing is known
--- no live record, or any unverified record. An unverified record is never
-evaluated for staleness, because its revision cannot be attributed to a live
-process incarnation.
+-- no live record, any unverified record, or a disk policy that could not be
+inspected completely. An unverified record is never evaluated for staleness,
+because its revision cannot be attributed to a live process incarnation, and an
+incomplete disk policy is never treated as empty.
 
 `list`, `validate` and `logs` append a one-line notice only when a live process
 is stale; `test` states that its preview is disk-only when running processes are

@@ -1978,6 +1978,135 @@ class TestActivationFreshness:
         assert "Activation: unknown" in output
         assert "No live process has recorded loading this policy." in output
 
+    # -- info disk-state honesty (plan 063) --------------------------------
+
+    @staticmethod
+    def revisions(output: Any) -> dict[str, str | None]:
+        text = _plain(output)
+        found: dict[str, str | None] = {}
+        for label, key in (("Disk policy revision", "policy"), ("Disk source revision", "source")):
+            match = re.search(rf"{label}: (\S+)", text)
+            found[key] = match.group(1) if match else None
+        return found
+
+    def test_info_disk_revisions_match_activation_record(self, cli_module, hermes_home):
+        config_path = self.config_path(hermes_home)
+        self.write_policy(
+            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
+        )
+        record = self.current_record(cli_module, config_path)
+
+        output, exit_code = cli_module.cmd_info()
+
+        revisions = self.revisions(output)
+        assert exit_code == 0
+        assert revisions["policy"] == record["revision"].removeprefix("policy:")
+        assert revisions["source"] is not None
+        assert _plain(output).count("Last changed:") == 1
+
+    def test_info_comment_edit_changes_source_not_policy(self, cli_module, hermes_home):
+        config_path = self.config_path(hermes_home)
+        self.write_policy(
+            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
+        )
+        before = self.revisions(cli_module.cmd_info()[0])
+
+        with (config_path / "00-test.yaml").open("a", encoding="utf-8") as handle:
+            handle.write("# a comment-only edit\n")
+        after = self.revisions(cli_module.cmd_info()[0])
+
+        assert after["source"] != before["source"]
+        assert after["policy"] == before["policy"]
+
+    def test_info_regex_edit_changes_both_revisions(self, cli_module, hermes_home):
+        config_path = self.config_path(hermes_home)
+        self.write_policy(
+            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
+        )
+        before = self.revisions(cli_module.cmd_info()[0])
+
+        self.write_policy(
+            config_path, block=[{"pattern": r"\becho\s+hi\b", "description": "Echo"}]
+        )
+        after = self.revisions(cli_module.cmd_info()[0])
+
+        assert after["source"] != before["source"]
+        assert after["policy"] != before["policy"]
+
+    def test_info_incomplete_policy_is_unknown_and_check_exits_two(
+        self, cli_module, hermes_home
+    ):
+        config_path = self.config_path(hermes_home)
+        self.write_policy(
+            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
+        )
+        self.current_record(cli_module, config_path)
+        (config_path / "00-test.yaml").write_text("patterns: [unclosed\n", encoding="utf-8")
+
+        output, exit_code = cli_module.cmd_info()
+        checked = cli_module.cmd_info(check=True)[1]
+
+        assert exit_code == 0
+        assert checked == 2
+        assert "Disk policy incomplete" in output
+        assert "Disk policy revision: unavailable" in output
+        assert "Activation: unknown" in output
+        assert "cannot compare" in output
+        assert "does not enforce" not in output
+        assert "still enforces" not in output
+
+    def test_info_unreadable_directory_is_unknown(self, cli_module, hermes_home):
+        config_path = self.config_path(hermes_home)
+        self.write_policy(
+            config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}]
+        )
+        config_path.chmod(0)
+        try:
+            if os.access(config_path, os.R_OK):
+                pytest.skip("permissions are not enforced in this environment")
+            output, _exit_code = cli_module.cmd_info()
+            checked = cli_module.cmd_info(check=True)[1]
+        finally:
+            config_path.chmod(0o700)
+
+        assert "unreadable" in output
+        assert "Disk policy incomplete" in output
+        assert "Disk policy revision: unavailable" in output
+        assert "Disk source revision" not in output
+        assert "Activation: unknown" in output
+        assert checked == 2
+
+    def test_activation_snapshot_unknown_on_incomplete(self, cli_module, hermes_home):
+        config_path = self.config_path(hermes_home)
+        config_path.mkdir(parents=True)
+        (config_path / "00-test.yaml").write_text("patterns: [unclosed\n", encoding="utf-8")
+
+        disk, classified = cli_module._activation_snapshot(config_path)
+
+        assert disk is None
+        assert classified == []
+        assert cli_module._activation_notice(config_path) is None
+
+    def test_info_labels_counts_enabled_not_active(self, cli_module, hermes_home):
+        config_path = self.config_path(hermes_home)
+        self.write_policy(
+            config_path,
+            block=[
+                {
+                    "pattern": r"\becho\b",
+                    "description": "Echo",
+                    "protected": True,
+                    "group": "shell",
+                }
+            ],
+            deny=[{"pattern": r"\baws\b", "description": "AWS"}],
+        )
+
+        output = _plain(cli_module.cmd_info()[0])
+
+        assert " active" not in output
+        assert "1 enabled" in output
+
     # -- info --check ------------------------------------------------------
 
     def test_activation_check_current_exits_zero(self, cli_module, hermes_home):

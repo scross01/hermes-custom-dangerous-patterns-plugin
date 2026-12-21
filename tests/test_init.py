@@ -250,6 +250,127 @@ def test_register_survives_unwritable_activation_dir(
     assert any("could not record" in message for message in caplog.messages)
 
 
+def _inspection_diagnostics(init_register, *codes):
+    """ConfigDiagnostic tuple for monkeypatched last_inspection_state."""
+    diagnostic = init_register.config.ConfigDiagnostic
+    return tuple(
+        diagnostic("error", "10-source.yaml", None, None, code, "rejected")
+        for code in codes
+    )
+
+
+def test_register_partial_policy_logs_counts_not_idle(
+    monkeypatch, tmp_path, init_register, activation_module, caplog
+):
+    """Valid survivors from an incomplete load are disclosed as partial."""
+    config_dir = tmp_path / "policy"
+    config_dir.mkdir()
+    monkeypatch.setattr(init_register.config, "load_config", lambda: dict(BLOCK_CONFIG))
+    monkeypatch.setattr(init_register.config, "resolve_config_path", lambda: config_dir)
+    monkeypatch.setattr(
+        init_register.config,
+        "last_inspection_state",
+        lambda: (
+            False,
+            _inspection_diagnostics(
+                init_register, "regex-invalid", "regex-invalid", "source-unreadable"
+            ),
+        ),
+    )
+    ctx = MagicMock()
+
+    with caplog.at_level(logging.INFO):
+        init_register.register(ctx)
+
+    line = next(m for m in caplog.messages if "PARTIAL POLICY" in m)
+    record = next(r for r in caplog.records if "PARTIAL POLICY" in r.message)
+    assert record.levelno == logging.ERROR
+    assert f"pid {os.getpid()}" in line
+    assert "1 block, 0 deny" in line
+    assert "3 error(s)" in line
+    assert "regex-invalid×2, source-unreadable×1" in line
+    assert "validate" in line
+    assert not any("plugin idle" in m for m in caplog.messages)
+    assert ctx.register_hook.call_count == 1
+    assert activation_module.read_activation_records(config_dir)
+
+
+def test_register_unavailable_policy_logs_critical_not_idle(
+    monkeypatch, tmp_path, init_register, activation_module, caplog
+):
+    """An incomplete load with no survivors enforces nothing and says so."""
+    config_dir = tmp_path / "policy"
+    config_dir.mkdir()
+    monkeypatch.setattr(
+        init_register.config,
+        "load_config",
+        lambda: {"patterns": [], "allow_patterns": [], "deny_patterns": []},
+    )
+    monkeypatch.setattr(init_register.config, "resolve_config_path", lambda: config_dir)
+    monkeypatch.setattr(
+        init_register.config,
+        "last_inspection_state",
+        lambda: (False, _inspection_diagnostics(init_register, "source-unreadable")),
+    )
+    ctx = MagicMock()
+
+    with caplog.at_level(logging.INFO):
+        init_register.register(ctx)
+
+    record = next(r for r in caplog.records if "POLICY UNAVAILABLE" in r.message)
+    assert record.levelno == logging.CRITICAL
+    assert "source-unreadable×1" in record.message
+    assert "nothing is enforced" in record.message
+    assert not any("plugin idle" in m for m in caplog.messages)
+    assert ctx.register_hook.call_count == 1
+    assert activation_module.read_activation_records(config_dir)
+
+
+def test_register_missing_config_stays_idle(
+    monkeypatch, tmp_path, init_register, caplog
+):
+    """A fresh install with no config is idle, not a critical policy failure."""
+    monkeypatch.setattr(
+        init_register.config,
+        "load_config",
+        lambda: {"patterns": [], "allow_patterns": [], "deny_patterns": []},
+    )
+    monkeypatch.setattr(
+        init_register.config,
+        "last_inspection_state",
+        lambda: (False, _inspection_diagnostics(init_register, "source-missing")),
+    )
+
+    with caplog.at_level(logging.INFO):
+        init_register.register(MagicMock())
+
+    assert any("plugin idle" in m for m in caplog.messages)
+    assert not any("POLICY UNAVAILABLE" in m for m in caplog.messages)
+
+
+def test_register_complete_inspection_keeps_policy_line(
+    monkeypatch, tmp_path, init_register, activation_module, caplog
+):
+    """A complete inspection keeps 062's policy line unchanged."""
+    config_dir = tmp_path / "policy"
+    config_dir.mkdir()
+    monkeypatch.setattr(init_register.config, "load_config", lambda: dict(BLOCK_CONFIG))
+    monkeypatch.setattr(init_register.config, "resolve_config_path", lambda: config_dir)
+    monkeypatch.setattr(
+        init_register.config, "last_inspection_state", lambda: (True, ())
+    )
+    ctx = MagicMock()
+
+    with caplog.at_level(logging.INFO):
+        init_register.register(ctx)
+
+    assert any("active in this process" in m for m in caplog.messages)
+    assert not any("PARTIAL POLICY" in m for m in caplog.messages)
+    assert not any("POLICY UNAVAILABLE" in m for m in caplog.messages)
+    assert ctx.register_hook.call_count == 1
+    assert activation_module.read_activation_records(config_dir)
+
+
 # ---------------------------------------------------------------------------
 # Hook: argument handling
 # ---------------------------------------------------------------------------
