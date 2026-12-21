@@ -32,17 +32,33 @@ Only two places ship deny rules: `00-test.yaml` (disabled test rule) and the dis
 
 ### The 08 severity switch
 
-`block-destructive` ships enabled and prompts on the ten rules. To hard-block the same
-commands instead:
+`block-destructive` ships enabled and prompts on the ten rules. Leave it
+enabled: it is also the state you return to when the deny switch is turned off.
+
+To hard-block the same commands instead:
 
 ```bash
 hermes custom-dangerous-patterns enable --group deny-destructive
-# optional: stop prompting for the block copies
-hermes custom-dangerous-patterns disable --group block-destructive
 ```
 
-To go back to prompting, disable `deny-destructive`. Deny is evaluated before block, so
-enabling it is enough while both groups are on.
+Deny is evaluated before block, so this is enough while both groups are on:
+the deny copies win and the block copies never prompt. You may disable
+`block-destructive` afterwards if you do not want the prompt fallback.
+
+To go back to prompting, restore the block group first and verify it before
+disabling deny:
+
+```bash
+hermes custom-dangerous-patterns enable --group block-destructive
+hermes custom-dangerous-patterns list --group block-destructive --enabled
+hermes custom-dangerous-patterns disable --group deny-destructive
+```
+
+Stop if the enable or the list check fails: disabling deny without an enabled
+block copy would leave those commands ungated. Deny still wins while both
+groups are on, so the commands stay hard-blocked during the transition.
+Confirm the final state with `hermes custom-dangerous-patterns list` and
+restart every Hermes process that loaded the policy; activation is per-process.
 
 ## Best practices for writing rules
 

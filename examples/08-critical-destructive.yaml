@@ -1,15 +1,24 @@
 # Paired severity switch for the most destructive commands.
 #
 # The block group ships ENABLED: each command raises the normal approval
-# prompt. The deny group ships DISABLED with the SAME regexes. Enable it to
-# hard-block instead of prompting (deny is evaluated before block, so
-# disabling the block group is optional):
+# prompt. Leave it enabled -- it is the state you return to when the deny
+# switch is turned off. The deny group ships DISABLED with the SAME regexes.
+# Enable it to hard-block instead of prompting (deny is evaluated before
+# block, so the block copies never prompt while both are on, and disabling
+# the block group is optional):
 #
 #   hermes custom-dangerous-patterns enable --group deny-destructive
 #
-# To return to prompting:
+# To return to prompting, restore and verify the block group FIRST, then
+# disable deny. Deny still wins during the transition. Stop if the enable
+# fails -- disabling deny then leaves those commands ungated:
 #
+#   hermes custom-dangerous-patterns enable --group block-destructive
+#   hermes custom-dangerous-patterns list --group block-destructive --enabled
 #   hermes custom-dangerous-patterns disable --group deny-destructive
+#
+# Confirm the final state with list and restart every Hermes process that
+# loaded the policy.
 #
 # tests/test_examples_ruleset.py asserts that the two groups stay in sync:
 # every enabled block rule here has a disabled deny twin with the same regex.
