@@ -21,7 +21,7 @@ Hermes loads plugins as `hermes_plugins.<slug>` packages. Absolute imports again
 
 `config.py` has a module-level `_config_cache`. The running agent's hook sees the startup policy: calling `load_config()` again returns the cached dict, so mid-session config edits are silently ignored until restart. `force=True` bypasses the cache for tests and one-off reads, and CLI mutations use `load_config_for_write()` (fresh disk read, no cache update, no integrity-baseline update) because they must see the current file state before writing. Every CLI write verifies the source revision it loaded against the files immediately before saving, so a stale edit is refused instead of overwritten.
 
-Path resolution also caches its one-shot legacy migration result (`_migration_result`). Migration runs once, before the config cache is populated. A failed migration leaves the legacy file readable as a fallback; it is never retried within the same process. Tests reset both globals with the isolated HOME.
+Path resolution also caches its one-shot legacy migration result (`_migration_result`). Migration runs once, before the config cache is populated. A failed migration leaves the legacy file readable as a fallback; it is never retried within the same process. `_last_inspection` keeps the inspection behind the cached policy for registration's disclosure; a cache hit never updates it. Tests reset all three globals with the isolated HOME.
 
 ### Never write to Hermes core — including its tables
 

@@ -77,6 +77,7 @@ def isolated_home(monkeypatch, tmp_path: Path) -> Path:
         config_module = sys.modules["config"]
         config_module._migration_result = None
         config_module._config_cache = None
+        config_module._last_inspection = None
 
     return home
 
@@ -128,6 +129,7 @@ def reset_config_cache(monkeypatch):
     import config as config_module
 
     monkeypatch.setattr(config_module, "_config_cache", None)
+    monkeypatch.setattr(config_module, "_last_inspection", None)
 
 
 @pytest.fixture
@@ -234,6 +236,7 @@ def init_register(monkeypatch, tmp_path):
 
     # Reset module-level caches so each test starts fresh
     modules["config"]._config_cache = None
+    modules["config"]._last_inspection = None
     modules["patterns"]._block_compiled = []
     modules["patterns"]._allow_compiled = []
 

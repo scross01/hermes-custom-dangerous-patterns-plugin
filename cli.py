@@ -46,7 +46,12 @@ def cmd_list(
     builtins: bool = False,
 ) -> tuple[str | Text, int]:
     """List all user-defined patterns with their type, status, and description."""
-    from .config import load_config, resolve_config_path
+    from .config import (
+        get_config_path_display,
+        last_inspection_state,
+        load_config,
+        resolve_config_path,
+    )
 
     config_path = resolve_config_path()
     config = load_config(force=True, integrity_check=False)
@@ -60,12 +65,9 @@ def cmd_list(
         out.add("Run `hermes custom-dangerous-patterns init` to create a starter config.\n")
         return out.render(), 0
 
-    # Build config path display at start
-    if config_path.is_dir():
-        yaml_files = sorted(config_path.glob("*.yaml"))
-        path_display = f"{config_path} ({len(yaml_files)} files)"
-    else:
-        path_display = str(config_path)
+    # Build config path display at start (reports an unreadable directory as
+    # such instead of claiming zero files).
+    path_display = get_config_path_display(config_path)
 
     lines: list[Output] = []
     lines.append(path_info("Config", path_display))
@@ -138,7 +140,14 @@ def cmd_list(
     )
     if total_shown == 0:
         message_line = Output().add("\n")
-        if has_any_patterns and (pattern_type or group or search or disabled or enabled):
+        policy_complete, _policy_diagnostics = last_inspection_state()
+        if not has_any_patterns and not policy_complete:
+            message_line.add(
+                "Policy could not be inspected completely. "
+                "Run `hermes custom-dangerous-patterns validate`.",
+                "muted",
+            )
+        elif has_any_patterns and (pattern_type or group or search or disabled or enabled):
             message_line.add("No patterns match your filters.", "muted")
         else:
             message_line.add(
@@ -188,7 +197,7 @@ def cmd_test(
     carried structurally and user data is never markup-parsed -- and an
     already-plain string when it is not. Both keep the two-tuple shape.
     """
-    from .config import load_config, resolve_config_path
+    from .config import get_config_path_display, load_config, resolve_config_path
     from .display import result_panel
     from .messages import approval_message, deny_block_message
     from .patterns import (
@@ -230,13 +239,12 @@ def cmd_test(
 
     config = load_config(force=True, integrity_check=False)
     compile_all(config)
+    from .config import last_inspection_state
+
+    policy_complete, _policy_diagnostics = last_inspection_state()
 
     config_path = resolve_config_path()
-    if config_path.is_dir():
-        yaml_files = sorted(config_path.glob("*.yaml"))
-        path_display = f"{config_path} ({len(yaml_files)} files)"
-    else:
-        path_display = str(config_path)
+    path_display = get_config_path_display(config_path)
 
     # ── Evaluate, in runtime order ─────────────────────────────────────────
 
@@ -431,6 +439,12 @@ def cmd_test(
     if notice:
         add(notice, "muted")
         add("\n")
+    if not policy_complete and config_path.exists():
+        add("⚠ ", "warning")
+        add(
+            "The disk policy could not be inspected completely; this preview "
+            "may be missing rules. Run `hermes custom-dangerous-patterns validate`.\n"
+        )
 
     return _assemble_test_output(pieces), 0
 
@@ -1374,7 +1388,7 @@ def cmd_info(check: bool = False) -> tuple[str | Text, int]:
         )
         return Output().extend_lines(lines).render(), (2 if check else 0)
 
-    path_display = get_config_path_display()
+    path_display = get_config_path_display(config_path)
     lines.append(path_info("Config", path_display))
 
     # One inspection supplies every disk-derived line below and the activation
@@ -2234,19 +2248,19 @@ def _add_noninteractive(
     force: bool = False,
 ) -> tuple[Rendered, int]:
     """Add a pattern via CLI flags."""
-    from .config import append_to_yaml_file, save_config
-    from .patterns import EXPECTED_REGEX_ERRORS
+    from .config import _normalize_pattern, append_to_yaml_file, save_config
 
-    # Validate regex
-    try:
-        re.compile(pattern, re.IGNORECASE | re.DOTALL)
-    except EXPECTED_REGEX_ERRORS as exc:
+    # Validate and normalize exactly as the loader will: the stored text must
+    # be the text that was proven to compile.
+    normalized_pattern, pattern_error = _normalize_pattern(pattern)
+    if normalized_pattern is None:
         from .display import Output
 
         out = Output().add("✗ ", "error").add("Error: invalid regex '")
-        out.add(pattern, "bold").add("': ").add(str(exc)).add("\n")
+        out.add(pattern, "bold").add("': ").add(str(pattern_error)).add("\n")
         out.add("Pattern not added.\n")
         return out.render(), 1
+    pattern = normalized_pattern
 
     # Allow patterns are retired outright — see _refuse_allow_add.
     if pattern_type == "allow":
@@ -3209,8 +3223,8 @@ def register_cli(subparser: argparse.ArgumentParser) -> None:
         "--check",
         action="store_true",
         help="Exit 0 when every live process matches disk policy, 1 when any "
-        "verified process is stale, 2 when unknown (no record, or any "
-        "unverified record)",
+        "verified process is stale, 2 when unknown (no record, any unverified "
+        "record, or a disk policy that could not be inspected completely)",
     )
     info_p.set_defaults(func=_handle_info)
 

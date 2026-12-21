@@ -371,13 +371,16 @@ def resolve_config_path() -> Path:
     return _resolve_config_path()
 
 
-def get_config_path_display() -> str:
+def get_config_path_display(path: Path | None = None) -> str:
     """Return a human-readable description of the config path.
 
     The supported model is a directory. A regular file is shown as the
-    read-only legacy fallback used while migration cannot complete.
+    read-only legacy fallback used while migration cannot complete. *path*
+    defaults to the resolved configuration path; callers that already
+    resolved it pass it in so they describe the same path they read.
     """
-    path = _resolve_config_path()
+    if path is None:
+        path = _resolve_config_path()
     if path.is_dir():
         try:
             yaml_files = _directory_yaml_files(path)
@@ -651,9 +654,12 @@ def _current_source_revision(path: Path) -> ConfigRevision:
     """Enumerate *path*'s sources now and digest their current bytes.
 
     Uses the same source order as loading, so a created, removed, renamed or
-    rewritten source always changes the tuple. Unreadable sources are recorded
-    as ``None`` instead of aborting: the comparison reports a conflict and the
-    caller's normal error handling decides what to do.
+    rewritten source always changes the tuple. An individual unreadable source
+    is recorded as ``None`` instead of aborting: the comparison reports a
+    conflict and the caller's normal error handling decides what to do. An
+    unreadable config directory cannot be enumerated at all, so its
+    :class:`OSError` propagates and the stale-write verification refuses the
+    write.
     """
     path = Path(path)
     if path.is_dir():
@@ -960,7 +966,7 @@ def _resolve_pattern_text(
     ``"glob-empty"`` (conversion produced nothing) or ``"missing"`` (no usable
     pattern or glob); ``detail`` carries the conversion exception for logging.
     ``effective`` is unstripped; validation normalizes it before compiling
-    and identity callers strip it.
+    and identity callers normalize it through the same helper.
 
     Shared by :func:`_validate_pattern` and :func:`_entry_identity` so
     precedence and glob conversion cannot drift apart.
@@ -987,6 +993,40 @@ def _resolve_pattern_text(
         return None, glob_str, explicit, "missing", None
 
     return pattern, glob_str, explicit, None, None
+
+
+def _normalize_pattern(pattern: str) -> tuple[str | None, BaseException | None]:
+    """Return the expression to compile and store for *pattern*.
+
+    The stripped form is preferred because it is also the dedup identity.
+    Surrounding whitespace can be significant in a regex, though: an escaped
+    trailing space (``foo\\ ``) or a quantifier over a space (``" *"``) is part
+    of the expression, and stripping it changes or invalidates the match. When
+    the stripped form does not compile, leading padding is dropped first and
+    the resolved text is kept last -- each only when it actually compiles.
+
+    Returns ``(expression, None)`` on success or ``(None, first_error)`` when
+    no form compiles, where ``first_error`` is the failure of the preferred
+    (stripped) form. Validation, identity and the CLI pre-check all use this
+    one function so the stored, compiled and deduplicated text cannot diverge.
+    """
+    import re
+
+    try:
+        from .patterns import EXPECTED_REGEX_ERRORS
+    except ImportError:
+        from patterns import EXPECTED_REGEX_ERRORS  # type: ignore[import-untyped]
+
+    first_error: BaseException | None = None
+    for candidate in dict.fromkeys((pattern.strip(), pattern.lstrip(), pattern)):
+        try:
+            re.compile(candidate, re.IGNORECASE | re.DOTALL)
+        except EXPECTED_REGEX_ERRORS as exc:
+            if first_error is None:
+                first_error = exc
+            continue
+        return candidate, None
+    return None, first_error
 
 
 def _validate_pattern(
@@ -1071,32 +1111,15 @@ def _validate_pattern(
 
     assert pattern is not None
 
-    import re
-
     # Normalize before compiling: validation must prove the exact expression
-    # it stores, and the stripped form is also the dedup identity. An escaped
-    # trailing space is part of the regex, not padding -- stripping ``foo\ ``
-    # yields the invalid ``foo\`` -- so drop only leading padding, and finally
-    # keep the resolved text, when that is what compiles. Either way the stored
-    # value is the compiled one.
-    normalized_pattern = pattern.strip()
-    compile_error: BaseException | None = None
-    for candidate in dict.fromkeys((normalized_pattern, pattern.lstrip(), pattern)):
-        try:
-            re.compile(candidate, re.IGNORECASE | re.DOTALL)
-        except EXPECTED_REGEX_ERRORS as exc:
-            normalized_pattern = candidate
-            compile_error = exc
-            continue
-        normalized_pattern = candidate
-        compile_error = None
-        break
-    if compile_error is not None:
+    # it stores, and _normalize_pattern is also what identity uses.
+    normalized_pattern, compile_error = _normalize_pattern(pattern)
+    if normalized_pattern is None:
         logger.warning(
             "custom-dangerous-patterns: %s[%d] invalid regex %r: %s — skipping",
             field,
             index,
-            normalized_pattern,
+            pattern.strip(),
             compile_error,
         )
         reject("regex-invalid", "pattern is not a valid regular expression")
@@ -1569,12 +1592,10 @@ def _entry_identity(entry: Any) -> str | None:
 
     Mirrors :func:`_validate_pattern`'s precedence: a non-empty explicit
     ``pattern`` wins over ``glob``; otherwise a non-empty ``glob`` is
-    converted to its regex. The identity is the normalized regex text used as
-    the dedup key -- never raw glob text, a description, or a semantically
-    equivalent spelling -- so a glob-only entry and its regenerated regex
-    compare equal. Validation normally stores that same form; a regex whose
-    trailing escaped space is significant is the one case where validation
-    keeps the resolved text instead.
+    converted to its regex. Identity is the exact text validation stores --
+    :func:`_normalize_pattern` is shared by both -- so a glob-only entry and
+    its regenerated regex compare equal, and whitespace that is significant
+    to the regex is never collapsed.
 
     Entries without a usable, compilable identity return None: invalid
     entries must never enter a lookup map, and a malformed (mapping or
@@ -1586,19 +1607,8 @@ def _entry_identity(entry: Any) -> str | None:
     effective, _glob, _explicit, resolution_error, _detail = _resolve_pattern_text(entry)
     if resolution_error is not None or effective is None:
         return None
-
-    try:
-        from .patterns import EXPECTED_REGEX_ERRORS
-    except ImportError:
-        from patterns import EXPECTED_REGEX_ERRORS  # type: ignore[import-untyped]
-
-    import re
-
-    try:
-        re.compile(effective, re.IGNORECASE | re.DOTALL)
-    except EXPECTED_REGEX_ERRORS:
-        return None
-    return effective.strip()
+    normalized, _error = _normalize_pattern(effective)
+    return normalized
 
 
 def _pattern_key(entry: dict[str, Any]) -> str:

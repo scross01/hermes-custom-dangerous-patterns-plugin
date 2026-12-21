@@ -559,7 +559,7 @@ Exit code 0 = valid (warnings allowed), 1 = errors found, 2 = path not found.
 
 Shows config path, pattern counts by type, integrity status, protected patterns, group breakdown, and activation freshness.
 
-Counts are labelled **enabled**/**disabled** (what the YAML says), not "active": a rule can be enabled and still fail to compile. The dashboard also prints the disk policy revision -- the same `policy:` identity activation records store -- and a disk source revision that changes with any source edit, including a comment-only one. When the policy cannot be inspected completely, it warns with the error count and points at `validate`, reports the policy revision as unavailable, and treats activation as unknown rather than comparing processes against a partial policy.
+Counts are labelled **enabled**/**disabled** and describe validated survivors: a rejected entry is not counted, and the policy is marked incomplete instead. The dashboard also prints the disk policy revision (the hash part of the `policy:` identity that activation records store) and a disk source revision that changes with any source edit, including a comment-only one. When the policy cannot be inspected completely, it warns with the error count and points at `validate`, reports the policy revision as unavailable, and treats activation as unknown rather than comparing processes against a partial policy.
 
 ```bash
 hermes custom-dangerous-patterns info

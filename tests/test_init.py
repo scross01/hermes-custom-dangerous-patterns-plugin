@@ -340,12 +340,38 @@ def test_register_missing_config_stays_idle(
         "last_inspection_state",
         lambda: (False, _inspection_diagnostics(init_register, "source-missing")),
     )
+    monkeypatch.setattr(
+        init_register.config, "resolve_config_path", lambda: tmp_path / "absent"
+    )
 
     with caplog.at_level(logging.INFO):
         init_register.register(MagicMock())
 
     assert any("plugin idle" in m for m in caplog.messages)
     assert not any("POLICY UNAVAILABLE" in m for m in caplog.messages)
+
+
+def test_register_source_missing_with_survivors_logs_error(
+    monkeypatch, tmp_path, init_register, activation_module, caplog
+):
+    """A source that vanished mid-read is not a fresh install: stay loud."""
+    config_dir = tmp_path / "policy"
+    config_dir.mkdir()
+    monkeypatch.setattr(init_register.config, "load_config", lambda: dict(BLOCK_CONFIG))
+    monkeypatch.setattr(init_register.config, "resolve_config_path", lambda: config_dir)
+    monkeypatch.setattr(
+        init_register.config,
+        "last_inspection_state",
+        lambda: (False, _inspection_diagnostics(init_register, "source-missing")),
+    )
+
+    with caplog.at_level(logging.INFO):
+        init_register.register(MagicMock())
+
+    record = next(r for r in caplog.records if "PARTIAL POLICY" in r.message)
+    assert record.levelno == logging.ERROR
+    assert "source-missing×1" in record.message
+    assert not any("active in this process" in m for m in caplog.messages)
 
 
 def test_register_complete_inspection_keeps_policy_line(
