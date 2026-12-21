@@ -26,8 +26,9 @@ import json
 import logging
 import os
 import re
+import secrets
+import stat
 import subprocess
-import tempfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -60,6 +61,15 @@ _ISO_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 _REVISION_RE = re.compile(r"policy:[0-9a-f]{12}")
 _RULE_KEY_RE = re.compile(r"cdp:[0-9a-f]{12}")
 _MAX_PROFILE_LENGTH = 64
+
+#: Canonical name of an owned record: a positive decimal PID plus ``.json``.
+_RECORD_NAME_RE = re.compile(r"([1-9][0-9]*)\.json")
+
+#: Writer temporaries. Pruning deletes only this exact grammar; anything else
+#: in the directory is not ours and is left untouched.
+_TMP_PREFIX = ".cdp-activation-"
+_TMP_SUFFIX = ".tmp"
+_TMP_NAME_RE = re.compile(r"\.cdp-activation-[0-9a-f]+\.tmp")
 
 
 # ---------------------------------------------------------------------------
@@ -369,53 +379,214 @@ def _validated_record(data: Any) -> dict[str, Any] | None:
     }
 
 
-def _read_record(path: Path) -> dict[str, Any] | None:
-    """Read one record file; malformed/oversized/unknown-schema is skipped."""
-    try:
-        if path.stat().st_size > _MAX_RECORD_BYTES:
-            logger.debug(
-                "custom-dangerous-patterns: ignoring oversized activation record %s",
-                path,
-            )
+def _owned_record(name: str, record: dict[str, Any] | None) -> bool:
+    """True when *name* is the canonical file of the record it contains.
+
+    Ownership is the conjunction every destructive operation requires: a
+    regular entry named ``<positive pid>.json`` whose validated schema-1
+    payload names the same PID. A foreign JSON file, a future schema or a
+    filename/payload mismatch is never owned, so it is never replaced or
+    pruned.
+    """
+    if record is None:
+        return False
+    match = _RECORD_NAME_RE.fullmatch(name)
+    return match is not None and int(match.group(1)) == record["pid"]
+
+
+class _ActivationDirectory:
+    """A verified activation directory handle.
+
+    Opening refuses a symlinked directory and re-checks the opened inode
+    against the path, so a directory swapped after the check cannot redirect
+    entry operations. On platforms with ``dir_fd`` support every entry
+    operation is anchored to the handle; elsewhere the verified path is used.
+    """
+
+    def __init__(self, path: Path, descriptor: int | None) -> None:
+        self.path = path
+        self.descriptor = descriptor
+        self._dir_fd = (
+            descriptor if descriptor is not None and os.open in os.supports_dir_fd else None
+        )
+
+    @classmethod
+    def open(cls, path: Path, create: bool = False) -> _ActivationDirectory | None:
+        path = Path(path)
+        try:
+            if path.is_symlink():
+                return None
+            if create:
+                path.mkdir(parents=True, exist_ok=True)
+            if not path.is_dir():
+                return None
+            flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            descriptor = os.open(path, flags)
+        except OSError:
             return None
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+        try:
+            opened = os.fstat(descriptor)
+            current = os.lstat(path)
+        except OSError:
+            os.close(descriptor)
+            return None
+        if (
+            not stat.S_ISDIR(opened.st_mode)
+            or stat.S_ISLNK(current.st_mode)
+            or (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino)
+        ):
+            os.close(descriptor)
+            return None
+        return cls(path, descriptor)
+
+    def __enter__(self) -> _ActivationDirectory:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        if self.descriptor is not None:
+            os.close(self.descriptor)
+            self.descriptor = None
+
+    def names(self) -> list[str]:
+        try:
+            return os.listdir(self._dir_fd if self._dir_fd is not None else self.path)
+        except OSError:
+            return []
+
+    def lstat(self, name: str) -> os.stat_result | None:
+        try:
+            if self._dir_fd is not None and os.stat in os.supports_dir_fd:
+                return os.stat(name, dir_fd=self._dir_fd, follow_symlinks=False)
+            return os.lstat(self.path / name)
+        except OSError:
+            return None
+
+    def read_bytes(self, name: str, limit: int) -> bytes | None:
+        """Bounded read of one regular entry without following a symlink."""
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            if self._dir_fd is not None:
+                descriptor = os.open(name, flags, dir_fd=self._dir_fd)
+            else:
+                descriptor = os.open(self.path / name, flags)
+        except OSError:
+            return None
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+                return None
+            chunks: list[bytes] = []
+            remaining = limit + 1
+            while remaining > 0:
+                chunk = os.read(descriptor, min(64 * 1024, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            data = b"".join(chunks)
+            # The size check above can race a growing file; enforce the bound.
+            return None if len(data) > limit else data
+        except OSError:
+            return None
+        finally:
+            os.close(descriptor)
+
+    def unlink(self, name: str) -> bool:
+        try:
+            if self._dir_fd is not None and os.unlink in os.supports_dir_fd:
+                os.unlink(name, dir_fd=self._dir_fd)
+            else:
+                os.unlink(self.path / name)
+            return True
+        except OSError:
+            return False
+
+    def create_temp(self) -> tuple[int, str] | None:
+        """Create an exclusive plugin-prefixed temporary, return ``(fd, name)``."""
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        for _attempt in range(8):
+            name = f"{_TMP_PREFIX}{secrets.token_hex(8)}{_TMP_SUFFIX}"
+            try:
+                if self._dir_fd is not None:
+                    descriptor = os.open(name, flags, 0o600, dir_fd=self._dir_fd)
+                else:
+                    descriptor = os.open(self.path / name, flags, 0o600)
+                return descriptor, name
+            except FileExistsError:
+                continue
+            except OSError:
+                return None
+        return None
+
+    def replace(self, temp_name: str, target_name: str) -> None:
+        if self._dir_fd is not None:
+            os.replace(
+                temp_name,
+                target_name,
+                src_dir_fd=self._dir_fd,
+                dst_dir_fd=self._dir_fd,
+            )
+        else:
+            os.replace(self.path / temp_name, self.path / target_name)
+
+
+def _read_record(directory: _ActivationDirectory, name: str) -> dict[str, Any] | None:
+    """Read one owned record; malformed/oversized/foreign entries are skipped."""
+    info = directory.lstat(name)
+    if info is None or not stat.S_ISREG(info.st_mode):
+        logger.debug(
+            "custom-dangerous-patterns: ignoring nonregular activation record %s",
+            name,
+        )
+        return None
+    data = directory.read_bytes(name, _MAX_RECORD_BYTES)
+    if data is None:
         logger.debug(
             "custom-dangerous-patterns: ignoring unreadable activation record %s",
-            path,
-            exc_info=True,
+            name,
+        )
+        return None
+    try:
+        parsed = json.loads(data.decode("utf-8"))
+    except Exception:
+        logger.debug(
+            "custom-dangerous-patterns: ignoring malformed activation record %s",
+            name,
         )
         return None
 
-    record = _validated_record(data)
-    if record is None:
+    record = _validated_record(parsed)
+    if not _owned_record(name, record):
         logger.debug(
-            "custom-dangerous-patterns: ignoring malformed activation record %s",
-            path,
+            "custom-dangerous-patterns: ignoring non-owned activation record %s",
+            name,
         )
+        return None
     return record
 
 
 def read_activation_records(config_path: Path) -> list[dict[str, Any]]:
     """All valid records beside *config_path*, newest per pid, sorted by pid.
 
-    Never raises and never mutates the directory.
+    Never raises and never mutates the directory. A symlinked directory,
+    nonregular entry or unowned filename is ignored rather than followed.
     """
-    directory = activation_dir(config_path)
-    try:
-        entries = sorted(directory.glob("*.json"))
-    except OSError:
+    directory = _ActivationDirectory.open(activation_dir(config_path))
+    if directory is None:
         return []
 
     newest: dict[int, dict[str, Any]] = {}
-    for entry in entries:
-        record = _read_record(entry)
-        if record is None:
-            continue
-        pid = record["pid"]
-        previous = newest.get(pid)
-        if previous is None or record["recorded_at"] >= previous["recorded_at"]:
-            newest[pid] = record
+    with directory:
+        for name in sorted(directory.names()):
+            if not _RECORD_NAME_RE.fullmatch(name):
+                continue
+            record = _read_record(directory, name)
+            if record is None:
+                continue
+            pid = record["pid"]
+            previous = newest.get(pid)
+            if previous is None or record["recorded_at"] >= previous["recorded_at"]:
+                newest[pid] = record
     return [newest[pid] for pid in sorted(newest)]
 
 
@@ -512,68 +683,77 @@ def _now_iso() -> str:
     return datetime.now(UTC).strftime(_ISO_FORMAT)
 
 
-def _atomic_write_json(target: Path, record: dict[str, Any]) -> None:
-    """Write *record* to *target* via a same-directory temp file + replace."""
-    descriptor, tmp_name = tempfile.mkstemp(
-        prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
-    )
+def _atomic_write_json(
+    directory: _ActivationDirectory, target_name: str, record: dict[str, Any]
+) -> None:
+    """Write *record* to *target_name* via a prefixed temp file + replace."""
+    created = directory.create_temp()
+    if created is None:
+        raise OSError(f"cannot create a temporary record in {directory.path}")
+    descriptor, temp_name = created
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             json.dump(record, handle, sort_keys=True)
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_name, target)
+        directory.replace(temp_name, target_name)
     except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
+        directory.unlink(temp_name)
         raise
 
 
-def _prune_records(directory: Path, keep: Path) -> None:
-    """Best-effort prune: abandoned temp files, old dead records, then a cap.
+def _owned_entries(
+    directory: _ActivationDirectory,
+) -> list[tuple[float, str, dict[str, Any]]]:
+    """Owned records as ``(mtime, name, payload)``; foreign entries excluded."""
+    owned: list[tuple[float, str, dict[str, Any]]] = []
+    for name in directory.names():
+        if not _RECORD_NAME_RE.fullmatch(name):
+            continue
+        info = directory.lstat(name)
+        if info is None or not stat.S_ISREG(info.st_mode):
+            continue
+        record = _read_record(directory, name)
+        if record is None:
+            continue
+        owned.append((info.st_mtime, name, record))
+    return owned
+
+
+def _prune_records(directory: _ActivationDirectory, keep: str) -> None:
+    """Best-effort prune: our abandoned temporaries, old dead records, then a cap.
 
     Runs only on write.  Concurrency is expected (several Hermes processes may
-    write at once), so every filesystem race is tolerated.
+    write at once), so every filesystem race is tolerated.  Only entries the
+    plugin owns are considered: a plugin-prefixed temporary name, or a regular
+    canonical PID file whose validated payload names that PID.  Foreign JSON,
+    symlinks and future schemas are never deleted, and only owned records count
+    toward the cap.
     """
     now = time.time()
 
-    # A crash between mkstemp and os.replace leaves a temp file forever.
-    for entry in directory.glob(".*.tmp"):
-        try:
-            if now - entry.stat().st_mtime > 24 * 60 * 60:
-                entry.unlink()
-        except OSError:
-            pass
-
-    entries: list[tuple[float, Path]] = []
-    for entry in directory.glob("*.json"):
-        try:
-            entries.append((entry.stat().st_mtime, entry))
-        except OSError:
+    # A crash between temp creation and replace leaves a file forever. Only the
+    # exact grammar this writer creates is ours; older or ambiguous names stay.
+    for name in directory.names():
+        if not _TMP_NAME_RE.fullmatch(name):
             continue
-
-    for mtime, entry in entries:
-        if entry == keep or now - mtime <= _STALE_RECORD_AGE_SECONDS:
+        info = directory.lstat(name)
+        if info is None or not stat.S_ISREG(info.st_mode):
             continue
-        record = _read_record(entry)
+        if now - info.st_mtime > 24 * 60 * 60:
+            directory.unlink(name)
+
+    for mtime, name, record in _owned_entries(directory):
+        if name == keep or now - mtime <= _STALE_RECORD_AGE_SECONDS:
+            continue
         # _liveness is None for a dead pid or a reused one (token mismatch);
         # unverified but alive stays.
-        if record is not None and _liveness(record) is not None:
+        if _liveness(record) is not None:
             continue
-        try:
-            entry.unlink()
-        except OSError:
-            pass
+        directory.unlink(name)
 
-    remaining: list[tuple[float, Path]] = []
-    for entry in directory.glob("*.json"):
-        try:
-            remaining.append((entry.stat().st_mtime, entry))
-        except OSError:
-            continue
+    remaining = _owned_entries(directory)
     excess = len(remaining) - _MAX_RECORDS
     if excess <= 0:
         return
@@ -582,31 +762,22 @@ def _prune_records(directory: Path, keep: Path) -> None:
     # Evict records whose process is gone first. The oldest files often belong
     # to a long-lived gateway/worker -- exactly the process this feature exists
     # to report -- so deleting those would turn a useful "stale" into "unknown".
-    for _mtime, entry in ordered:
+    for _mtime, name, record in ordered:
         if excess <= 0:
             break
-        if entry == keep:
+        if name == keep or _liveness(record) is not None:
             continue
-        record = _read_record(entry)
-        if record is not None and _liveness(record) is not None:
-            continue
-        try:
-            entry.unlink()
+        if directory.unlink(name):
             excess -= 1
-        except OSError:
-            pass
 
     # Still over the cap (e.g. every record is live): fall back to mtime order.
-    for _mtime, entry in ordered:
+    for _mtime, name, _record in ordered:
         if excess <= 0:
             break
-        if entry == keep:
+        if name == keep:
             continue
-        try:
-            entry.unlink()
+        if directory.unlink(name):
             excess -= 1
-        except OSError:
-            pass
 
 
 def write_activation_record(
@@ -622,7 +793,9 @@ def write_activation_record(
 
     Nothing is created when the config path itself does not exist: creating
     ``<config>/activation`` would make a later ``init`` believe a policy
-    directory already exists.
+    directory already exists.  A symlinked activation directory, a nonregular
+    target or a target this plugin does not own is refused rather than
+    followed or overwritten.
     """
     try:
         config_path = Path(config_path)
@@ -633,9 +806,6 @@ def write_activation_record(
             )
             return None
 
-        directory = activation_dir(config_path)
-        directory.mkdir(parents=True, exist_ok=True)
-
         revision = identities.get("revision", "")
         if not revision:
             logger.warning(
@@ -643,24 +813,48 @@ def write_activation_record(
             )
             return None
 
-        pid = os.getpid()
-        start_token, started_at = process_start_info(pid)
-        record = {
-            "schema": SCHEMA_VERSION,
-            "pid": pid,
-            "profile": process_profile(),
-            "plugin_version": plugin_version or "unknown",
-            "revision": revision,
-            "block_keys": list(identities.get("block_keys", [])),
-            "deny_keys": list(identities.get("deny_keys", [])),
-            "start_token": start_token,
-            "started_at": started_at,
-            "recorded_at": _now_iso(),
-        }
-        target = directory / f"{pid}.json"
-        _atomic_write_json(target, record)
-        _prune_records(directory, target)
-        return target
+        directory_path = activation_dir(config_path)
+        directory = _ActivationDirectory.open(directory_path, create=True)
+        if directory is None:
+            logger.warning(
+                "custom-dangerous-patterns: could not record this process's activation: "
+                "unsafe activation directory %s",
+                directory_path,
+            )
+            return None
+
+        with directory:
+            pid = os.getpid()
+            target_name = f"{pid}.json"
+            existing = directory.lstat(target_name)
+            if existing is not None:
+                if (
+                    not stat.S_ISREG(existing.st_mode)
+                    or _read_record(directory, target_name) is None
+                ):
+                    logger.warning(
+                        "custom-dangerous-patterns: could not record this process's "
+                        "activation: refusing to overwrite unowned entry %s",
+                        directory_path / target_name,
+                    )
+                    return None
+
+            start_token, started_at = process_start_info(pid)
+            record = {
+                "schema": SCHEMA_VERSION,
+                "pid": pid,
+                "profile": process_profile(),
+                "plugin_version": plugin_version or "unknown",
+                "revision": revision,
+                "block_keys": list(identities.get("block_keys", [])),
+                "deny_keys": list(identities.get("deny_keys", [])),
+                "start_token": start_token,
+                "started_at": started_at,
+                "recorded_at": _now_iso(),
+            }
+            _atomic_write_json(directory, target_name, record)
+            _prune_records(directory, target_name)
+            return directory_path / target_name
     except Exception as exc:  # noqa: BLE001 - must never fail registration
         logger.warning(
             "custom-dangerous-patterns: could not record this process's activation: %s",
