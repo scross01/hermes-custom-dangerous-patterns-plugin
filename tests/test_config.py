@@ -4831,3 +4831,83 @@ def test_directory_dedup_whitespace_variant_keeps_valid_rule(tmp_path):
     # The surviving rule is usable: before normalizing before compilation the
     # override replaced the valid base with the uncompilable ``foo\``.
     assert [rule.pattern for rule, _description in compile_deny_patterns(entries)]
+
+
+# ---------------------------------------------------------------------------
+# Plan 064: one source order for reads, writes and guard prediction
+# ---------------------------------------------------------------------------
+
+
+def _create_source(directory: Path, name: str) -> Path:
+    """Create an empty YAML source; a name matching the sibling goes beside."""
+    path = (
+        directory.parent / name
+        if name == f"{directory.name}.yaml"
+        else directory / name
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{}\n", encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize(
+    "existing, target",
+    [
+        ((), "00-legacy.yaml"),
+        ((), "99-custom.yaml"),
+        ((), "custom-dangerous-patterns.yaml"),
+        (("custom-dangerous-patterns.yaml",), "10-ordinary.yaml"),
+        (("30-winner.yaml",), "20-before.yaml"),
+        (("30-winner.yaml",), "40-after.yaml"),
+        (("00-legacy.yaml",), "00-alpha.yaml"),
+        (("99-custom.yaml",), "zz-late.yaml"),
+        (("00-legacy.yaml", "50-mid.yaml"), "99-custom.yaml"),
+    ],
+)
+def test_source_order_prediction_matches_enumeration(tmp_path, existing, target):
+    """A proposed target lands exactly where enumeration later finds it."""
+    from config import _config_source_files, _order_config_sources
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    directory.mkdir()
+    for name in existing:
+        _create_source(directory, name)
+    target_path = (
+        directory.parent / target
+        if target == f"{directory.name}.yaml"
+        else directory / target
+    )
+
+    predicted = _order_config_sources(
+        directory, [*_config_source_files(directory), target_path]
+    )
+
+    target_path.write_text("{}\n", encoding="utf-8")
+    assert predicted == _config_source_files(directory)
+
+
+def test_source_order_reserved_roles_beat_filenames(tmp_path):
+    """00-legacy.yaml is first and 99-custom.yaml last, whatever the names."""
+    from config import _order_config_sources
+
+    directory = tmp_path / "custom-dangerous-patterns"
+    directory.mkdir()
+
+    ordered = _order_config_sources(
+        directory,
+        [
+            directory / "zz-late.yaml",
+            directory / "99-custom.yaml",
+            directory / "00-legacy.yaml",
+            directory / "10-ordinary.yaml",
+            directory.parent / "custom-dangerous-patterns.yaml",
+        ],
+    )
+
+    assert [source.name for source in ordered] == [
+        "custom-dangerous-patterns.yaml",
+        "00-legacy.yaml",
+        "10-ordinary.yaml",
+        "zz-late.yaml",
+        "99-custom.yaml",
+    ]

@@ -1620,6 +1620,86 @@ class TestAddProtectedGuard:
         ]
         assert winners and winners[0]["protected"] is True
 
+    @pytest.mark.parametrize("pattern_type", ["block", "deny"])
+    @pytest.mark.parametrize("dry_run", [False, True], ids=["write", "dry-run"])
+    @pytest.mark.parametrize(
+        "enabled_flag, protected",
+        [(True, False), (False, True)],
+        ids=["drop-protection", "disable"],
+    )
+    def test_add_protected_migrated_missing_early_target_refused(
+        self, cli_module, hermes_home, pattern_type, dry_run, enabled_flag, protected
+    ):
+        """Migration output precedes ordinary files however their names sort.
+
+        The protected rule lives only in 00-legacy.yaml (migration output);
+        the missing target 00-alpha.yaml is ordinary and therefore enumerated
+        AFTER it. The guard must see the target as the winner, not as an
+        early-inserted file, and refuse before any write.
+        """
+        directory = self.dir_path(hermes_home)
+        directory.mkdir(parents=True)
+        section = "patterns" if pattern_type == "block" else "deny_patterns"
+        _write_yaml(directory / "00-legacy.yaml", {section: [_protected_rule()]})
+        before = self.snapshot(directory)
+        target = directory / "00-alpha.yaml"
+
+        output, exit_code = cli_module.cmd_add(
+            pattern_type=pattern_type,
+            pattern=PROTECTED_ECHO,
+            description="Migrated replacement",
+            enabled_flag=enabled_flag,
+            protected=protected,
+            dry_run=dry_run,
+            target_file="00-alpha.yaml",
+        )
+
+        assert exit_code == 1, output
+        assert "Protected echo" in output
+        assert not target.exists()
+        assert self.snapshot(directory) == before
+
+    def test_add_protected_missing_earlier_target_shadowed_allowed(
+        self, cli_module, hermes_home
+    ):
+        """A missing ordinary target that sorts first stays shadowed: allow it."""
+        directory = self.setup_dir(hermes_home, _config([_protected_rule()]))
+
+        output, exit_code = cli_module.cmd_add(
+            pattern_type="block",
+            pattern=PROTECTED_ECHO,
+            description="Early shadowed add",
+            target_file="00-alpha.yaml",
+        )
+
+        assert exit_code == 0, output
+        assert (directory / "00-alpha.yaml").is_file()
+        winners = [e for e in self.effective() if e.get("protected")]
+        assert winners and winners[0]["description"] == "Protected echo"
+
+    def test_add_protected_forced_write_reloads_to_predicted_winner(
+        self, cli_module, hermes_home
+    ):
+        """After --force the written rule is the effective winner, as predicted."""
+        self.setup_dir(hermes_home, _config([_protected_rule()]))
+
+        output, exit_code = cli_module.cmd_add(
+            pattern_type="block",
+            pattern=PROTECTED_ECHO,
+            description="Forced ordinary winner",
+            target_file="20-mid.yaml",
+            force=True,
+        )
+
+        assert exit_code == 0, output
+        assert "Overriding protected-rule guard" in output
+        winners = [
+            entry
+            for entry in self.effective()
+            if entry.get("description") == "Forced ordinary winner"
+        ]
+        assert winners and winners[0].get("protected") is False
+
     def test_add_protected_target_winner_refused(self, cli_module, hermes_home):
         directory = self.setup_dir(hermes_home, _config([_protected_rule()]))
         before = self.snapshot(directory)
