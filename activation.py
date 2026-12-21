@@ -421,9 +421,18 @@ class _ActivationDirectory:
             if not path.is_dir():
                 return None
             flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-            descriptor = os.open(path, flags)
+            try:
+                descriptor = os.open(path, flags)
+            except OSError:
+                # Platforms without O_DIRECTORY (Windows) cannot open a
+                # directory handle; keep operating on the verified path.
+                if hasattr(os, "O_DIRECTORY"):
+                    return None
+                descriptor = None
         except OSError:
             return None
+        if descriptor is None:
+            return cls(path, None)
         try:
             opened = os.fstat(descriptor)
             current = os.lstat(path)
