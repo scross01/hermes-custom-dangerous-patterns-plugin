@@ -1,5 +1,9 @@
 # Custom Dangerous Patterns plugin for Hermes Agent
 
+A [Hermes Agent](https://github.com/NousResearch/hermes-agent) plugin that adds custom dangerous command patterns to Hermes's built-in approval system.
+
+Version 0.6.0 · Requires Hermes Agent **>=0.21.4** and Python 3.11+.
+
 > **⚠️ USE AT YOUR OWN RISK**
 >
 > This plugin is in **early development** and has not been rigorously tested
@@ -9,11 +13,14 @@
 > piped commands, or edge cases in the approval flow may bypass detection.
 > **Do not rely on this plugin as your sole safety net for critical operations.**
 
-A [Hermes Agent](https://github.com/NousResearch/hermes-agent) plugin that adds custom dangerous command patterns to Hermes's built-in approval system.
+> **Upgrading from 0.5.x?** 0.6.0 makes the config directory the only supported
+> configuration model. A legacy `custom-dangerous-patterns.yaml` is migrated
+> automatically on first run and the original is kept as a `.migrated` backup
+> — see [Upgrading from a single config file](#upgrading-from-a-single-config-file).
 
 > **Upgrading from 0.4.x?** 0.5.0 stops modifying Hermes internals and **removes
 > allow patterns**. If you have an existing config, start with
-> [Migrating to 0.5.0](https://github.com/scross01/custom-dangerous-patterns-plugin/wiki/Migrating-to-0.5.0)
+> [Migrating to 0.5.0](https://github.com/scross01/hermes-custom-dangerous-patterns-plugin/wiki/Migrating-to-0.5.0)
 > — it covers what changed, why, and how to update.
 
 ## What It Does
@@ -30,7 +37,7 @@ This plugin lets you define **your own patterns** in a YAML config file. They ge
 
 ## Installation
 
-### Recommended: Install via Hermes CLI
+### Step 1: Install the plugin
 
 ```bash
 hermes plugins install scross01/hermes-custom-dangerous-patterns-plugin
@@ -44,15 +51,16 @@ and prompts to enable it. Use `--enable` to skip the prompt:
 hermes plugins install scross01/hermes-custom-dangerous-patterns-plugin --enable
 ```
 
-### Updating
-
-```bash
-hermes plugins update custom-dangerous-patterns
-```
-
-Then restart Hermes for the changes to take effect.
-
 ### Step 2: Create the config
+
+> **The example packs are real policy, not samples.** `05-git-write.yaml`,
+> `06-shell-repo-destruction.yaml` and `07-bypass-attempts.yaml` contain deny
+> rules that can block ordinary repository workflows, and deny is never bypassed
+> by `--yolo` or `approvals.mode: off`. Review the copied files before relying
+> on them, and delete or disable whatever you did not intend to enforce.
+>
+> `--force` recreates the managed starter and example files in an existing
+> directory; it does not erase other configuration you keep there.
 
 Easiest — use the interactive bootstrap:
 
@@ -68,15 +76,6 @@ This creates the directory returned by the config resolver
   `05-git-write.yaml`, `06-shell-repo-destruction.yaml`, `07-bypass-attempts.yaml`
 
 Without `--with-examples`, only the minimal `[TEST]` starter is written.
-
-> **The example packs are real policy, not samples.** `05-git-write.yaml`,
-> `06-shell-repo-destruction.yaml` and `07-bypass-attempts.yaml` contain deny
-> rules that can block ordinary repository workflows, and deny is never bypassed
-> by `--yolo` or `approvals.mode: off`. Review the copied files before relying
-> on them, and delete or disable whatever you did not intend to enforce.
->
-> `--force` recreates the managed starter and example files in an existing
-> directory; it does not erase other configuration you keep there.
 
 Or create `~/.hermes/custom-dangerous-patterns/` manually — see [Configuration](#configuration).
 
@@ -122,6 +121,14 @@ test name or `/tmp` path guarantees that a represented operation could not
 lose data if it were actually run against the wrong target. `test` evaluates
 strings against your pattern layers; only the live run above exercises
 Hermes's approval gate.
+
+### Updating
+
+```bash
+hermes plugins update custom-dangerous-patterns
+```
+
+Then restart Hermes for the changes to take effect.
 
 ## Configuration
 
@@ -278,7 +285,7 @@ command_allowlist:
 ```
 
 > Why the feature was removed rather than kept, and what else changed in 0.5.0:
-> [Migrating to 0.5.0](https://github.com/scross01/custom-dangerous-patterns-plugin/wiki/Migrating-to-0.5.0).
+> [Migrating to 0.5.0](https://github.com/scross01/hermes-custom-dangerous-patterns-plugin/wiki/Migrating-to-0.5.0).
 
 ### A Note on `\b` (Word Boundaries)
 
@@ -334,7 +341,7 @@ them on every `terminal` call:
   actual command and is exact — use it when you need to know.
 
 > Full ordering table, per-surface behaviour, and the reasoning behind each
-> decision: [Migrating to 0.5.0](https://github.com/scross01/custom-dangerous-patterns-plugin/wiki/Migrating-to-0.5.0).
+> decision: [Migrating to 0.5.0](https://github.com/scross01/hermes-custom-dangerous-patterns-plugin/wiki/Migrating-to-0.5.0).
 
 ### Config Integrity & Protected Patterns
 
@@ -739,8 +746,8 @@ written and no core function is rebound.
 ```
 Hermes startup:
   1. Plugin discovery → register(ctx) runs
-  2. Resolves config path (env var → ~/.hermes/custom-dangerous-patterns/ directory or single .yaml file)
-  3. Loads YAML (supports directory mode: all *.yaml files merged)
+  2. Resolves the config directory (env var → ~/.hermes/custom-dangerous-patterns/; a legacy single .yaml file is migrated first, or read as a read-only fallback)
+  3. Loads and merges every *.yaml file in the directory
   4. Runs integrity checks (config SHA-256 hash, protected pattern verification)
   5. Compiles regex patterns (block, deny)
   6. Registers one pre_tool_call hook
@@ -767,7 +774,7 @@ surface:
 | **`--yolo` / `approvals.mode: off`** | Block patterns are bypassed, exactly as built-ins are. **Deny patterns still block.** |
 
 > Full ordering table, per-surface behaviour, and the reasoning behind each
-> design decision: [Migrating to 0.5.0](https://github.com/scross01/custom-dangerous-patterns-plugin/wiki/Migrating-to-0.5.0).
+> design decision: [Migrating to 0.5.0](https://github.com/scross01/hermes-custom-dangerous-patterns-plugin/wiki/Migrating-to-0.5.0).
 
 ### CLI output and normalization
 
@@ -897,7 +904,7 @@ is written. This is a one-time re-grant, and it means that editing a pattern's
 *description* no longer discards your approval.
 
 > Background and the full list of 0.5.0 changes:
-> [Migrating to 0.5.0](https://github.com/scross01/custom-dangerous-patterns-plugin/wiki/Migrating-to-0.5.0).
+> [Migrating to 0.5.0](https://github.com/scross01/hermes-custom-dangerous-patterns-plugin/wiki/Migrating-to-0.5.0).
 
 ### Deny patterns not blocking
 
