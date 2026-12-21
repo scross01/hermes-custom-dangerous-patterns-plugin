@@ -126,7 +126,7 @@ log one expected integrity warning while the new baseline is recorded.
 **Breaking.** The plugin no longer modifies any Hermes internal — enforcement now runs
 through the public `pre_tool_call` hook, and approvals granted under 0.4.x must be
 granted once more. Background and reasoning:
-[Migrating to 0.5.0](https://github.com/scross01/custom-dangerous-patterns-plugin/wiki/Migrating-to-0.5.0).
+[Migrating to 0.5.0](https://github.com/scross01/hermes-custom-dangerous-patterns-plugin/wiki/Migrating-to-0.5.0).
 
 - All Hermes core overrides removed; block and deny patterns are enforced through a single public `pre_tool_call` hook.
 - Block patterns now route through Hermes's own human approval prompt; deny patterns still block unconditionally.
