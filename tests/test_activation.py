@@ -105,12 +105,22 @@ def test_revision_stable_across_order_and_duplicates(activation_module):
         block=[(r"\becho\b", "Echo"), (r"\baws\b", "AWS")],
         deny=[(r"\bruby\b", "Ruby")],
     )
-    second = _identities(
+    reordered = _identities(
         activation_module,
         block=[(r"\baws\b", "AWS"), (r"\becho\b", "Echo"), (r"\baws\b", "AWS again")],
         deny=[(r"\bruby\b", "Ruby"), (r"\bruby\b", "Ruby again")],
     )
-    assert first["revision"] == second["revision"]
+    duplicated = _identities(
+        activation_module,
+        block=[(r"\becho\b", "Echo"), (r"\baws\b", "AWS"), (r"\baws\b", "AWS again")],
+        deny=[(r"\bruby\b", "Ruby"), (r"\bruby\b", "Ruby again")],
+    )
+    # Reordering overlapping block rules changes the first match, so the
+    # revision must change even though the key SET is identical.
+    assert first["revision"] != reordered["revision"]
+    assert first["block_keys"] == reordered["block_keys"] == sorted(first["block_keys"])
+    # A duplicate after the first occurrence adds no enforcement.
+    assert first["revision"] == duplicated["revision"]
     assert first["block_count"] == 2
     assert first["deny_count"] == 1
 
@@ -154,6 +164,82 @@ def test_revision_ignores_disabled_entries(activation_module):
     )
     assert identities["revision"] == enabled_only["revision"]
     assert identities["block_count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Block precedence in the revision (plan 071)
+# ---------------------------------------------------------------------------
+#
+# The first matching block rule selects the approval key, so the revision
+# follows first-occurrence order. It is still a set for counts and
+# missing/extra, and deny order stays canonical.
+
+
+def _first_match_key(activation_module, rules, command: str):
+    for regex, _description in rules:
+        if regex.search(command):
+            return activation_module.rule_key_for(regex.pattern)
+    return None
+
+
+def test_activation_order_first_match_key_changes_on_reversal(activation_module):
+    broad = (r"\becho\b", "Broad echo")
+    narrow = (r"\becho\s+deny\b", "Narrow echo")
+
+    assert _first_match_key(
+        activation_module, _rules(broad, narrow), "echo deny"
+    ) == activation_module.rule_key_for(broad[0])
+    assert _first_match_key(
+        activation_module, _rules(narrow, broad), "echo deny"
+    ) == activation_module.rule_key_for(narrow[0])
+
+
+def test_activation_order_reversal_changes_revision_not_key_set(activation_module):
+    broad = (r"\becho\b", "Broad echo")
+    narrow = (r"\becho\s+deny\b", "Narrow echo")
+    forward = _identities(activation_module, block=[broad, narrow])
+    reversed_ = _identities(activation_module, block=[narrow, broad])
+
+    assert forward["block_keys"] == reversed_["block_keys"]
+    assert forward["block_count"] == reversed_["block_count"] == 2
+    assert forward["revision"] != reversed_["revision"]
+
+
+def test_activation_order_unchanged_block_order_is_stable(activation_module):
+    rules = [(r"\becho\b", "Echo"), (r"\baws\b", "AWS")]
+    assert (
+        _identities(activation_module, block=rules)["revision"]
+        == _identities(activation_module, block=rules)["revision"]
+    )
+
+
+def test_activation_order_deny_order_is_canonical(activation_module):
+    forward = _identities(activation_module, deny=[(r"\becho\b", "Echo"), (r"\baws\b", "AWS")])
+    reversed_ = _identities(activation_module, deny=[(r"\baws\b", "AWS"), (r"\becho\b", "Echo")])
+    assert forward["revision"] == reversed_["revision"]
+
+
+def test_activation_order_disabled_entries_do_not_shift_order(activation_module):
+    enabled = activation_module.identities_for_config(
+        {
+            "patterns": [
+                {"pattern": r"\becho\b", "description": "Echo"},
+                {"pattern": r"\baws\b", "description": "AWS"},
+            ],
+            "deny_patterns": [],
+        }
+    )
+    with_disabled = activation_module.identities_for_config(
+        {
+            "patterns": [
+                {"pattern": r"\becho\b", "description": "Echo"},
+                {"pattern": r"\bruby\b", "description": "Ruby", "enabled": False},
+                {"pattern": r"\baws\b", "description": "AWS"},
+            ],
+            "deny_patterns": [],
+        }
+    )
+    assert enabled["revision"] == with_disabled["revision"]
 
 
 # ---------------------------------------------------------------------------
