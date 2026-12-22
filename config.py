@@ -2054,11 +2054,13 @@ def remove_entry_from_file(
 ) -> bool:
     """Delete exactly one pattern entry from a config directory.
 
-    Scans every YAML file in the directory, matching by canonical
-    effective-regex identity so a glob-only entry matches its regenerated
-    regex. The selected document is rewritten atomically with ruamel.yaml
-    round-trip loading, preserving comments and formatting. A legacy
-    single-file path is refused: directory delta writes own mutation.
+    Scans every YAML source of the directory (including the combined-mode
+    sibling the loader also reads), matching by canonical effective-regex
+    identity so a glob-only entry matches its regenerated regex. The selected
+    document is rewritten atomically with ruamel.yaml round-trip loading,
+    preserving comments and formatting. A legacy single-file path is refused:
+    directory delta writes own mutation, and an entry found only in a legacy
+    source outside the directory raises instead of being rewritten there.
 
     When *expected_revision* is given, the directory is compared to it
     immediately before the write; a source changed since it was loaded raises
@@ -2066,9 +2068,9 @@ def remove_entry_from_file(
 
     Returns True only after a successful write, and False only when no
     matching entry exists. Ambiguous identity, a protected duplicate that
-    was not itself selected, and any read/parse/serialize/write failure
-    raise OSError instead: the caller must never report a removal that did
-    not happen.
+    was not itself selected, a match in a legacy source outside the
+    directory, and any read/parse/serialize/write failure raise OSError
+    instead: the caller must never report a removal that did not happen.
     """
     from ruamel.yaml import YAML
 
@@ -2081,7 +2083,7 @@ def remove_entry_from_file(
     if not config_path.is_dir():
         raise OSError(f"refusing to remove from {config_path}: not a config directory")
     try:
-        files_to_scan = _directory_yaml_files(config_path)
+        files_to_scan = _config_source_files(config_path)
     except OSError as exc:
         raise OSError(f"cannot read config directory {config_path}: {exc}") from exc
 
@@ -2128,6 +2130,11 @@ def remove_entry_from_file(
         )
 
     yf, raw, section, index = matches[0]
+    if yf.parent != config_path:
+        raise OSError(
+            f"refusing to remove from legacy source {yf}: "
+            "the selected directory owns mutation; migrate it or edit it directly"
+        )
     if section[index].get("protected") and not requested_protected:
         raise OSError(
             f"refusing to remove a protected entry from {yf}: "

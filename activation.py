@@ -235,7 +235,9 @@ def _linux_start_info(pid: int) -> tuple[str | None, str | None]:
         if boot_time is not None:
             started = datetime.fromtimestamp(boot_time + start_ticks / clock_ticks, tz=UTC)
             started_at = started.strftime(_ISO_FORMAT)
-    except (OSError, ValueError, IndexError):
+    except (OSError, ValueError, IndexError, OverflowError):
+        # Fail soft: a corrupt or out-of-range /proc value must not crash the
+        # activation report. fromtimestamp raises OverflowError past year 9999.
         started_at = None
 
     return token, started_at
