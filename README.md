@@ -171,6 +171,13 @@ such as `policy.dev/` may share it. Rules in `policy.prod/` take precedence.
 An exact sibling `policy.prod.yaml` migrates into `policy.prod/00-legacy.yaml`
 as usual. CLI changes stay in the selected directory.
 
+If `policy.yaml` was already migrated into `policy/00-legacy.yaml` (for
+example by a startup that named `policy.yaml`), the dotted directory keeps
+reading that file as the same shared baseline. Only the exact
+`00-legacy.yaml` carrying `policy.yaml`'s migration marker is accepted, and
+neither that file nor `policy/` may be a symlink. Other overrides in
+`policy/` and `*.migrated` backups are never imported.
+
 An override naming the **file** `policy.prod.yaml` keeps its own policy
 without importing `policy.yaml`, including after migration. Keep the same
 override spelling across restarts. Review the merged rules with
