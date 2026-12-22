@@ -2,35 +2,13 @@
 
 ## Unreleased
 
-- New match-log files are created owner-only (`0600`) on POSIX instead of
-  inheriting the process umask. Existing files and rotated backups are never
-  chmod'ed: review them separately. Rotation and append semantics are
-  unchanged.
-- Both log readers now retain at most the requested limit in a bounded
-  min-heap instead of buffering and sorting the whole history. Records and
-  order are unchanged, the limit still scans every source, and the match-log
-  reader stays bounded when it feeds the merged reader.
-
-- Activation revisions now follow block-rule order, because the first matching
-  rule selects the approval key. Reordering overlapping block rules marks
-  running processes stale even when the rule set is unchanged; records from
-  older versions use the previous sorted formula and are reported stale once,
-  so restart each process after upgrading.
-
-- Activation records that would exceed the size cap are written in a compact
-  form that keeps the policy revision (so `info --check` still sees the process)
-  but drops the rule lists; rule-level difference counts are then reported as
-  unavailable instead of zero. Record reads stay bounded at cap plus one byte.
-  Older plugin versions ignore compact records, so upgrade and restart every
-  Hermes process.
-
 ## 0.6.0
 
 **Breaking.** The config directory is now the only supported configuration
 model. A legacy `~/.hermes/custom-dangerous-patterns.yaml` (or a YAML-shaped
 `HERMES_CUSTOM_PATTERNS_PATH`) is migrated on first run into `00-legacy.yaml`
 inside the directory; the original is kept as a `.migrated` backup. Single-file
-writes and combined mode are removed. Duplicate entries with the same pattern
+writes are removed. Duplicate entries with the same pattern
 identity collapse under directory deduplication. If migration cannot complete,
 the legacy file remains readable as a fallback: a file-only fallback is
 read-only and refuses CLI writes, and an incomplete directory inspection also
@@ -39,6 +17,10 @@ directory with complete sources (`add --target <filename>` writes directly to
 that file). The first startup after upgrading may log one expected integrity
 warning while the new baseline is recorded.
 
+- A dotted directory override such as `policy.prod/` retains the shared
+  `policy.yaml` rules from 0.5.x as a read-only baseline. Startup warns when
+  it loads that file. Directory rules still take precedence. An explicit
+  `policy.prod.yaml` file override remains independent of `policy.yaml`.
 - Configuration writes are atomic, preserve comments and unknown metadata in
   `99-custom.yaml`, and report persistence failures instead of claiming success.
 - Write commands refuse to save when any config source changed since it was
@@ -101,6 +83,10 @@ warning while the new baseline is recorded.
   current log plus the match log, survives rotation and truncation without
   duplicating lines, and honors `--level`/`--since` (`--limit` stays
   batch-only).
+- New match logs use owner-only permissions (`0600`) on POSIX, including
+  after rotation. Review existing files and backups separately because their
+  permissions stay unchanged. Both log readers scan all qualifying sources
+  but retain only the requested number of records in chronological order.
 - Command normalization falls back to the local ANSI stripper when Hermes's
   optional helper is missing, raises, or returns a non-string, so a broken
   helper cannot block every terminal call.
@@ -133,6 +119,11 @@ warning while the new baseline is recorded.
   Records are per-process evidence, not proof of enforcement, and this does not
   fix issue #8: restarting remains the only reliable remedy. A record reports
   only the policy a process loaded, so restart existing workers after changes.
+- Activation revisions track block-rule order because the first match selects
+  the approval key. Reordering block rules marks existing processes stale.
+  Policies whose records would exceed 64 KiB use compact records that retain
+  the revision. Freshness checks still work, but rule-level difference counts
+  are unavailable. Activation cleanup skips unrelated files and symlinks.
 - Example policy packs now use block patterns for git, gh, repo-destruction and
   bypass rules instead of deny, so `init --with-examples` prompts instead of
   silently blocking. Group names are lowercase-dashed (`git-write`, `gh-write`,

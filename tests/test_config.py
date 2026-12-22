@@ -4107,16 +4107,12 @@ def test_legacy_migration_selected_file_keeps_policy_and_destination(
     ]
 
 
-def test_legacy_migration_dotted_directory_keeps_its_own_sibling(monkeypatch, tmp_path):
-    """``policy.prod/`` must not attach ``policy.yaml`` through ``Path.stem``."""
+def test_legacy_migration_dotted_directory_preserves_shared_baseline(monkeypatch, tmp_path):
+    """Keep the 0.5.x shared baseline without moving it or redirecting writes."""
     config = _reset_migration(monkeypatch)
     sibling = tmp_path / "policy.yaml"
     sibling.write_text(
-        "patterns:\n"
-        "  - pattern: '\\becho\\b'\n"
-        "    description: '[TEST] Parent policy'\n"
-        "    enabled: true\n",
-        encoding="utf-8",
+        _TEST_BLOCK_ECHO + _TEST_DENY_ECHO.replace("false", "true"), encoding="utf-8"
     )
     sibling_before = sibling.read_bytes()
     selected = tmp_path / "policy.prod"
@@ -4137,6 +4133,44 @@ def test_legacy_migration_dotted_directory_keeps_its_own_sibling(monkeypatch, tm
     policy = config.load_config(force=True)
     echo = [e for e in policy["patterns"] if e["pattern"] == "\\becho\\b"]
     assert [e["description"] for e in echo] == ["[TEST] Prod policy"]
+    assert policy["deny_patterns"][0]["enabled"] is True
+    policy, revision = config.load_config_for_write(selected)
+    assert [p for p, _ in revision] == [sibling, selected / "10-prod.yaml"]
+    policy["deny_patterns"][0]["enabled"] = False
+    config.save_config(policy, selected, expected_revision=revision)
+    assert (selected / "99-custom.yaml").is_file()
+    assert sibling.read_bytes() == sibling_before
+
+    _reset_migration(monkeypatch)
+    assert config.resolve_config_path() == selected
+    policy, revision = config.load_config_for_write(selected)
+    assert policy["deny_patterns"][0]["enabled"] is False
+    policy["patterns"][0]["enabled"] = True
+    sibling.write_bytes(sibling_before + b"# edited\n")
+    with pytest.raises(OSError, match="reload and retry"):
+        config.save_config(policy, selected, expected_revision=revision)
+
+
+@pytest.mark.parametrize("explicit_file", [False, True])
+def test_legacy_migration_dotted_directory_and_exact_file(monkeypatch, tmp_path, explicit_file):
+    config = _reset_migration(monkeypatch)
+    shared = tmp_path / "policy.yaml"
+    shared.write_text(_TEST_DENY_ECHO, encoding="utf-8")
+    exact = tmp_path / "policy.prod.yaml"
+    exact.write_text(_TEST_BLOCK_ECHO, encoding="utf-8")
+    directory = tmp_path / "policy.prod"
+    directory.mkdir()
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(exact if explicit_file else directory))
+
+    for _ in range(2):
+        _reset_migration(monkeypatch)
+        assert config.resolve_config_path() == directory
+        inspection = config.inspect_config(directory)
+        expected = [] if explicit_file else [shared]
+        assert [p for p, _ in inspection.revision] == [*expected, directory / "00-legacy.yaml"]
+        assert len(inspection.config["patterns"]) == 1
+        assert len(inspection.config["deny_patterns"]) == len(expected)
+        assert shared.read_text() == _TEST_DENY_ECHO
 
 
 def test_legacy_migration_explicit_yml_with_existing_directory(monkeypatch, tmp_path):
