@@ -99,7 +99,7 @@ def _dead_pid() -> int:
 # ---------------------------------------------------------------------------
 
 
-def test_revision_stable_across_order_and_duplicates(activation_module):
+def test_revision_tracks_block_order_and_collapses_duplicates(activation_module):
     first = _identities(
         activation_module,
         block=[(r"\becho\b", "Echo"), (r"\baws\b", "AWS")],
