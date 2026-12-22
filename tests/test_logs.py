@@ -1,11 +1,11 @@
 """Tests for logfile.py (match-log writer/reader/rotation) and logs.py
 (the `logs` CLI command's extraction/filtering/formatting).
 
-Both modules read module-level path globals (_LOG_DIR / _LOG_FILE in
-logfile.py, _DEFAULT_LOG_PATH in logs.py). The fixture below loads them
-under the hermes_plugins package (logs.py uses a deferred relative import
-`from .logfile import ...`) and redirects those globals to a tmp dir so
-no real ~/.hermes state is touched.
+Both modules resolve log paths through logfile.py's module-level globals
+(_LOG_DIR / _LOG_FILE); logs.py asks logfile.get_log_directory(). The fixture
+below loads them under the hermes_plugins package (logs.py uses a deferred
+relative import `from .logfile import ...`) and redirects those globals to a
+tmp dir so no real ~/.hermes state is touched.
 """
 
 from __future__ import annotations

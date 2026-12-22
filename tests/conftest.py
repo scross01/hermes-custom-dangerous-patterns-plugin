@@ -54,10 +54,9 @@ def isolated_home(monkeypatch, tmp_path: Path) -> Path:
     """Keep every test off the operator's real home, config and log paths.
 
     Runs before any write-capable import, so modules that resolve paths at
-    import time (``logfile._LOG_DIR``, ``logs._DEFAULT_LOG_PATH``, config's
-    default config path) see the per-test HOME instead of the real one. Tests
-    that need their own override set one afterwards; monkeypatch restores all
-    of this at teardown.
+    import time (``logfile._LOG_DIR``, config's default config path) see the
+    per-test HOME instead of the real one. Tests that need their own override
+    set one afterwards; monkeypatch restores all of this at teardown.
     """
     home = tmp_path / "home"
     home.mkdir()

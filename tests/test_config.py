@@ -1303,6 +1303,25 @@ def test_safe_inspection_empty_mapping_is_complete_empty_policy(tmp_path):
     assert report.config == _empty_policy()
 
 
+@pytest.mark.parametrize(
+    "text",
+    ["", "\n", "# comment only\n", "---\n", "null\n"],
+    ids=["empty", "blank", "comment-only", "document-marker", "null"],
+)
+def test_safe_inspection_empty_document_is_complete_empty_policy(tmp_path, text):
+    """An empty or comment-only document is a complete empty policy, like {}."""
+    from config import inspect_config
+
+    path = _write_source(tmp_path, "empty.yaml", text)
+
+    report = inspect_config(path)
+
+    assert report.complete is True
+    assert report.diagnostics == []
+    assert report.raw == {}
+    assert report.config == _empty_policy()
+
+
 def test_safe_inspection_missing_path_is_incomplete(tmp_path):
     """A requested path that does not exist is reported, not guessed at."""
     from config import inspect_config
@@ -4760,6 +4779,30 @@ def test_stale_snapshot_append_rejects_changed_source(tmp_path):
     (directory / "00-base.yaml").write_text("patterns: []\n", encoding="utf-8")
 
     with pytest.raises(OSError, match="reload and retry"):
+        append_to_yaml_file(
+            {"pattern": r"\bnew\b", "description": "new"},
+            target,
+            expected_revision=revision,
+        )
+
+    assert not target.exists()
+
+
+def test_append_refuses_incomplete_inspection(tmp_path):
+    """A malformed neighbor means the protected-rule guard may be blind.
+
+    save_config already refuses to rewrite on an incomplete inspection;
+    append_to_yaml_file writes directly, so it must refuse too rather than
+    persist an entry that could weaken a rule it could not see.
+    """
+    from config import append_to_yaml_file, load_config_for_write
+
+    directory = _revision_source_dir(tmp_path)
+    (directory / "00-base.yaml").write_text("patterns: [unclosed\n", encoding="utf-8")
+    _policy, revision = load_config_for_write(directory)
+    target = directory / "50-target.yaml"
+
+    with pytest.raises(OSError, match="inspection is incomplete"):
         append_to_yaml_file(
             {"pattern": r"\bnew\b", "description": "new"},
             target,
