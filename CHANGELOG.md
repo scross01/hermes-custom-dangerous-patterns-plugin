@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- New match-log files are created owner-only (`0600`) on POSIX instead of
+  inheriting the process umask. Existing files and rotated backups are never
+  chmod'ed: review them separately. Rotation and append semantics are
+  unchanged.
+- Both log readers now retain at most the requested limit in a bounded
+  min-heap instead of buffering and sorting the whole history. Records and
+  order are unchanged, the limit still scans every source, and the match-log
+  reader stays bounded when it feeds the merged reader.
+
 - Activation revisions now follow block-rule order, because the first matching
   rule selects the approval key. Reordering overlapping block rules marks
   running processes stale even when the rule set is unchanged; records from

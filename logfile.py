@@ -12,8 +12,10 @@ patterns match events in a machine-readable format.
 
 from __future__ import annotations
 
+import heapq
 import json
 import logging
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -60,6 +62,18 @@ def _ensure_log_dir() -> None:
     _LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 
+def _private_log_opener(path: str, flags: int) -> int:
+    """Open the match log owner-only.
+
+    Passed as ``open(..., opener=...)`` so every creation -- the first write
+    and each one after rotation -- gets mode ``0o600`` before any bytes are
+    written. The mode argument is ignored for an existing file, so historical
+    permissions are never tightened or changed here. POSIX enforces the mode;
+    on other platforms it is best-effort.
+    """
+    return os.open(path, flags, 0o600)
+
+
 def _rotate() -> None:
     """Rotate the log file if it exceeds the maximum size.
 
@@ -81,6 +95,35 @@ def _rotate() -> None:
 # ---------------------------------------------------------------------------
 # Reader — parse match log entries for the CLI logs command
 # ---------------------------------------------------------------------------
+
+
+class _BoundedEntries:
+    """Retain the ``limit`` greatest entries with O(limit) memory.
+
+    Entries are ordered by their existing timestamp string and a unique
+    increasing scan index -- never by the entry mapping -- so equal
+    timestamps keep scan order exactly like the stable sort this replaces.
+    """
+
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+        self._heap: list[tuple[str, int, dict[str, Any]]] = []
+        self._index = 0
+
+    def offer(self, entry: dict[str, Any]) -> None:
+        """Consider one entry in scan order."""
+        if self._limit <= 0:
+            return
+        item = (entry["timestamp"], self._index, entry)
+        self._index += 1
+        if len(self._heap) < self._limit:
+            heapq.heappush(self._heap, item)
+        elif item > self._heap[0]:
+            heapq.heapreplace(self._heap, item)
+
+    def entries(self) -> list[dict[str, Any]]:
+        """Retained entries, ascending by timestamp then scan order."""
+        return [entry for _timestamp, _index, entry in sorted(self._heap)]
 
 
 def _parse_iso_timestamp(raw: Any) -> datetime | None:
@@ -204,7 +247,7 @@ def read_match_log_entries(
     if not log_file.is_file():
         return []
 
-    entries: list[dict[str, Any]] = []
+    selector = _BoundedEntries(limit)
 
     try:
         with open(log_file, encoding="utf-8", errors="replace") as f:
@@ -215,13 +258,12 @@ def read_match_log_entries(
                 entry_dt = entry.pop("_dt")
                 if since_dt is not None and entry_dt < since_dt:
                     continue
-                entries.append(entry)
+                selector.offer(entry)
     except OSError:
         return []
 
-    # Sort earliest first, return most recent `limit` entries
-    entries.sort(key=lambda e: e["timestamp"])
-    return entries[-limit:]
+    # The selector keeps the most recent entries in chronological order.
+    return selector.entries()
 
 
 # ---------------------------------------------------------------------------
@@ -282,7 +324,7 @@ def log_match(
         entry["deferred"] = True
 
     try:
-        with open(_LOG_FILE, "a", encoding="utf-8") as f:
+        with open(_LOG_FILE, "a", encoding="utf-8", opener=_private_log_opener) as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except OSError as exc:
         logger.warning("custom-dangerous-patterns: failed to write match log: %s", exc)

@@ -10,8 +10,11 @@ no real ~/.hermes state is touched.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
+import os
+import stat
 import sys
 import types
 from datetime import datetime
@@ -143,6 +146,86 @@ def test_log_match_creates_log_dir(monkeypatch, tmp_path):
     logfile.log_match("cmd", "allow", "d", "r")
     assert fresh.is_dir()
     assert match.is_file()
+
+
+def _mode(path: Path) -> int:
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+@contextlib.contextmanager
+def _umask(mask: int):
+    """Set the process umask for one test, restoring it in finally."""
+    previous = os.umask(mask)
+    try:
+        yield
+    finally:
+        os.umask(previous)
+
+
+posix_only = pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+
+
+@posix_only
+def test_match_log_permissions_new_file_is_private(logs_modules):
+    """A new match log is owner-only even under a permissive umask."""
+    with _umask(0o022):
+        logs_modules.logfile.log_match("cmd", "block", "d", "r")
+
+    assert _mode(logs_modules.match_log) == 0o600
+
+
+@posix_only
+def test_match_log_permissions_stricter_umask_cannot_gain(logs_modules):
+    """A stricter umask never adds group/other bits."""
+    with _umask(0o077):
+        logs_modules.logfile.log_match("cmd", "block", "d", "r")
+
+    mode = _mode(logs_modules.match_log)
+    assert mode == 0o600
+    assert mode & 0o077 == 0
+
+
+@posix_only
+def test_match_log_permissions_existing_mode_preserved(logs_modules):
+    """An existing file keeps its mode, and appending keeps earlier lines."""
+    logs_modules.match_log.write_text('{"event": "earlier"}\n', encoding="utf-8")
+    os.chmod(logs_modules.match_log, 0o640)
+
+    with _umask(0o022):
+        logs_modules.logfile.log_match("cmd", "block", "d", "r")
+
+    assert _mode(logs_modules.match_log) == 0o640
+    lines = logs_modules.match_log.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == '{"event": "earlier"}'
+    assert len(lines) == 2
+
+
+@posix_only
+def test_match_log_permissions_rotation_keeps_private(logs_modules, monkeypatch):
+    """The rotated backup and the recreated active file are both owner-only."""
+    with _umask(0o022):
+        logs_modules.logfile.log_match("first", "block", "d", "r")
+        monkeypatch.setattr(logs_modules.logfile, "_MAX_LOG_BYTES", 1)
+        logs_modules.logfile.log_match("second", "block", "d", "r")
+
+    rotated = logs_modules.log_dir / "custom-dangerous-patterns.log.1"
+    assert rotated.is_file()
+    assert _mode(logs_modules.match_log) == 0o600
+    assert _mode(rotated) == 0o600
+
+
+def test_match_log_permissions_open_failure_is_nonfatal(logs_modules, monkeypatch, caplog):
+    """A failed log open is a warning, never an exception."""
+
+    def fail(_path, _flags):
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(logs_modules.logfile, "_private_log_opener", fail)
+
+    with caplog.at_level("WARNING"):
+        logs_modules.logfile.log_match("cmd", "block", "d", "r")
+
+    assert any("failed to write match log" in message for message in caplog.messages)
 
 
 def test_log_resolution_falls_back_to_isolated_home(
@@ -916,3 +999,319 @@ def test_log_source_contract_follow_clean_interrupt(logs_modules, monkeypatch, c
 
     out = capsys.readouterr().out
     assert "Following" in out
+
+
+# ---------------------------------------------------------------------------
+# Bounded selection (plan 065)
+# ---------------------------------------------------------------------------
+#
+# Characterizes the existing "merge, stable-sort by timestamp, keep the last
+# limit" contract with an independent oracle before the readers are bounded.
+# Inert log text only; nothing executes a represented command.
+
+
+def _oracle(entries: list[dict], limit: int) -> list[dict]:
+    """Independent stable timestamp sort + final slice; zero handled."""
+    if limit < 0:
+        raise ValueError("limit must be zero or greater")
+    if limit == 0:
+        return []
+    limit = min(limit, 10000)
+    return sorted(entries, key=lambda entry: entry["timestamp"])[-limit:]
+
+
+def _match_oracle(logs_modules, path: Path, limit: int = 100, since_dt=None) -> list[dict]:
+    entries = []
+    if not path.is_file():
+        return []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        entry = logs_modules.logfile.parse_match_log_line(line, source=path.name)
+        if entry is None:
+            continue
+        entry_dt = entry.pop("_dt")
+        if since_dt is not None and entry_dt < since_dt:
+            continue
+        entries.append(entry)
+    return _oracle(entries, limit)
+
+
+def _extract_oracle(
+    logs_modules,
+    log_path: Path,
+    limit: int = 100,
+    level: str | None = None,
+    since: str | None = None,
+    include_match_log: bool = True,
+) -> list[dict]:
+    entries: list[dict] = []
+    min_rank = logs_modules.logs._min_level_rank(level)
+    since_dt = logs_modules.logs._parse_since(since) if since else None
+    files = sorted(
+        [
+            f
+            for f in log_path.glob("*.log")
+            if f.is_file() and f.name != "custom-dangerous-patterns.log"
+        ],
+        key=lambda p: p.stat().st_mtime,
+    )
+    for log_file in files:
+        for line in log_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            entry = logs_modules.logs._parse_standard_line(line)
+            if entry is None:
+                continue
+            entry_dt = entry.pop("_dt")
+            if logs_modules.logs._LEVEL_RANK.get(entry["level"], 0) < min_rank:
+                continue
+            if since_dt is not None and (entry_dt is None or entry_dt < since_dt):
+                continue
+            entry["source"] = log_file.name
+            entries.append(entry)
+    if include_match_log:
+        entries.extend(
+            _match_oracle(
+                logs_modules,
+                log_path / "custom-dangerous-patterns.log",
+                limit=limit,
+                since_dt=since_dt,
+            )
+        )
+    return _oracle(entries, limit)
+
+
+def _seed_match_history(logs_modules) -> None:
+    """Unsorted timestamps, ties with different messages, and malformed lines."""
+    stamps = [
+        "2026-06-01T10:03:00",
+        "2026-06-01T10:01:00",
+        "2026-06-01T10:03:00",
+        "2026-06-01T10:00:00",
+        "2026-06-01T10:02:00",
+        "2026-06-01T10:03:00",
+    ]
+    with open(logs_modules.match_log, "a", encoding="utf-8") as handle:
+        for index, stamp in enumerate(stamps):
+            handle.write(
+                json.dumps(
+                    {
+                        "timestamp": stamp,
+                        "type": "block",
+                        "command": f"cmd-{index}",
+                        "pattern": {"description": "d", "regex": "r"},
+                    }
+                )
+                + "\n"
+            )
+        handle.write("not json\n")
+        handle.write(json.dumps({"timestamp": "not-a-date"}) + "\n")
+
+
+@pytest.mark.parametrize("limit", [0, 1, 3, 10001])
+def test_bounded_selection_match_reader_matches_oracle(logs_modules, limit):
+    """The match reader equals the stable sort + slice for every limit shape."""
+    _seed_match_history(logs_modules)
+
+    entries = logs_modules.logfile.read_match_log_entries(limit=limit)
+
+    assert entries == _match_oracle(logs_modules, logs_modules.match_log, limit=limit)
+
+
+def test_bounded_selection_match_reader_since_and_explicit_path(logs_modules, tmp_path):
+    """Date filtering and an explicit path stay isolated and match the oracle."""
+    _seed_match_history(logs_modules)
+    other = tmp_path / "elsewhere.log"
+    _write_match_line(other, "2026-06-02T09:00:00", command="other-old")
+    _write_match_line(other, "2026-06-02T11:00:00", command="other-new")
+    since = datetime(2026, 6, 2, 10, 0, 0)
+
+    entries = logs_modules.logfile.read_match_log_entries(limit=5, since_dt=since, path=other)
+
+    assert entries == _match_oracle(logs_modules, other, limit=5, since_dt=since)
+    assert [entry["source"] for entry in entries] == ["elsewhere.log"]
+    assert "other-new" in entries[0]["message"]
+
+
+def _seed_standard_history(logs_modules) -> None:
+    """Two files with distinct mtimes, unsorted entries and a cross-source tie."""
+    early = logs_modules.log_dir / "alpha.log"
+    late = logs_modules.log_dir / "beta.log"
+    early.write_text(
+        _plugin_log_line("2026-06-22 10:04:00", "INFO", "a-late")
+        + "\n"
+        + _plugin_log_line("2026-06-22 10:01:00", "INFO", "a-early")
+        + "\n"
+        + _plugin_log_line("2026-06-22 10:02:00", "INFO", "tie")
+        + "\n"
+        + "2026-06-22 10:02:00 INFO other.logger unrelated\n",
+        encoding="utf-8",
+    )
+    late.write_text(
+        _plugin_log_line("2026-06-22 10:02:00", "WARNING", "tie")
+        + "\n"
+        + _plugin_log_line("2026-06-22 09:59:00", "INFO", "b-oldest")
+        + "\n",
+        encoding="utf-8",
+    )
+    os.utime(early, (100, 100))
+    os.utime(late, (200, 200))
+
+
+@pytest.mark.parametrize("limit", [0, 1, 3, 4, 10001])
+def test_bounded_selection_extract_matches_oracle(logs_modules, limit):
+    """Merged extraction equals the oracle over actual scan order."""
+    _seed_standard_history(logs_modules)
+    _seed_match_history(logs_modules)
+
+    entries = logs_modules.logs.extract_logs(log_path=logs_modules.log_dir, limit=limit)
+
+    assert entries == _extract_oracle(logs_modules, logs_modules.log_dir, limit=limit)
+
+
+def test_bounded_selection_extract_filters(logs_modules):
+    """Level, since and include_match_log narrow the same oracle."""
+    _seed_standard_history(logs_modules)
+    _seed_match_history(logs_modules)
+
+    filtered = logs_modules.logs.extract_logs(
+        log_path=logs_modules.log_dir,
+        limit=3,
+        level="WARNING",
+        since="2026-06-22",
+        include_match_log=False,
+    )
+
+    assert filtered == _extract_oracle(
+        logs_modules,
+        logs_modules.log_dir,
+        limit=3,
+        level="WARNING",
+        since="2026-06-22",
+        include_match_log=False,
+    )
+    assert all(entry["level"] == "WARNING" for entry in filtered)
+
+
+def test_bounded_selection_fewer_results_than_requested(logs_modules):
+    """A limit above the history keeps every qualifying record, in order."""
+    _write_match_line(logs_modules.match_log, "2026-06-01T10:00:00", command="one")
+    _write_match_line(logs_modules.match_log, "2026-06-01T09:00:00", command="two")
+
+    entries = logs_modules.logfile.read_match_log_entries(limit=100)
+
+    assert [entry["timestamp"] for entry in entries] == sorted(
+        entry["timestamp"] for entry in entries
+    )
+    assert len(entries) == 2
+
+
+def test_bounded_selection_missing_sources(logs_modules, tmp_path):
+    """Missing match log and log directory both yield an empty selection."""
+    assert logs_modules.logfile.read_match_log_entries() == []
+    assert logs_modules.logs.extract_logs(log_path=tmp_path / "missing") == []
+
+
+@pytest.mark.parametrize("reader", ["extract", "match"])
+def test_bounded_selection_negative_limit_raises(logs_modules, reader):
+    """Negative limits keep raising before any selection."""
+    with pytest.raises(ValueError):
+        if reader == "extract":
+            logs_modules.logs.extract_logs(log_path=logs_modules.log_dir, limit=-1)
+        else:
+            logs_modules.logfile.read_match_log_entries(limit=-1)
+
+
+def test_bounded_retention_selector_peak_and_oracle(logs_modules):
+    """The selector retains at most K entries and equals the oracle on ties."""
+    bounded = logs_modules.logfile._BoundedEntries
+    peaks = []
+
+    class Tracked(bounded):
+        def offer(self, entry):
+            super().offer(entry)
+            peaks.append(len(self._heap))
+
+    entries = [
+        {"timestamp": f"2026-06-01 00:00:{index % 17:02d}", "message": f"m{index}"}
+        for index in range(50000)
+    ]
+    selector = Tracked(7)
+    for entry in entries:
+        selector.offer(entry)
+
+    assert peaks
+    assert max(peaks) <= 7
+    assert selector.entries() == _oracle(entries, 7)
+
+
+def _stream_probe(monkeypatch, module, parser_name, selector_module):
+    """Track parsed objects created vs offered; return the peak backlog."""
+    created = 0
+    offered = 0
+    peak = 0
+    bounded = selector_module._BoundedEntries
+    real_parse = getattr(module, parser_name)
+
+    class Probe(bounded):
+        def offer(self, entry):
+            nonlocal offered, peak
+            offered += 1
+            peak = max(peak, created - offered)
+            super().offer(entry)
+
+    def parse(*args, **kwargs):
+        nonlocal created
+        entry = real_parse(*args, **kwargs)
+        if entry is not None:
+            created += 1
+        return entry
+
+    monkeypatch.setattr(selector_module, "_BoundedEntries", Probe)
+    monkeypatch.setattr(module, parser_name, parse)
+    return lambda: peak
+
+
+def test_bounded_retention_match_reader_streams(logs_modules, monkeypatch):
+    """The match reader never holds the parsed history before selecting."""
+    peak = _stream_probe(
+        monkeypatch, logs_modules.logfile, "parse_match_log_line", logs_modules.logfile
+    )
+    with open(logs_modules.match_log, "a", encoding="utf-8") as handle:
+        for index in range(10000):
+            handle.write(
+                json.dumps(
+                    {
+                        "timestamp": f"2026-06-01T10:{index % 60:02d}:00",
+                        "type": "block",
+                        "command": f"cmd-{index}",
+                        "pattern": {"description": "d", "regex": "r"},
+                    }
+                )
+                + "\n"
+            )
+
+    entries = logs_modules.logfile.read_match_log_entries(limit=7)
+
+    assert len(entries) == 7
+    assert peak() < 100
+
+
+def test_bounded_retention_extract_reader_streams(logs_modules, monkeypatch):
+    """The merged reader streams standard records into the selector."""
+    peak = _stream_probe(
+        monkeypatch, logs_modules.logs, "_parse_standard_line", logs_modules.logfile
+    )
+    agent_log = logs_modules.log_dir / "agent.log"
+    agent_log.write_text(
+        "\n".join(
+            _plugin_log_line(f"2026-06-22 10:{index % 60:02d}:00", "INFO", f"m{index}")
+            for index in range(10000)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    entries = logs_modules.logs.extract_logs(
+        log_path=logs_modules.log_dir, limit=7, include_match_log=False
+    )
+
+    assert len(entries) == 7
+    assert peak() < 100

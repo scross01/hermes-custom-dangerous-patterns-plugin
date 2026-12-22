@@ -373,7 +373,7 @@ The plugin tracks the integrity of your configuration across sessions:
 - **Protected-rule guard on `add`:** Adding a rule that would replace a protected entry is refused when the replacement would drop `protected: true` or disable it. Metadata-only changes (for example a rename with `--protected`) are allowed. `add --force` overrides the guard with a warning; direct YAML edits remain detectable-only.
 - **Built-in overlap disclosure:** For each block pattern that also matches a Hermes built-in dangerous pattern, a `WARNING` is logged at startup naming both descriptions, because such matches defer to the built-in gate rather than prompting separately.
 - **Retired allow entries:** Any `allow_patterns` left in your config produce a `CRITICAL` startup log and are reported as inert by `list`, `info`, and `validate`, so they can be reviewed and removed.
-- **Match log contents:** every block and deny match is appended as JSONL to `<hermes home>/logs/custom-dangerous-patterns.log` **including the full command text** that matched. Deferred block matches carry an extra `"deferred": true` field. Allow patterns are retired and are never logged. Treat that file as sensitive if your commands may contain secrets (tokens in URLs, inline passwords, etc.).
+- **Match log contents:** every block and deny match is appended as JSONL to `<hermes home>/logs/custom-dangerous-patterns.log` **including the full command text** that matched. Deferred block matches carry an extra `"deferred": true` field. Allow patterns are retired and are never logged. New log files are created owner-only (`0600`) on POSIX; existing files and rotated backups keep their current modes, so review them separately. Treat that file as sensitive if your commands may contain secrets (tokens in URLs, inline passwords, etc.).
 
 These integrity checks provide defense-in-depth against unauthorized config tampering, but they are **detective, not preventive** — the plugin detects and logs changes but does not prevent them. See [Security & Risks](#security--risks) for more on the trust model.
 
@@ -670,7 +670,10 @@ Log files in an old home directory are **not** migrated: the reader only looks
 in the resolved directory.
 
 **Retention:** the match log rotates at 10 MiB, keeping five rotated files
-(`.log.1` … `.log.5`). Standard Hermes log rotation is Hermes's own policy.
+(`.log.1` … `.log.5`). New match-log files are created owner-only (`0600`) on
+POSIX; rotation renames files, so existing files and backups keep their
+current modes and should be reviewed separately. Standard Hermes log rotation
+is Hermes's own policy.
 
 **A `MATCH` event is not proof the command ran or was approved.** It records
 that a pattern matched, plus the user's selection when one was captured.
@@ -678,9 +681,10 @@ that a pattern matched, plus the user's selection when one was captured.
 **Filters:** `--level` applies to standard records only; match records are audit
 events and stay included. `--since` applies to both. `--limit` is batch-only:
 `0` shows nothing, a negative value is rejected, and values over 10000 are
-capped. `--follow` streams every current `*.log` file plus the match log,
-starting at end-of-file, reading recreated or rotated files from the start,
-and streaming indefinitely (`--limit` does not apply).
+capped. The limit bounds what is retained and returned, not what is read:
+every source is still scanned. `--follow` streams every current `*.log` file
+plus the match log, starting at end-of-file, reading recreated or rotated
+files from the start, and streaming indefinitely (`--limit` does not apply).
 
 **Redaction:** the approval message preview is redacted and length-capped by
 `messages.py` (via `redact.py`) before display. The match log stores the command
