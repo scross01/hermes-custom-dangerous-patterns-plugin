@@ -4173,6 +4173,243 @@ def test_legacy_migration_dotted_directory_and_exact_file(monkeypatch, tmp_path,
         assert shared.read_text() == _TEST_DENY_ECHO
 
 
+def _mixed_profile_start(monkeypatch, spelling):
+    """Simulate one process start selecting *spelling* as the override."""
+    config = _reset_migration(monkeypatch)
+    monkeypatch.setenv("HERMES_CUSTOM_PATTERNS_PATH", str(spelling))
+    return config
+
+
+def _marked_legacy(config, text: str, source: Path) -> str:
+    """Migration output for *source* with the exact ownership marker."""
+    return config._migration_marker(source) + text
+
+
+def _enabled_deny_descriptions(policy: dict) -> list[str]:
+    return [e["description"] for e in policy["deny_patterns"] if e.get("enabled")]
+
+
+@pytest.mark.parametrize(
+    "startups",
+    [
+        ("directory", "file", "directory"),
+        ("file", "directory"),
+        ("directory", "file", "directory", "file", "directory"),
+    ],
+    ids=["directory-file-directory", "file-directory", "alternating"],
+)
+def test_legacy_migration_mixed_profile_keeps_shared_rules(monkeypatch, tmp_path, startups):
+    """Every dotted startup keeps the shared deny after the file migrates."""
+    selected = tmp_path / "policy.prod"
+    selected.mkdir()
+    (selected / "10-prod.yaml").write_text(
+        "patterns:\n"
+        "  - pattern: '\\becho\\b'\n"
+        "    description: '[TEST] Prod policy'\n"
+        "    enabled: false\n",
+        encoding="utf-8",
+    )
+    shared = tmp_path / "policy.yaml"
+    shared.write_text(
+        _TEST_BLOCK_ECHO + _TEST_DENY_ECHO.replace("false", "true"),
+        encoding="utf-8",
+    )
+
+    for spelling in startups:
+        config = _mixed_profile_start(monkeypatch, selected if spelling == "directory" else shared)
+        expected = selected if spelling == "directory" else tmp_path / "policy"
+        assert config.resolve_config_path() == expected
+        policy = config.load_config(force=True)
+        assert _enabled_deny_descriptions(policy) == ["[TEST] Deny echo deny"]
+        if spelling == "directory":
+            echo = [e for e in policy["patterns"] if e["pattern"] == "\\becho\\b"]
+            assert [e["description"] for e in echo] == ["[TEST] Prod policy"]
+
+    assert not shared.exists()
+    assert (tmp_path / "policy" / "00-legacy.yaml").is_file()
+
+
+@pytest.mark.parametrize("marker_source", ["unrelated", "other-profile"])
+def test_legacy_migration_mixed_profile_ignores_wrong_marker(monkeypatch, tmp_path, marker_source):
+    """A migration output is a baseline only for the source it names."""
+    selected = tmp_path / "policy.prod"
+    selected.mkdir()
+    directory = tmp_path / "policy"
+    directory.mkdir()
+    config = _mixed_profile_start(monkeypatch, selected)
+    source = (
+        tmp_path / "unrelated.yaml"
+        if marker_source == "unrelated"
+        else tmp_path / "policy.dev.yaml"
+    )
+    (directory / "00-legacy.yaml").write_text(
+        _marked_legacy(config, _TEST_DENY_ECHO.replace("false", "true"), source),
+        encoding="utf-8",
+    )
+
+    inspection = config.inspect_config(selected)
+
+    assert inspection.config["deny_patterns"] == []
+    assert inspection.revision == ()
+
+
+def test_legacy_migration_mixed_profile_only_reads_exact_migration_output(monkeypatch, tmp_path):
+    """Other files in the stem directory, even marked ones, are not imported."""
+    selected = tmp_path / "policy.prod"
+    selected.mkdir()
+    directory = tmp_path / "policy"
+    directory.mkdir()
+    shared = tmp_path / "policy.yaml"
+    config = _mixed_profile_start(monkeypatch, selected)
+    marked = _marked_legacy(config, _TEST_DENY_ECHO.replace("false", "true"), shared)
+    (directory / "99-custom.yaml").write_text(marked, encoding="utf-8")
+    (directory / "50-other.yaml").write_text(
+        _TEST_DENY_ECHO.replace("false", "true"), encoding="utf-8"
+    )
+
+    policy = config.load_config(force=True)
+
+    assert policy["deny_patterns"] == []
+
+
+def test_legacy_migration_mixed_profile_rejects_symlinked_baseline(monkeypatch, tmp_path):
+    """Neither the fallback file nor its parent directory may be a symlink."""
+    selected = tmp_path / "policy.prod"
+    selected.mkdir()
+    directory = tmp_path / "policy"
+    directory.mkdir()
+    shared = tmp_path / "policy.yaml"
+    config = _mixed_profile_start(monkeypatch, selected)
+    real = tmp_path / "elsewhere" / "00-legacy.yaml"
+    real.parent.mkdir()
+    real.write_text(
+        _marked_legacy(config, _TEST_DENY_ECHO.replace("false", "true"), shared),
+        encoding="utf-8",
+    )
+
+    (directory / "00-legacy.yaml").symlink_to(real)
+    assert config.load_config(force=True)["deny_patterns"] == []
+
+    (directory / "00-legacy.yaml").unlink()
+    directory.rmdir()
+    directory.symlink_to(real.parent, target_is_directory=True)
+    assert config.load_config(force=True)["deny_patterns"] == []
+
+
+def test_legacy_migration_mixed_profile_prefers_recreated_original(monkeypatch, tmp_path):
+    """A recreated policy.yaml wins over the older migration output."""
+    selected = tmp_path / "policy.prod"
+    selected.mkdir()
+    shared = tmp_path / "policy.yaml"
+    shared.write_text(_TEST_DENY_ECHO.replace("false", "true"), encoding="utf-8")
+    config = _mixed_profile_start(monkeypatch, shared)
+    assert config.resolve_config_path() == tmp_path / "policy"
+    assert not shared.exists()
+
+    shared.write_text(_TEST_DENY_ECHO, encoding="utf-8")
+    config = _mixed_profile_start(monkeypatch, selected)
+    inspection = config.inspect_config(selected)
+
+    assert [p for p, _ in inspection.revision] == [shared]
+    assert _enabled_deny_descriptions(inspection.config) == []
+
+
+def test_legacy_migration_mixed_profile_reads_marker_after_directives(monkeypatch, tmp_path):
+    """The marker is found after leading YAML directives, as migration writes it."""
+    selected = tmp_path / "policy.prod"
+    selected.mkdir()
+    directory = tmp_path / "policy"
+    directory.mkdir()
+    shared = tmp_path / "policy.yaml"
+    config = _mixed_profile_start(monkeypatch, selected)
+    (directory / "00-legacy.yaml").write_text(
+        "%YAML 1.2\n"
+        + _marked_legacy(config, "---\n" + _TEST_DENY_ECHO.replace("false", "true"), shared),
+        encoding="utf-8",
+    )
+
+    policy = config.load_config(force=True)
+
+    assert _enabled_deny_descriptions(policy) == ["[TEST] Deny echo deny"]
+
+
+def test_legacy_migration_mixed_profile_reports_malformed_baseline(monkeypatch, tmp_path):
+    """A marked but malformed fallback stays an incomplete read, never a clean one."""
+    selected = tmp_path / "policy.prod"
+    selected.mkdir()
+    directory = tmp_path / "policy"
+    directory.mkdir()
+    shared = tmp_path / "policy.yaml"
+    config = _mixed_profile_start(monkeypatch, selected)
+    (directory / "00-legacy.yaml").write_text(
+        _marked_legacy(config, "deny_patterns: [unclosed\n", shared),
+        encoding="utf-8",
+    )
+
+    inspection = config.inspect_config(selected)
+
+    assert not inspection.complete
+    assert [d.code for d in inspection.diagnostics] == ["yaml-invalid"]
+
+
+def test_legacy_migration_mixed_profile_revision_and_delta(monkeypatch, tmp_path):
+    """One baseline in the revision; its edit refuses a save; deltas leave it alone."""
+    selected = tmp_path / "policy.prod"
+    selected.mkdir()
+    (selected / "10-prod.yaml").write_text(
+        "patterns:\n"
+        "  - pattern: '\\becho\\b'\n"
+        "    description: '[TEST] Prod policy'\n"
+        "    enabled: false\n",
+        encoding="utf-8",
+    )
+    shared = tmp_path / "policy.yaml"
+    shared.write_text(_TEST_DENY_ECHO.replace("false", "true"), encoding="utf-8")
+    config = _mixed_profile_start(monkeypatch, shared)
+    config.resolve_config_path()
+    baseline = tmp_path / "policy" / "00-legacy.yaml"
+
+    config = _mixed_profile_start(monkeypatch, selected)
+    policy, revision = config.load_config_for_write(selected)
+
+    assert [p for p, _ in revision] == [baseline, selected / "10-prod.yaml"]
+    echo = [e for e in policy["patterns"] if e["pattern"] == "\\becho\\b"]
+    assert [e["description"] for e in echo] == ["[TEST] Prod policy"]
+
+    policy["deny_patterns"][0]["enabled"] = False
+    baseline.write_bytes(baseline.read_bytes() + b"# edited\n")
+    with pytest.raises(OSError, match="reload and retry"):
+        config.save_config(policy, selected, expected_revision=revision)
+    assert not (selected / "99-custom.yaml").exists()
+
+    config = _mixed_profile_start(monkeypatch, selected)
+    baseline_before = baseline.read_bytes()
+    policy, revision = config.load_config_for_write(selected)
+    policy["deny_patterns"][0]["enabled"] = False
+    config.save_config(policy, selected, expected_revision=revision)
+
+    assert (selected / "99-custom.yaml").is_file()
+    assert baseline.read_bytes() == baseline_before
+
+
+def test_legacy_migration_mixed_profile_explicit_override_is_independent(monkeypatch, tmp_path):
+    """An explicit policy.prod.yaml keeps its own policy after migration."""
+    shared = tmp_path / "policy.yaml"
+    shared.write_text(_TEST_DENY_ECHO.replace("false", "true"), encoding="utf-8")
+    config = _mixed_profile_start(monkeypatch, shared)
+    config.resolve_config_path()
+    exact = tmp_path / "policy.prod.yaml"
+    exact.write_text(_TEST_BLOCK_ECHO, encoding="utf-8")
+
+    config = _mixed_profile_start(monkeypatch, exact)
+    directory = config.resolve_config_path()
+
+    assert directory == tmp_path / "policy.prod"
+    inspection = config.inspect_config(directory)
+    assert [p.name for p, _ in inspection.revision] == ["00-legacy.yaml"]
+    assert inspection.config["deny_patterns"] == []
+
+
 def test_legacy_migration_explicit_yml_with_existing_directory(monkeypatch, tmp_path):
     """An explicit ``policy.yml`` is the baseline even when ``policy/`` exists."""
     config = _reset_migration(monkeypatch)

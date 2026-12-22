@@ -202,6 +202,16 @@ def _log_collapsed_duplicates(policy: dict[str, Any]) -> None:
         )
 
 
+def _migration_marker_in_head(text: str, source: Path) -> bool:
+    """Whether the head of *text* names *source* as its migration origin.
+
+    The marker follows any leading YAML directive lines, so the head is
+    checked rather than requiring it at byte zero.
+    """
+    head = "".join(text.splitlines(keepends=True)[:3])
+    return _migration_marker(source) in head
+
+
 def _migration_target_state(target: Path, source: Path) -> str:
     """Classify the reserved migration target as absent or already complete."""
     if not target.exists():
@@ -210,10 +220,7 @@ def _migration_target_state(target: Path, source: Path) -> str:
         raise OSError(f"refusing to migrate into {target}: not a regular file")
 
     text = target.read_text(encoding="utf-8")
-    # The marker follows any leading YAML directive lines, so check the head
-    # rather than requiring it at byte zero.
-    head = "".join(text.splitlines(keepends=True)[:3])
-    if _migration_marker(source) not in head:
+    if not _migration_marker_in_head(text, source):
         raise OSError(
             f"refusing to migrate into {target}: it already exists and was "
             "not written by this migration"
@@ -593,14 +600,34 @@ def _shared_dotted_baseline(path: Path) -> Path | None:
     policy.prod/ and policy.dev/ can share policy.yaml. Never migrate that
     shared file into either directory. An explicit policy.prod.yaml override
     did not use this baseline, even after it resolves to policy.prod/.
+
+    Once policy.yaml has been migrated into policy/00-legacy.yaml, that
+    migration output is the same shared baseline: it is the exact reserved
+    file, not reached through a symlink, and carrying policy.yaml's own
+    ownership marker. Other files in that directory (including the CLI
+    override) and ``*.migrated`` backups are never imported this way.
     """
     override = os.environ.get(_ENV_OVERRIDE, "").strip()
     if not path.suffix or not override or Path(override).expanduser() != path:
         return None
-    shared = path.parent / (path.stem + ".yaml")
-    if shared == _sibling_config_file(path) or not path.is_dir():
+    if not path.is_dir():
         return None
-    return shared
+    shared = path.parent / (path.stem + ".yaml")
+    if shared == _sibling_config_file(path):
+        return None
+    if shared.exists() or shared.is_symlink():
+        return shared if shared.is_file() else None
+
+    migrated = path.parent / path.stem / _MIGRATED_FILENAME
+    if migrated.parent.is_symlink() or migrated.is_symlink() or not migrated.is_file():
+        return None
+    try:
+        text = migrated.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
+    if not _migration_marker_in_head(text, shared):
+        return None
+    return migrated
 
 
 def _directory_yaml_files(path: Path) -> list[Path]:
