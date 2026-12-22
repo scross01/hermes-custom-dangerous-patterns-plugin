@@ -322,7 +322,7 @@ def test_malformed_identity_fields_are_ignored(activation_module, tmp_path, over
 
 def test_unknown_schema_is_ignored(activation_module, tmp_path):
     config_path = _config_dir(tmp_path)
-    _write_record(activation_module, config_path, _record(os.getpid(), schema=2))
+    _write_record(activation_module, config_path, _record(os.getpid(), schema=3))
     assert activation_module.read_activation_records(config_path) == []
 
 
@@ -723,3 +723,185 @@ def test_activation_ownership_cap_counts_only_owned_records(
     assert {f"{pid}.json" for pid in live} <= set(owned)
     for name, data in foreign.items():
         assert (directory / name).read_bytes() == data
+
+
+# ---------------------------------------------------------------------------
+# Record size and compact overflow (plan 072)
+# ---------------------------------------------------------------------------
+#
+# Writer and reader share one size cap. A policy with thousands of rules used
+# to produce a full record the reader then ignored, so the process vanished
+# from `info --check`. Overflow keeps the revision evidence in a compact
+# schema-2 record without key arrays.
+
+
+def _synthetic_keys(count: int) -> list[str]:
+    return [f"cdp:{index:012x}" for index in range(count)]
+
+
+def _compact(pid: int, **overrides) -> dict:
+    record = _record(pid, **overrides)
+    record["schema"] = 2
+    record.pop("block_keys", None)
+    record.pop("deny_keys", None)
+    return record
+
+
+def _deterministic_writer(activation_module, monkeypatch) -> None:
+    monkeypatch.setattr(activation_module, "_now_iso", lambda: "2026-12-21T00:00:00Z")
+    monkeypatch.setattr(activation_module, "process_profile", lambda: "default")
+    monkeypatch.setattr(
+        activation_module,
+        "process_start_info",
+        lambda pid: ("linux:1", "2026-12-21T00:00:00Z"),
+    )
+
+
+def test_activation_size_small_record_round_trip(activation_module, tmp_path, monkeypatch):
+    _deterministic_writer(activation_module, monkeypatch)
+    config_path = _config_dir(tmp_path)
+    identities = _identities(
+        activation_module,
+        block=[(r"\becho\b", "Echo")],
+        deny=[(r"\becho\s+deny\b", "Deny")],
+    )
+
+    path = activation_module.write_activation_record(config_path, identities, "0.6.0")
+
+    assert path is not None
+    data = path.read_bytes()
+    assert data.endswith(b"\n")
+    assert len(data) <= activation_module._MAX_RECORD_BYTES
+    record = activation_module.read_activation_records(config_path)[0]
+    assert record["schema"] == 1
+    assert record["block_keys"] == identities["block_keys"]
+    classified = activation_module.classify_activation_records(config_path, identities)
+    assert [(r["state"], r["missing"], r["extra"]) for r in classified] == [("current", 0, 0)]
+
+
+def test_activation_size_schema_one_is_byte_compatible(activation_module, tmp_path, monkeypatch):
+    _deterministic_writer(activation_module, monkeypatch)
+    config_path = _config_dir(tmp_path)
+    identities = _identities(activation_module, block=[(r"\becho\b", "Echo")])
+
+    path = activation_module.write_activation_record(config_path, identities, "0.6.0")
+    record = activation_module.read_activation_records(config_path)[0]
+
+    assert path.read_bytes() == (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
+
+
+def test_activation_size_large_policy_writes_compact_record(
+    activation_module, tmp_path, monkeypatch
+):
+    _deterministic_writer(activation_module, monkeypatch)
+    config_path = _config_dir(tmp_path)
+    block = _synthetic_keys(2000)
+    deny = _synthetic_keys(1300)
+    identities = {
+        "revision": "policy:0123456789ab",
+        "block_keys": block,
+        "deny_keys": deny,
+        "block_count": len(block),
+        "deny_count": len(deny),
+    }
+
+    path = activation_module.write_activation_record(config_path, identities, "0.6.0")
+
+    assert path is not None
+    data = path.read_bytes()
+    assert data.endswith(b"\n")
+    assert len(data) <= activation_module._MAX_RECORD_BYTES
+    stored = json.loads(data)
+    assert stored["schema"] == 2
+    assert "block_keys" not in stored
+    assert "deny_keys" not in stored
+    assert stored["revision"] == identities["revision"]
+
+    record = activation_module.read_activation_records(config_path)[0]
+    assert record["block_keys"] is None
+    assert record["deny_keys"] is None
+    classified = activation_module.classify_activation_records(config_path, identities)
+    assert [(r["state"], r["missing"], r["extra"]) for r in classified] == [("current", None, None)]
+
+
+def test_activation_size_exact_cap_keeps_full_record(activation_module, tmp_path, monkeypatch):
+    _deterministic_writer(activation_module, monkeypatch)
+    config_path = _config_dir(tmp_path)
+    identities = _identities(activation_module, block=[(r"\becho\b", "Echo")])
+    path = activation_module.write_activation_record(config_path, identities, "0.6.0")
+    exact = path.stat().st_size
+    path.unlink()
+
+    monkeypatch.setattr(activation_module, "_MAX_RECORD_BYTES", exact)
+    assert activation_module.write_activation_record(config_path, identities, "0.6.0")
+    assert json.loads(path.read_text(encoding="utf-8"))["schema"] == 1
+
+    path.unlink()
+    monkeypatch.setattr(activation_module, "_MAX_RECORD_BYTES", exact - 1)
+    assert activation_module.write_activation_record(config_path, identities, "0.6.0")
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert stored["schema"] == 2
+    assert "block_keys" not in stored
+
+
+def test_activation_size_metadata_overflow_keeps_existing(
+    activation_module, tmp_path, monkeypatch, caplog
+):
+    config_path = _config_dir(tmp_path)
+    directory = activation_module.activation_dir(config_path)
+    directory.mkdir()
+    existing = directory / f"{os.getpid()}.json"
+    existing.write_text(
+        json.dumps(_record(os.getpid(), profile="p", start_token=None, recorded_at="")),
+        encoding="utf-8",
+    )
+    before = existing.read_bytes()
+    _deterministic_writer(activation_module, monkeypatch)
+    monkeypatch.setattr(activation_module, "process_profile", lambda: "p" * 64)
+    monkeypatch.setattr(
+        activation_module,
+        "process_start_info",
+        lambda pid: ("linux:" + "1" * 190, None),
+    )
+    monkeypatch.setattr(activation_module, "_MAX_RECORD_BYTES", len(before))
+    identities = _identities(activation_module, block=[(r"\becho\b", "Echo")])
+
+    with caplog.at_level(logging.WARNING):
+        result = activation_module.write_activation_record(config_path, identities, "0.6.0")
+
+    assert result is None
+    assert existing.read_bytes() == before
+    assert any("compact" in message for message in caplog.messages)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        {"block_keys": []},
+        {"deny_keys": []},
+        {"revision": "not-a-revision"},
+        {"profile": "bad\nname"},
+    ],
+    ids=["block-keys", "deny-keys", "revision", "profile"],
+)
+def test_activation_size_malformed_compact_is_rejected(activation_module, tmp_path, mutation):
+    config_path = _config_dir(tmp_path)
+    record = _compact(os.getpid())
+    record.update(mutation)
+    _write_record(activation_module, config_path, record)
+
+    assert activation_module.read_activation_records(config_path) == []
+
+
+def test_activation_size_compact_dead_record_is_pruned(activation_module, tmp_path):
+    config_path = _config_dir(tmp_path)
+    directory = activation_module.activation_dir(config_path)
+    directory.mkdir()
+    dead_pid = _dead_pid()
+    dead = directory / f"{dead_pid}.json"
+    dead.write_text(json.dumps(_compact(dead_pid)), encoding="utf-8")
+    os.utime(dead, (0, 0))
+    identities = _identities(activation_module, block=[(r"\becho\b", "Echo")])
+
+    assert activation_module.write_activation_record(config_path, identities, "0.6.0")
+    assert not dead.exists()

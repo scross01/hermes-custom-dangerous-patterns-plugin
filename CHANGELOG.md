@@ -8,6 +8,13 @@
   older versions use the previous sorted formula and are reported stale once,
   so restart each process after upgrading.
 
+- Activation records that would exceed the size cap are written in a compact
+  form that keeps the policy revision (so `info --check` still sees the process)
+  but drops the rule lists; rule-level difference counts are then reported as
+  unavailable instead of zero. Record reads stay bounded at cap plus one byte.
+  Older plugin versions ignore compact records, so upgrade and restart every
+  Hermes process.
+
 ## 0.6.0
 
 **Breaking.** The config directory is now the only supported configuration

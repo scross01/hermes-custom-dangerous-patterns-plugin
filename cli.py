@@ -1551,28 +1551,38 @@ def cmd_info(check: bool = False) -> tuple[str | Text, int]:
                     line.add(f"  started {clock}", "muted")
                 line.add(f"  loaded {record['revision']}", "muted")
                 lines.append(line)
-                if record["missing"]:
+                if record["missing"] is None or record["extra"] is None:
                     lines.append(
                         Output().add(
-                            f"      does not enforce {record['missing']} rule(s) present on disk",
-                            "warning",
-                        )
-                    )
-                if record["extra"]:
-                    lines.append(
-                        Output().add(
-                            f"      still enforces {record['extra']} rule(s) removed from disk",
+                            "      rule-level difference unavailable for this compact "
+                            "record; restart to refresh it",
                             "muted",
                         )
                     )
-                if not record["missing"] and not record["extra"]:
-                    lines.append(
-                        Output().add(
-                            "      same rule set as disk; block-rule order or an "
-                            "older revision format can explain the mismatch",
-                            "warning",
+                else:
+                    if record["missing"]:
+                        lines.append(
+                            Output().add(
+                                f"      does not enforce {record['missing']} "
+                                "rule(s) present on disk",
+                                "warning",
+                            )
                         )
-                    )
+                    if record["extra"]:
+                        lines.append(
+                            Output().add(
+                                f"      still enforces {record['extra']} rule(s) removed from disk",
+                                "muted",
+                            )
+                        )
+                    if not record["missing"] and not record["extra"]:
+                        lines.append(
+                            Output().add(
+                                "      same rule set as disk; block-rule order or an "
+                                "older revision format can explain the mismatch",
+                                "warning",
+                            )
+                        )
                 lines.append(muted("      Restart the gateway and any active CLI/TUI sessions."))
             else:
                 line = Output().add("  ? ", "muted")
