@@ -89,14 +89,22 @@ def policy_identities(
     does.  Duplicates are collapsed: they add no enforcement.
 
     The revision is ``policy:`` plus the first 12 hex characters of SHA-256
-    over the canonical lines ``block:<key>`` then ``deny:<key>``, one per
-    sorted key.  Section prefixes keep a block rule distinct from an equal
-    deny rule.
+    over canonical lines. Block keys keep first-occurrence order because the
+    first match selects the approval key, and a ``cdp-policy-v2`` domain line
+    separates that digest from the pre-071 sorted one. Deny keys stay sorted
+    (deny is matched as a set), and a deny-only policy keeps the old digest.
+    Section prefixes keep a block rule distinct from an equal deny rule.
     """
-    block_keys = sorted({rule_key_for(regex.pattern) for regex, _desc in block_rules})
+    ordered_block_keys = list(
+        dict.fromkeys(rule_key_for(regex.pattern) for regex, _desc in block_rules)
+    )
+    block_keys = sorted(ordered_block_keys)
     deny_keys = sorted({rule_key_for(regex.pattern) for regex, _desc in deny_rules})
 
-    canonical = [f"block:{key}" for key in block_keys]
+    canonical: list[str] = []
+    if ordered_block_keys:
+        canonical.append("cdp-policy-v2")
+        canonical.extend(f"block:{key}" for key in ordered_block_keys)
     canonical.extend(f"deny:{key}" for key in deny_keys)
     digest = hashlib.sha256("\n".join(canonical).encode("utf-8")).hexdigest()[:12]
 

@@ -1565,6 +1565,14 @@ def cmd_info(check: bool = False) -> tuple[str | Text, int]:
                             "muted",
                         )
                     )
+                if not record["missing"] and not record["extra"]:
+                    lines.append(
+                        Output().add(
+                            "      same rule set as disk; block-rule order or an "
+                            "older revision format can explain the mismatch",
+                            "warning",
+                        )
+                    )
                 lines.append(muted("      Restart the gateway and any active CLI/TUI sessions."))
             else:
                 line = Output().add("  ? ", "muted")

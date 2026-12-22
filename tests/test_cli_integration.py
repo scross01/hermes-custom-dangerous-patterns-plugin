@@ -8,6 +8,7 @@ YAML files on disk — not mocked config loading or path resolution.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -96,6 +97,14 @@ def _config(patterns=None, allow=None, deny=None) -> dict[str, Any]:
         "allow_patterns": allow or [],
         "deny_patterns": deny or [],
     }
+
+
+def _sorted_revision(block_keys, deny_keys) -> str:
+    """The pre-071 revision formula: block keys sorted like the key set."""
+    canonical = [f"block:{key}" for key in sorted(block_keys)]
+    canonical.extend(f"deny:{key}" for key in sorted(deny_keys))
+    digest = hashlib.sha256("\n".join(canonical).encode("utf-8")).hexdigest()[:12]
+    return f"policy:{digest}"
 
 
 def _pattern_descriptions(
@@ -2167,6 +2176,88 @@ class TestActivationFreshness:
                 start_token=None,
             ),
         )
+
+        assert cli_module.cmd_info(check=True)[1] == 2
+
+    # -- block precedence ------------------------------------------------
+
+    def test_activation_order_old_sorted_record_is_stale(self, cli_module, hermes_home):
+        """A pre-071 sorted revision mismatches even with the same key set."""
+        config_path = self.config_path(hermes_home)
+        self.write_policy(
+            config_path,
+            block=[
+                {"pattern": r"\becho\b", "description": "Broad"},
+                {"pattern": r"\becho\s+deny\b", "description": "Narrow"},
+            ],
+        )
+        disk = self.disk(cli_module)
+        old_revision = _sorted_revision(disk["block_keys"], disk["deny_keys"])
+        assert old_revision != disk["revision"]
+        self.write_record(
+            cli_module,
+            config_path,
+            self.record(
+                cli_module,
+                revision=old_revision,
+                block_keys=disk["block_keys"],
+                deny_keys=disk["deny_keys"],
+            ),
+        )
+
+        output, exit_code = cli_module.cmd_info(check=True)
+        output = _plain(output)
+
+        assert exit_code == 1
+        assert "does not enforce" not in output
+        assert "still enforces" not in output
+        assert "order" in output or "revision format" in output
+
+    def test_activation_order_reversed_policy_is_stale(self, cli_module, hermes_home):
+        """Reversing overlapping block rules changes the revision."""
+        config_path = self.config_path(hermes_home)
+        broad = {"pattern": r"\becho\b", "description": "Broad"}
+        narrow = {"pattern": r"\becho\s+deny\b", "description": "Narrow"}
+        self.write_policy(config_path, block=[broad, narrow])
+        disk = self.disk(cli_module)
+        old_revision = _sorted_revision(disk["block_keys"], disk["deny_keys"])
+        self.write_record(
+            cli_module,
+            config_path,
+            self.record(
+                cli_module,
+                revision=old_revision,
+                block_keys=disk["block_keys"],
+                deny_keys=disk["deny_keys"],
+            ),
+        )
+        self.write_policy(config_path, block=[narrow, broad])
+        assert self.disk(cli_module)["block_keys"] == disk["block_keys"]
+
+        output, exit_code = cli_module.cmd_info(check=True)
+        output = _plain(output)
+
+        assert exit_code == 1
+        assert "does not enforce" not in output
+        assert "still enforces" not in output
+
+    def test_activation_order_fresh_record_is_current(self, cli_module, hermes_home):
+        config_path = self.config_path(hermes_home)
+        self.write_policy(
+            config_path,
+            block=[
+                {"pattern": r"\becho\b", "description": "Broad"},
+                {"pattern": r"\becho\s+deny\b", "description": "Narrow"},
+            ],
+        )
+        self.current_record(cli_module, config_path)
+
+        assert cli_module.cmd_info(check=True)[1] == 0
+
+    def test_activation_order_unverified_alone_exits_two(self, cli_module, hermes_home):
+        config_path = self.config_path(hermes_home)
+        self.write_policy(config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}])
+        self.current_record(cli_module, config_path, start_token=None)
 
         assert cli_module.cmd_info(check=True)[1] == 2
 

@@ -617,6 +617,13 @@ could forge them, and they prove only what a process *loaded*, never what it
 enforced. Already-running gateway, worker, CLI and TUI processes need a restart
 to adopt a policy change; a gateway reload does not reach existing workers.
 
+Block-rule order is part of the revision: the first matching rule selects the
+approval key, so reordering overlapping block rules marks running processes
+stale even when the rule set is unchanged. Treat every block reorder as
+conservatively stale. Records written by a plugin version before 0.6.1 use the
+older sorted formula and are reported stale once after upgrading; restart each
+process to adopt the new revision format.
+
 `info --check` leaves human output unchanged and sets the exit code: `0` when
 at least one live record exists and every one matches disk, `1` when any
 verified process is stale (stale wins over unknown), `2` when nothing is known

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Activation revisions now follow block-rule order, because the first matching
+  rule selects the approval key. Reordering overlapping block rules marks
+  running processes stale even when the rule set is unchanged; records from
+  older versions use the previous sorted formula and are reported stale once,
+  so restart each process after upgrading.
+
 ## 0.6.0
 
 **Breaking.** The config directory is now the only supported configuration
