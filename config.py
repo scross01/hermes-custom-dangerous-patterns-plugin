@@ -2641,7 +2641,9 @@ def _check_config_integrity(
         return
 
     if inspection.raw is None and not previous:
-        # First run with no policy: stay quiet and write no metadata.
+        # First run with no source at all (for example an empty directory):
+        # stay quiet and write no metadata. An existing but empty source is a
+        # real policy and loads as {}, so it seeds an empty baseline instead.
         return
 
     current_hash = _compute_config_hash(_load_raw_config_text(config_path))

@@ -661,6 +661,42 @@ def test_check_config_integrity_first_run_no_warning(caplog, tmp_path):
     assert not any("CONFIG CHANGED" in r.message for r in caplog.records)
 
 
+@pytest.mark.parametrize("has_source", [True, False], ids=["empty-source", "no-source"])
+def test_check_config_integrity_first_run_baseline_follows_source_presence(tmp_path, has_source):
+    """An existing empty source seeds a baseline; no source at all stays quiet.
+
+    A blank/comment-only document loads as {}, exactly like a {} document, so
+    it is a real (empty) policy. The first-run guard remains for the case with
+    no source at all, such as an empty config directory.
+    """
+    from config import (
+        ConfigInspection,
+        _check_config_integrity,
+        _compute_config_hash,
+        _load_hash_data,
+    )
+
+    config_path = tmp_path / "config.yaml"
+    text = "# comment only\n"
+    if has_source:
+        config_path.write_text(text, encoding="utf-8")
+    validated = {"patterns": [], "allow_patterns": [], "deny_patterns": []}
+    inspection = ConfigInspection(
+        config=validated,
+        raw={} if has_source else None,
+        diagnostics=[],
+        complete=True,
+    )
+
+    _check_config_integrity(config_path, inspection, validated, True)
+
+    hash_path = tmp_path / ".custom-patterns-hash"
+    if has_source:
+        assert _load_hash_data(hash_path)["config_hash"] == _compute_config_hash(text)
+    else:
+        assert not hash_path.exists()
+
+
 def test_check_config_integrity_disabled(caplog, tmp_path):
     """integrity_check=False skips all checks."""
     from config import _check_config_integrity
