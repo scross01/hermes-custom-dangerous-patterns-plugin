@@ -605,7 +605,10 @@ def _shared_dotted_baseline(path: Path) -> Path | None:
     migration output is the same shared baseline: it is the exact reserved
     file, not reached through a symlink, and carrying policy.yaml's own
     ownership marker. Other files in that directory (including the CLI
-    override) and ``*.migrated`` backups are never imported this way.
+    override) and ``*.migrated`` backups are never imported this way. A
+    candidate that exists but cannot be read is still returned: an
+    unverifiable baseline must surface as an unreadable source, never look
+    like no baseline.
     """
     override = os.environ.get(_ENV_OVERRIDE, "").strip()
     if not path.suffix or not override or Path(override).expanduser() != path:
@@ -623,8 +626,19 @@ def _shared_dotted_baseline(path: Path) -> Path | None:
         return None
     try:
         text = migrated.read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
-        return None
+    except (OSError, UnicodeError) as exc:
+        # The marker cannot be verified, but dropping the file would make a
+        # broken shared baseline indistinguishable from no baseline: the
+        # dotted policy would silently lose those rules and inspection would
+        # report a complete read. Surface it as an unreadable source instead,
+        # so diagnostics and the write refusal stay honest.
+        logger.warning(
+            "custom-dangerous-patterns: cannot verify the migration marker in %s: %s. "
+            "Treating it as an unreadable shared baseline.",
+            migrated,
+            exc,
+        )
+        return migrated
     if not _migration_marker_in_head(text, shared):
         return None
     return migrated
