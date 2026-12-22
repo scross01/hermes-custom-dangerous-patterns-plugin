@@ -1674,11 +1674,16 @@ def _write_hash_file(config_path, config_hash):
 
 
 def _config_raw_hash(config_path):
-    """Compute the config hash the same way cmd_info now does."""
+    """Compute the expected config hash independently of the loader under test."""
     import hashlib
 
-    cfg_mod = sys.modules["hermes_plugins.config"]
-    raw = cfg_mod._load_raw_config_text(config_path)
+    if config_path.is_file():
+        raw = config_path.read_text(encoding="utf-8")
+    else:
+        # These fixtures use plain directory members only, in filename order.
+        raw = "\n".join(
+            source.read_text(encoding="utf-8") for source in sorted(config_path.glob("*.yaml"))
+        )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -2012,6 +2017,7 @@ def test_compiler_boundary_glob_interactive_first_conversion(monkeypatch, cli_mo
 
 def test_compiler_boundary_glob_interactive_retry(monkeypatch, cli_module, tmp_path):
     """A conversion failure on the retry exits 1 without saving."""
+    _cfg, writes = _patch_add_config(monkeypatch, tmp_path / "config.yaml")
     patterns_mod = sys.modules["hermes_plugins.patterns"]
     calls = {"count": 0}
 
@@ -2029,6 +2035,7 @@ def test_compiler_boundary_glob_interactive_retry(monkeypatch, cli_module, tmp_p
     assert exit_code == 1
     assert "could not convert" in output
     assert calls["count"] == 2
+    assert writes == []
 
 
 def test_compiler_boundary_glob_interactive_edit(monkeypatch, cli_module, tmp_path):

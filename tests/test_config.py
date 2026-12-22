@@ -597,15 +597,17 @@ def test_check_config_integrity_hash_changed(caplog, tmp_path):
     """Changed config hash logs WARNING on second run."""
     import json
 
-    from config import _check_config_integrity
+    from config import _check_config_integrity, _compute_config_hash
 
     config_path = tmp_path / "config.yaml"
+    config_path.write_text("patterns: []\n", encoding="utf-8")
     hash_path = tmp_path / ".custom-patterns-hash"
     validated = {"patterns": [{}], "allow_patterns": [], "deny_patterns": []}
 
-    # Simulate a previous session with a different config hash
+    # Simulate a previous session with a different config hash (of other text,
+    # not the empty string an unreadable source would produce).
     hash_data = {
-        "config_hash": "0000111122223333",
+        "config_hash": _compute_config_hash("patterns:\n  - pattern: 'old'\n"),
         "pattern_counts": {"patterns": 0, "allow_patterns": 0, "deny_patterns": 0},
     }
     hash_path.write_text(json.dumps(hash_data), encoding="utf-8")
@@ -614,6 +616,36 @@ def test_check_config_integrity_hash_changed(caplog, tmp_path):
         _check_config_integrity(config_path, _complete_inspection(validated), validated, True)
 
     assert any("CONFIG CHANGED" in r.message for r in caplog.records)
+
+
+def test_check_config_integrity_hash_reads_file_text(caplog, tmp_path):
+    """The stored hash is compared with file text, not the inspection payload."""
+    import json
+
+    from config import _check_config_integrity, _compute_config_hash
+
+    config_path = tmp_path / "config.yaml"
+    text = "patterns: []\n"
+    config_path.write_text(text, encoding="utf-8")
+    hash_path = tmp_path / ".custom-patterns-hash"
+    validated = {"patterns": [{}], "allow_patterns": [], "deny_patterns": []}
+    hash_path.write_text(
+        json.dumps(
+            {
+                "config_hash": _compute_config_hash(text),
+                "pattern_counts": {"patterns": 0, "allow_patterns": 0, "deny_patterns": 0},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Matching file text must stay quiet even though raw/validated differ:
+    # hashing the inspection payload instead of the file would warn here.
+    inspection = _complete_inspection(validated, raw={"patterns": [{"pattern": "x"}]})
+    with caplog.at_level("WARNING"):
+        _check_config_integrity(config_path, inspection, validated, True)
+
+    assert not any("CONFIG CHANGED" in r.message for r in caplog.records)
 
 
 def test_check_config_integrity_first_run_no_warning(caplog, tmp_path):
@@ -3480,6 +3512,26 @@ def test_atomic_persistence_remove_refuses_malformed_document(tmp_path):
         remove_entry_from_file({"pattern": r"\becho\b"}, directory)
 
     assert target.read_bytes() == before
+
+
+def test_atomic_persistence_remove_refuses_legacy_sibling(tmp_path):
+    from config import remove_entry_from_file
+
+    directory = tmp_path / "policy"
+    directory.mkdir()
+    sibling = tmp_path / "policy.yaml"
+    sibling.write_text(
+        "patterns:\n  - pattern: '\\becho\\b'\n    description: Echo\n",
+        encoding="utf-8",
+    )
+    before = sibling.read_bytes()
+
+    # The loader reads the sibling; removal must not claim it is missing,
+    # and must not rewrite a legacy source outside the selected directory.
+    with pytest.raises(OSError, match="legacy source"):
+        remove_entry_from_file({"pattern": r"\becho\b"}, directory)
+
+    assert sibling.read_bytes() == before
 
 
 def test_atomic_persistence_remove_refuses_ambiguous_identity(tmp_path):
