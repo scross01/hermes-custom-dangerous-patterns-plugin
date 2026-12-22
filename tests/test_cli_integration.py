@@ -1896,6 +1896,32 @@ class TestActivationFreshness:
         (directory / f"{record['pid']}.json").write_text(json.dumps(record), encoding="utf-8")
 
     @classmethod
+    def compact_record(
+        cls,
+        cli_module,
+        *,
+        revision: str,
+        profile: str = "default",
+        start_token: str | None = "auto",
+        pid: int | None = None,
+    ) -> dict[str, Any]:
+        act = cls.activation(cli_module)
+        pid = os.getpid() if pid is None else pid
+        started_at = "2026-12-20T09:58:12Z"
+        if start_token == "auto":
+            start_token, started_at = act.process_start_info(pid)
+        return {
+            "schema": 2,
+            "pid": pid,
+            "profile": profile,
+            "plugin_version": "test",
+            "revision": revision,
+            "start_token": start_token,
+            "started_at": started_at,
+            "recorded_at": "2026-12-20T10:02:44Z",
+        }
+
+    @classmethod
     def current_record(cls, cli_module, config_path: Path, **overrides) -> dict[str, Any]:
         disk = cls.disk(cli_module)
         values = {
@@ -2260,6 +2286,54 @@ class TestActivationFreshness:
         self.current_record(cli_module, config_path, start_token=None)
 
         assert cli_module.cmd_info(check=True)[1] == 2
+
+    # -- compact records -------------------------------------------------
+
+    def test_activation_size_compact_current_exits_zero(self, cli_module, hermes_home):
+        config_path = self.config_path(hermes_home)
+        self.write_policy(config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}])
+        disk = self.disk(cli_module)
+        self.write_record(
+            cli_module,
+            config_path,
+            self.compact_record(cli_module, revision=disk["revision"]),
+        )
+
+        assert cli_module.cmd_info(check=True)[1] == 0
+
+    def test_activation_size_compact_unverified_exits_two(self, cli_module, hermes_home):
+        config_path = self.config_path(hermes_home)
+        self.write_policy(config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}])
+        disk = self.disk(cli_module)
+        self.write_record(
+            cli_module,
+            config_path,
+            self.compact_record(cli_module, revision=disk["revision"], start_token=None),
+        )
+
+        assert cli_module.cmd_info(check=True)[1] == 2
+
+    def test_activation_size_compact_stale_beside_current_full_exits_one(
+        self, cli_module, hermes_home
+    ):
+        """A compact stale record still yields 1 without invented counts."""
+        config_path = self.config_path(hermes_home)
+        self.write_policy(config_path, block=[{"pattern": r"\becho\b", "description": "Echo"}])
+        self.current_record(cli_module, config_path, pid=os.getppid())
+        self.write_record(
+            cli_module,
+            config_path,
+            self.compact_record(cli_module, revision="policy:000000000000"),
+        )
+
+        output, exit_code = cli_module.cmd_info(check=True)
+        output = _plain(output)
+
+        assert exit_code == 1
+        assert "does not enforce" not in output
+        assert "still enforces" not in output
+        assert "same rule set as disk" not in output
+        assert "unavailable" in output
 
     def test_activation_check_no_records_exits_two(self, cli_module, hermes_home):
         config_path = self.config_path(hermes_home)

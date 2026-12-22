@@ -45,6 +45,10 @@ logger = logging.getLogger(__name__)
 #: Record format version.  Add fields, never repurpose them.
 SCHEMA_VERSION = 1
 
+#: Compact overflow form: same metadata and revision, no key arrays.  Older
+#: plugin versions ignore it, so a process must be restarted after upgrading.
+COMPACT_SCHEMA_VERSION = 2
+
 #: A record bigger than this is not ours; refuse it before parsing.
 _MAX_RECORD_BYTES = 64 * 1024
 
@@ -342,11 +346,17 @@ def _valid_profile(value: Any) -> bool:
 
 
 def _validated_record(data: Any) -> dict[str, Any] | None:
-    """Return a normalized record, or None when it is not schema-1 shaped."""
+    """Return a normalized record, or None when it is not a supported shape.
+
+    Schema 1 is the full record with both key arrays. Schema 2 is the compact
+    overflow form: the same metadata, PID, start token and revision but no key
+    arrays. Unsupported schemas and hybrids (a compact record carrying keys)
+    are rejected rather than half-read.
+    """
     if not isinstance(data, dict):
         return None
     schema = data.get("schema")
-    if isinstance(schema, bool) or schema != SCHEMA_VERSION:
+    if isinstance(schema, bool) or schema not in (SCHEMA_VERSION, COMPACT_SCHEMA_VERSION):
         return None
     pid = data.get("pid")
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
@@ -359,10 +369,17 @@ def _validated_record(data: Any) -> dict[str, Any] | None:
     if not _valid_profile(profile):
         return None
 
-    block_keys = data.get("block_keys", [])
-    deny_keys = data.get("deny_keys", [])
-    if not _valid_key_list(block_keys) or not _valid_key_list(deny_keys):
-        return None
+    block_keys: list[str] | None
+    deny_keys: list[str] | None
+    if schema == COMPACT_SCHEMA_VERSION:
+        if "block_keys" in data or "deny_keys" in data:
+            return None
+        block_keys = deny_keys = None
+    else:
+        block_keys = data.get("block_keys", [])
+        deny_keys = data.get("deny_keys", [])
+        if not _valid_key_list(block_keys) or not _valid_key_list(deny_keys):
+            return None
 
     start_token = data.get("start_token")
     started_at = data.get("started_at")
@@ -374,13 +391,13 @@ def _validated_record(data: Any) -> dict[str, Any] | None:
     version = data.get("plugin_version", "unknown")
     recorded_at = data.get("recorded_at", "")
     return {
-        "schema": SCHEMA_VERSION,
+        "schema": schema,
         "pid": pid,
         "profile": profile,
         "plugin_version": version if isinstance(version, str) else "unknown",
         "revision": revision,
-        "block_keys": list(block_keys),
-        "deny_keys": list(deny_keys),
+        "block_keys": list(block_keys) if block_keys is not None else None,
+        "deny_keys": list(deny_keys) if deny_keys is not None else None,
         "start_token": start_token,
         "started_at": started_at,
         "recorded_at": recorded_at if isinstance(recorded_at, str) else "",
@@ -661,10 +678,15 @@ def classify_activation_records(
 
     classified: list[dict[str, Any]] = []
     for record in live_activation_records(config_path):
-        record_block = set(record["block_keys"])
-        record_deny = set(record["deny_keys"])
-        missing = len(disk_block - record_block) + len(disk_deny - record_deny)
-        extra = len(record_block - disk_block) + len(record_deny - disk_deny)
+        if record["block_keys"] is None or record["deny_keys"] is None:
+            # Compact overflow record: revision evidence is complete, rule
+            # lists are not. Never invent zero differences.
+            missing = extra = None
+        else:
+            record_block = set(record["block_keys"])
+            record_deny = set(record["deny_keys"])
+            missing = len(disk_block - record_block) + len(disk_deny - record_deny)
+            extra = len(record_block - disk_block) + len(record_deny - disk_deny)
 
         if record["liveness"] != "verified":
             state = "unverified"
@@ -700,18 +722,34 @@ def _now_iso() -> str:
     return datetime.now(UTC).strftime(_ISO_FORMAT)
 
 
-def _atomic_write_json(
-    directory: _ActivationDirectory, target_name: str, record: dict[str, Any]
-) -> None:
-    """Write *record* to *target_name* via a prefixed temp file + replace."""
+def _serialize_record(record: dict[str, Any]) -> bytes:
+    """The one UTF-8 serialization used for both sizing and writing."""
+    return (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _compact_record(record: dict[str, Any]) -> dict[str, Any]:
+    """Schema-2 overflow form: identical metadata and revision, no key arrays."""
+    return {
+        "schema": COMPACT_SCHEMA_VERSION,
+        "pid": record["pid"],
+        "profile": record["profile"],
+        "plugin_version": record["plugin_version"],
+        "revision": record["revision"],
+        "start_token": record["start_token"],
+        "started_at": record["started_at"],
+        "recorded_at": record["recorded_at"],
+    }
+
+
+def _atomic_write_json(directory: _ActivationDirectory, target_name: str, payload: bytes) -> None:
+    """Write *payload* to *target_name* via a prefixed temp file + replace."""
     created = directory.create_temp()
     if created is None:
         raise OSError(f"cannot create a temporary record in {directory.path}")
     descriptor, temp_name = created
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            json.dump(record, handle, sort_keys=True)
-            handle.write("\n")
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
         directory.replace(temp_name, target_name)
@@ -869,7 +907,22 @@ def write_activation_record(
                 "started_at": started_at,
                 "recorded_at": _now_iso(),
             }
-            _atomic_write_json(directory, target_name, record)
+            payload = _serialize_record(record)
+            if len(payload) > _MAX_RECORD_BYTES:
+                # Keep the revision evidence rather than writing a record the
+                # reader must reject. Rule-level differences become unavailable.
+                payload = _serialize_record(_compact_record(record))
+            if len(payload) > _MAX_RECORD_BYTES:
+                logger.warning(
+                    "custom-dangerous-patterns: could not record this process's "
+                    "activation: compact record for pid %s is %d bytes, over the "
+                    "%d-byte cap",
+                    pid,
+                    len(payload),
+                    _MAX_RECORD_BYTES,
+                )
+                return None
+            _atomic_write_json(directory, target_name, payload)
             _prune_records(directory, target_name)
             return directory_path / target_name
     except Exception as exc:  # noqa: BLE001 - must never fail registration

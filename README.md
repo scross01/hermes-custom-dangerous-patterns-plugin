@@ -624,6 +624,13 @@ conservatively stale. Records written by a plugin version before 0.6.1 use the
 older sorted formula and are reported stale once after upgrading; restart each
 process to adopt the new revision format.
 
+Records are capped at 64 KiB. A policy too large for a full record keeps its
+metadata and policy revision in a compact record without rule lists: freshness
+still compares `current`/`stale`, but the rule-level missing/extra counts are
+shown as unavailable rather than guessed, until the process restarts with a
+smaller policy. Plugin versions older than 0.6.1 ignore compact records
+entirely, so upgrade every Hermes process and restart it.
+
 `info --check` leaves human output unchanged and sets the exit code: `0` when
 at least one live record exists and every one matches disk, `1` when any
 verified process is stale (stale wins over unknown), `2` when nothing is known
