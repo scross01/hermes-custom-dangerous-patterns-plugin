@@ -100,6 +100,11 @@ def _dead_pid() -> int:
     return process.pid
 
 
+def _foreign_pid(offset: int = 1) -> int:
+    """A positive pid that cannot be this test process's own."""
+    return os.getpid() + offset
+
+
 # ---------------------------------------------------------------------------
 # Policy identity and revision
 # ---------------------------------------------------------------------------
@@ -766,8 +771,8 @@ def test_activation_ownership_preserves_foreign_entries(activation_module, tmp_p
     "contents",
     [
         "{not json",
-        json.dumps(_record(1, schema=2)),
-        json.dumps(_record(2)),
+        json.dumps(_record(_foreign_pid(), schema=2)),
+        json.dumps(_record(_foreign_pid(2))),
     ],
     ids=["malformed", "future-schema", "mismatched-pid"],
 )

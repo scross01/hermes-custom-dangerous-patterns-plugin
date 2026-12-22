@@ -4352,6 +4352,29 @@ def test_legacy_migration_mixed_profile_reports_malformed_baseline(monkeypatch, 
     assert [d.code for d in inspection.diagnostics] == ["yaml-invalid"]
 
 
+def test_legacy_migration_mixed_profile_reports_undecodable_baseline(monkeypatch, tmp_path):
+    """Invalid UTF-8 is surfaced as an unreadable source, never as no baseline."""
+    selected = tmp_path / "policy.prod"
+    selected.mkdir()
+    directory = tmp_path / "policy"
+    directory.mkdir()
+    shared = tmp_path / "policy.yaml"
+    config = _mixed_profile_start(monkeypatch, selected)
+    (directory / "00-legacy.yaml").write_bytes(
+        config._migration_marker(shared).encode("utf-8")
+        + _TEST_DENY_ECHO.replace("false", "true").encode("utf-8")
+        + b"\xff\xfe"
+    )
+
+    inspection = config.inspect_config(selected)
+
+    assert not inspection.complete
+    assert [d.code for d in inspection.diagnostics] == ["source-unreadable"]
+    assert [p for p, _ in inspection.revision] == [directory / "00-legacy.yaml"]
+    with pytest.raises(OSError, match="incomplete"):
+        config.save_config(config._empty_config(), selected)
+
+
 def test_legacy_migration_mixed_profile_revision_and_delta(monkeypatch, tmp_path):
     """One baseline in the revision; its edit refuses a save; deltas leave it alone."""
     selected = tmp_path / "policy.prod"
