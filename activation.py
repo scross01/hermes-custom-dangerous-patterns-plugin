@@ -164,16 +164,30 @@ def short_revision(revision: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def process_is_alive(pid: int) -> bool:
-    """True when *pid* names a live process.
+def _signal_zero_supported() -> bool:
+    """Whether ``os.kill(pid, 0)`` is a harmless permission probe.
 
-    ``os.kill(pid, 0)`` is a permission probe, not a signal.  ``PermissionError``
-    means the process exists but belongs to another user -- alive.  Any other
-    ``OSError`` (typically ``ProcessLookupError``) means it is gone, and
-    ``OverflowError`` means the pid cannot exist on this platform.
+    Only POSIX defines signal zero as a pure existence check. Windows can
+    terminate the target for it, so liveness probing is unsupported there.
+    """
+    return os.name == "posix"
+
+
+def process_is_alive(pid: int) -> bool | None:
+    """True/False when liveness is known, None when probing is unsupported.
+
+    On POSIX ``os.kill(pid, 0)`` is a permission probe, not a signal.
+    ``PermissionError`` means the process exists but belongs to another user
+    -- alive.  Any other ``OSError`` (typically ``ProcessLookupError``) means
+    it is gone, and ``OverflowError`` means the pid cannot exist here.
+    Invalid pids are still rejected as False everywhere; a valid pid on a
+    platform where signal zero is unsafe returns None (unknown) without
+    probing.
     """
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
+    if not _signal_zero_supported():
+        return None
     try:
         os.kill(pid, 0)
     except PermissionError:
@@ -628,14 +642,20 @@ def _liveness(record: dict[str, Any]) -> str | None:
     """``verified``/``unverified`` for a live pid, or None when it is gone.
 
     A dead pid, or a start-token mismatch (the pid was reused by a different
-    process), omits the record.  Tokens from different families (``linux:``
-    vs ``ps:``) cannot be compared -- e.g. a record written on a host where
-    /proc was unavailable and read where it works -- so that stays unverified
-    rather than claiming reuse.  Without a token on one side there is nothing
-    to compare, so the record is kept but marked unverified -- never current.
+    process), omits the record.  When the platform cannot probe liveness
+    safely (``process_is_alive`` returns None) the record is kept as
+    unverified before any token lookup -- never current, never treated as
+    dead.  Tokens from different families (``linux:`` vs ``ps:``) cannot be
+    compared -- e.g. a record written on a host where /proc was unavailable
+    and read where it works -- so that stays unverified rather than claiming
+    reuse.  Without a token on one side there is nothing to compare, so the
+    record is kept but marked unverified -- never current.
     """
     pid = record["pid"]
-    if not process_is_alive(pid):
+    alive = process_is_alive(pid)
+    if alive is None:
+        return "unverified"
+    if not alive:
         return None
     token, _started_at = process_start_info(pid)
     stored = record.get("start_token")
@@ -666,6 +686,9 @@ def classify_activation_records(
     disk_identities: dict[str, Any],
 ) -> list[dict[str, Any]]:
     """Live records labelled ``current``/``stale``/``unverified``.
+
+    A record whose process cannot be probed safely (non-POSIX platforms) is
+    always ``unverified``: no policy claim is made from an unverified record.
 
     ``missing`` counts rules enforced on disk but absent from the record (the
     fail-open direction); ``extra`` counts rules the record still enforces
@@ -803,7 +826,8 @@ def _prune_records(directory: _ActivationDirectory, keep: str) -> None:
         if name == keep or now - mtime <= _STALE_RECORD_AGE_SECONDS:
             continue
         # _liveness is None for a dead pid or a reused one (token mismatch);
-        # unverified but alive stays.
+        # unverified -- alive, unprobeable on this platform, or a token
+        # mismatch -- stays.
         if _liveness(record) is not None:
             continue
         directory.unlink(name)
