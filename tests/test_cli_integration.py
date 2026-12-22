@@ -1593,6 +1593,29 @@ class TestAddProtectedGuard:
         ]
         assert winners and winners[0]["protected"] is True
 
+    def test_add_protected_unreadable_later_source_refused(self, cli_module, hermes_home):
+        """An unreadable source must not mask a readable protected winner.
+
+        The malformed 99-custom.yaml sorts after the target. Treating it as a
+        possible holder would make the target look shadowed and allow a write
+        that actually weakens the protected rule in 00-test.yaml.
+        """
+        directory = self.setup_dir(hermes_home, _config([_protected_rule()]))
+        (directory / "99-custom.yaml").write_text("patterns: [unclosed\n", encoding="utf-8")
+        before = self.snapshot(directory)
+
+        output, exit_code = cli_module.cmd_add(
+            pattern_type="block",
+            pattern=PROTECTED_ECHO,
+            description="Unreadable shadow",
+            target_file="20-mid.yaml",
+        )
+
+        assert exit_code == 1
+        assert "Refusing" in output
+        assert not (directory / "20-mid.yaml").exists()
+        assert self.snapshot(directory) == before
+
     @pytest.mark.parametrize("pattern_type", ["block", "deny"])
     @pytest.mark.parametrize("dry_run", [False, True], ids=["write", "dry-run"])
     @pytest.mark.parametrize(

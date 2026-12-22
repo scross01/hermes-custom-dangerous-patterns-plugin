@@ -1089,11 +1089,11 @@ def test_validate_report_valid_empty_directory(cli_module, tmp_path):
 
 @pytest.mark.parametrize(
     "text",
-    ["", "just-a-string\n", "- one\n- two\n"],
-    ids=["empty-document", "scalar-document", "list-document"],
+    ["just-a-string\n", "- one\n- two\n"],
+    ids=["scalar-document", "list-document"],
 )
 def test_validate_report_non_mapping_documents_are_invalid(cli_module, tmp_path, text):
-    """Empty or non-mapping YAML documents stay invalid, unlike {}."""
+    """Scalar and list YAML documents stay invalid, unlike {} or an empty document."""
     path = tmp_path / "config.yaml"
     path.write_text(text, encoding="utf-8")
 
@@ -1103,6 +1103,23 @@ def test_validate_report_non_mapping_documents_are_invalid(cli_module, tmp_path,
     assert "root-not-mapping" in output
     assert "Result: VALID" not in output
     assert "Result: INVALID" in output
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["", "\n", "# comment only\n", "---\n", "null\n"],
+    ids=["empty", "blank", "comment-only", "document-marker", "null"],
+)
+def test_validate_report_empty_document_is_valid_empty(cli_module, tmp_path, text):
+    """An empty or comment-only document is a valid empty policy, like {}."""
+    path = tmp_path / "config.yaml"
+    path.write_text(text, encoding="utf-8")
+
+    output, exit_code = cli_module.cmd_validate(path=str(path))
+
+    assert exit_code == 0
+    assert "root-not-mapping" not in output
+    assert "Result: VALID" in output
 
 
 def test_validate_report_invalid_regex(cli_module, tmp_path):
@@ -1953,12 +1970,13 @@ def _raising(exc: BaseException):
 def _patch_add_config(monkeypatch, config_path):
     """Point add at a disposable config and record every write attempt."""
     cfg = sys.modules["hermes_plugins.config"]
+    empty = {"patterns": [], "allow_patterns": [], "deny_patterns": []}
+    # cmd_add resolves the path and loads through these two; the interactive
+    # flow receives the path directly. _locate_effective_add reloads with
+    # load_config after a successful write.
     monkeypatch.setattr(cfg, "resolve_config_path", lambda: config_path)
-    monkeypatch.setattr(
-        cfg,
-        "load_config",
-        lambda **_kwargs: {"patterns": [], "allow_patterns": [], "deny_patterns": []},
-    )
+    monkeypatch.setattr(cfg, "load_config_for_write", lambda: (empty, ()))
+    monkeypatch.setattr(cfg, "load_config", lambda **_kwargs: empty)
     writes: list[tuple] = []
     monkeypatch.setattr(cfg, "save_config", lambda *a, **k: writes.append(("save", a, k)))
     monkeypatch.setattr(cfg, "append_to_yaml_file", lambda *a, **k: writes.append(("append", a, k)))
@@ -2005,6 +2023,7 @@ def test_compiler_boundary_glob_add_target_rejects_without_writing(
 
 def test_compiler_boundary_glob_interactive_first_conversion(monkeypatch, cli_module, tmp_path):
     """The first interactive conversion failure exits 1 without saving."""
+    _cfg, writes = _patch_add_config(monkeypatch, tmp_path / "config.yaml")
     patterns_mod = sys.modules["hermes_plugins.patterns"]
     monkeypatch.setattr(patterns_mod, "glob_to_regex", _raising(RecursionError("bounded")))
     answers = iter(["1", "echo {a,b}"])
@@ -2013,6 +2032,7 @@ def test_compiler_boundary_glob_interactive_first_conversion(monkeypatch, cli_mo
     output, exit_code = cli_module._add_interactive({}, tmp_path / "config.yaml", False)
     assert exit_code == 1
     assert "could not convert" in output
+    assert writes == []
 
 
 def test_compiler_boundary_glob_interactive_retry(monkeypatch, cli_module, tmp_path):
@@ -2040,6 +2060,7 @@ def test_compiler_boundary_glob_interactive_retry(monkeypatch, cli_module, tmp_p
 
 def test_compiler_boundary_glob_interactive_edit(monkeypatch, cli_module, tmp_path):
     """A conversion failure while editing the glob exits 1 without saving."""
+    _cfg, writes = _patch_add_config(monkeypatch, tmp_path / "config.yaml")
     patterns_mod = sys.modules["hermes_plugins.patterns"]
     calls = {"count": 0}
 
@@ -2057,6 +2078,7 @@ def test_compiler_boundary_glob_interactive_edit(monkeypatch, cli_module, tmp_pa
     assert exit_code == 1
     assert "could not convert" in output
     assert calls["count"] == 2
+    assert writes == []
 
 
 def test_compiler_boundary_glob_validate_skips_comparison(monkeypatch, cli_module, tmp_path):

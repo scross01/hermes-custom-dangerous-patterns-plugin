@@ -60,7 +60,7 @@ Undecided / open:
 
 - `README.md` — full user-facing documentation.
 - `AGENTS.md` — developer documentation and gotchas.
-- `examples/` — 8 bundled YAML example configs (`00-test.yaml` through `07-bypass-attempts.yaml`).
+- `examples/` — 9 bundled YAML example configs (`00-test.yaml` through `08-critical-destructive.yaml`).
 - `tests/` — pytest suite (config, patterns, core-surface, CLI).
 - `assets/card.png` — plugin card image.
 - Absences that future work must not fabricate: no testimonials, case studies, benchmarks, pricing, or deployment claims exist.

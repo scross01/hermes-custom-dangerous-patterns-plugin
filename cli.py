@@ -2191,16 +2191,17 @@ def _protected_add_conflict(
         target_position = ordered.index(target)
 
         last_position = -1
+        unknown_source = False
         for position, source in enumerate(ordered):
             if source == target and not target_exists:
                 # Hypothetical file: it holds no rule yet.
                 continue
             raw = _load_single_yaml(source)
             if raw is None:
-                # Unreadable or malformed: never claim it cannot hold the
-                # rule. A conservative answer may refuse an add that would
-                # have been safe, never the reverse.
-                last_position = max(last_position, position)
+                # Unreadable or malformed: it may hold the rule, so its
+                # position can neither be ruled out nor trusted. Refuse
+                # conservatively instead of assuming the target is shadowed.
+                unknown_source = True
                 continue
             section = raw.get(section_key)
             if not isinstance(section, list):
@@ -2210,7 +2211,7 @@ def _protected_add_conflict(
             ):
                 last_position = position
         # Appending in the winning file wins ties: the new entry is last there.
-        wins = target_position >= last_position
+        wins = unknown_source or target_position >= last_position
 
     if not wins:
         return None

@@ -195,6 +195,9 @@ def print_output(output: Output) -> None:
     if isinstance(rendered, PlainText):
         write_output(PlainText(str(rendered).rstrip("\n") + "\n"))
     else:
+        # Text.rstrip() mutates in place (it returns None) and removes all
+        # trailing whitespace, including newlines. Console.print then appends
+        # exactly one newline, which is this function's contract.
         rendered.rstrip()
         write_output(rendered)
 

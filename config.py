@@ -555,6 +555,12 @@ def _read_yaml_source(
         )
         return None, diagnostics
 
+    if raw is None:
+        # An empty or comment-only document is a valid empty mapping, exactly
+        # as the other readers treat it (the CLI overlay, append and remove).
+        # Only an actual scalar/list document is a root-type error.
+        return {}, diagnostics
+
     if not isinstance(raw, dict):
         logger.warning(
             "custom-dangerous-patterns: config at %s is not a YAML mapping (got %s)",
@@ -1665,9 +1671,15 @@ def save_config(
         )
         return target
 
+    if path.is_file():
+        raise OSError(
+            f"refusing to write {path}: the config is a legacy single file. "
+            "Merge it into a config directory first; directory writes go to "
+            f"{_CLI_WRITE_FILENAME}."
+        )
     raise OSError(
-        f"refusing to write {path}: the config is a legacy single file. "
-        "Merge it into a config directory first; directory writes go to "
+        f"refusing to write {path}: not a config directory. Run "
+        "`hermes custom-dangerous-patterns init` first; directory writes go to "
         f"{_CLI_WRITE_FILENAME}."
     )
 
@@ -2038,8 +2050,16 @@ def append_to_yaml_file(
             raw[section_key] = []
 
         raw[section_key].append(entry)
+        # Mirror save_config's posture: an incomplete inspection means a
+        # source was rejected, so a protected rule may be invisible to the
+        # caller's guard. Refuse rather than write on a partial view.
+        inspection = _inspect_config(file_path.parent)
         if expected_revision is not None:
             _verify_config_revision(expected_revision, file_path.parent)
+        if not inspection.complete:
+            raise OSError(
+                f"refusing to rewrite {file_path}: configuration inspection is incomplete"
+            )
         _atomic_write_text(file_path, _serialize_yaml(raw))
     except OSError:
         raise
