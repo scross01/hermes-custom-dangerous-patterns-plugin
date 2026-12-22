@@ -131,7 +131,12 @@ def extract_logs(
     since_dt = _parse_since(since) if since else None
     min_rank = _min_level_rank(level)
 
-    entries: list[dict[str, Any]] = []
+    try:
+        from .logfile import _BoundedEntries
+    except ImportError:
+        from logfile import _BoundedEntries  # type: ignore[import-untyped]
+
+    selector = _BoundedEntries(limit)
 
     # 1. Extract from Hermes *.log files (standard Python logging). The match
     # log has its own structured reader below and must not be scanned here.
@@ -159,7 +164,7 @@ def extract_logs(
                         continue
 
                     entry["source"] = log_file.name
-                    entries.append(entry)
+                    selector.offer(entry)
         except OSError:
             continue
 
@@ -170,17 +175,15 @@ def extract_logs(
         except ImportError:
             read_match_log_entries = None  # type: ignore[assignment]
         if read_match_log_entries is not None:
-            entries.extend(
-                read_match_log_entries(
-                    limit=limit,
-                    since_dt=since_dt,
-                    path=log_path / _MATCH_LOG_FILENAME,
-                )
-            )
+            for entry in read_match_log_entries(
+                limit=limit,
+                since_dt=since_dt,
+                path=log_path / _MATCH_LOG_FILENAME,
+            ):
+                selector.offer(entry)
 
-    # 3. Sort chronologically (earliest first), return most recent `limit`
-    entries.sort(key=lambda e: e["timestamp"])
-    return entries[-limit:]
+    # 3. The selector keeps the most recent entries in chronological order.
+    return selector.entries()
 
 
 def _follow_sources(log_path: Path) -> list[Path]:
