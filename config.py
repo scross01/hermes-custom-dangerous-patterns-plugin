@@ -374,6 +374,14 @@ def _resolve_config_path() -> Path:
         else:
             result = candidate
 
+    shared = _shared_dotted_baseline(result)
+    if shared is not None and shared.is_file():
+        logger.warning(
+            "custom-dangerous-patterns: retaining 0.5.x baseline %s read-only for "
+            "dotted directory %s. Review the merged rules with list.",
+            shared,
+            result,
+        )
     _migration_result = result
     return result
 
@@ -579,6 +587,22 @@ def _sibling_config_file(path: Path) -> Path:
     return path.parent / (name + ".yaml")
 
 
+def _shared_dotted_baseline(path: Path) -> Path | None:
+    """Retain the 0.5.x stem sibling only for a literal directory override.
+
+    policy.prod/ and policy.dev/ can share policy.yaml. Never migrate that
+    shared file into either directory. An explicit policy.prod.yaml override
+    did not use this baseline, even after it resolves to policy.prod/.
+    """
+    override = os.environ.get(_ENV_OVERRIDE, "").strip()
+    if not path.suffix or not override or Path(override).expanduser() != path:
+        return None
+    shared = path.parent / (path.stem + ".yaml")
+    if shared == _sibling_config_file(path) or not path.is_dir():
+        return None
+    return shared
+
+
 def _directory_yaml_files(path: Path) -> list[Path]:
     """Return *path*'s ``*.yaml`` members in filename order.
 
@@ -593,8 +617,8 @@ def _order_config_sources(
 ) -> list[Path]:
     """Order *candidates* by the precedence used to read *path*'s config.
 
-    Precedence is fixed by role, never by filename alone: the combined-mode
-    sibling ``<name>.yaml`` first, then the reserved migration output
+    The shared 0.5.x dotted-directory baseline precedes the exact
+    sibling ``<name>.yaml``, then the reserved migration output
     ``00-legacy.yaml``, then ordinary directory members by filename, and the
     reserved CLI override ``99-custom.yaml`` last.
 
@@ -607,8 +631,11 @@ def _order_config_sources(
     Duplicates keep their first occurrence.
     """
     sibling = _sibling_config_file(path)
+    shared = _shared_dotted_baseline(path)
 
     def rank(source: Path) -> tuple[int, str]:
+        if source == shared:
+            return -1, source.name
         if source == sibling:
             return 0, source.name
         if baseline is not None and source == baseline:
@@ -634,7 +661,7 @@ def _config_source_files(
 
     A single file is its own only source; that branch is the read-only
     fallback while legacy migration cannot complete. A directory contributes
-    the still-present legacy sibling ``<name>.yaml`` first (same fallback),
+    any shared dotted baseline, the exact legacy sibling (same fallback),
     then the reserved migration file ``00-legacy.yaml``, then every other
     ``*.yaml`` file sorted by name, and finally the reserved CLI override file
     (``99-custom.yaml``) last: the reserved file must win even when another
@@ -659,6 +686,9 @@ def _config_source_files(
         return []
 
     candidates: list[Path] = []
+    shared = _shared_dotted_baseline(path)
+    if shared is not None and shared.is_file():
+        candidates.append(shared)
     sibling = _sibling_config_file(path)
     if sibling.is_file():
         candidates.append(sibling)
@@ -805,7 +835,6 @@ def _inspect_config(
         directory_mode = True
         # Combined mode: the sibling .yaml file is the baseline and directory
         # files merge on top (later files win through dedup).
-        sibling_file = _sibling_config_file(path)
         try:
             sources = _config_source_files(
                 path,
@@ -931,8 +960,9 @@ def _inspect_config(
         raw_out: dict[str, Any] | None = merged
         if merged:
             source_desc = f"{len(yaml_files)} files in {path}"
-            if sibling_file in sources:
-                source_desc += f" + {sibling_file.name}"
+            for source in sources:
+                if source.parent != path:
+                    source_desc += f" + {source.name}"
             logger.info(
                 "custom-dangerous-patterns: loaded config from %s",
                 source_desc,

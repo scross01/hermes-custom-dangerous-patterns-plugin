@@ -164,6 +164,19 @@ A YAML-shaped override is the legacy spelling of the same directory:
 `/path/to/config.yaml` resolves to `/path/to/config/`. An existing directory
 keeps its literal name, even when it ends in `.yaml`.
 
+**Upgrading a dotted directory from 0.5.x?** If the override names
+`policy.prod/`, the plugin still reads a neighbouring `policy.yaml` first.
+It warns at startup and leaves that file in place because other directories
+such as `policy.dev/` may share it. Rules in `policy.prod/` take precedence.
+An exact sibling `policy.prod.yaml` migrates into `policy.prod/00-legacy.yaml`
+as usual. CLI changes stay in the selected directory.
+
+An override naming the **file** `policy.prod.yaml` keeps its own policy
+without importing `policy.yaml`, including after migration. Keep the same
+override spelling across restarts. Review the merged rules with
+`hermes custom-dangerous-patterns list` before changing the override or
+retiring a shared file.
+
 `init` always targets the resolved directory. It refuses a symlink
 destination or an existing non-directory object, and it refuses while an
 un-migrated legacy file is still beside the directory (fix the migration
@@ -620,16 +633,15 @@ to adopt a policy change; a gateway reload does not reach existing workers.
 Block-rule order is part of the revision: the first matching rule selects the
 approval key, so reordering overlapping block rules marks running processes
 stale even when the rule set is unchanged. Treat every block reorder as
-conservatively stale. Records written by a plugin version before 0.6.1 use the
-older sorted formula and are reported stale once after upgrading; restart each
-process to adopt the new revision format.
+conservatively stale. If you ran a prerelease build that sorted block keys,
+restart those processes to refresh their revisions.
 
 Records are capped at 64 KiB. A policy too large for a full record keeps its
 metadata and policy revision in a compact record without rule lists: freshness
 still compares `current`/`stale`, but the rule-level missing/extra counts are
 shown as unavailable rather than guessed, until the process restarts with a
-smaller policy. Plugin versions older than 0.6.1 ignore compact records
-entirely, so upgrade every Hermes process and restart it.
+smaller policy. Upgrade and restart every Hermes process so all readers
+understand compact records.
 
 `info --check` leaves human output unchanged and sets the exit code: `0` when
 at least one live record exists and every one matches disk, `1` when any
