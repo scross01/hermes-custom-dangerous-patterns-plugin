@@ -18,6 +18,12 @@ from pathlib import Path
 
 import pytest
 
+# Real process facts (signal zero, /proc tokens) are only safe to assert on
+# POSIX; the non_posix tests cover the unsupported branch explicitly.
+_POSIX_ONLY = pytest.mark.skipif(
+    os.name != "posix", reason="requires real POSIX process liveness probes"
+)
+
 
 @pytest.fixture
 def activation_module(monkeypatch):
@@ -364,6 +370,7 @@ def test_write_skips_missing_config_path(activation_module, tmp_path):
 # ---------------------------------------------------------------------------
 
 
+@_POSIX_ONLY
 def test_liveness_live_pid_is_verified(activation_module, tmp_path):
     config_path = _config_dir(tmp_path)
     identities = _identities(activation_module, block=[(r"\becho\b", "Echo")])
@@ -383,22 +390,25 @@ def test_liveness_live_pid_is_verified(activation_module, tmp_path):
     assert [record["state"] for record in classified] == ["current"]
 
 
-def test_liveness_dead_pid_is_omitted(activation_module, tmp_path):
+def test_liveness_dead_pid_is_omitted(activation_module, tmp_path, monkeypatch):
     config_path = _config_dir(tmp_path)
     identities = _identities(activation_module, block=[(r"\becho\b", "Echo")])
-    _write_record(activation_module, config_path, _record(_dead_pid()))
+    _write_record(activation_module, config_path, _record(4100003))
+    monkeypatch.setattr(activation_module, "process_is_alive", lambda pid: False)
 
     assert activation_module.classify_activation_records(config_path, identities) == []
 
 
-def test_liveness_pid_reuse_is_omitted(activation_module, tmp_path):
+def test_liveness_pid_reuse_is_omitted(activation_module, tmp_path, monkeypatch):
     config_path = _config_dir(tmp_path)
     identities = _identities(activation_module, block=[(r"\becho\b", "Echo")])
     _write_record(
         activation_module,
         config_path,
-        _record(os.getpid(), start_token="linux:0"),
+        _record(4100005, start_token="linux:0"),
     )
+    monkeypatch.setattr(activation_module, "process_is_alive", lambda pid: True)
+    monkeypatch.setattr(activation_module, "process_start_info", lambda pid: ("linux:1", None))
 
     assert activation_module.classify_activation_records(config_path, identities) == []
 
@@ -441,8 +451,14 @@ def test_liveness_cross_family_token_is_unverified(activation_module, tmp_path):
     assert [record["state"] for record in classified] == ["unverified"]
 
 
-def test_out_of_range_pid_is_not_alive_and_ignored(activation_module, tmp_path):
-    """os.kill raises OverflowError for an impossible pid; info must not crash."""
+def test_out_of_range_pid_is_not_alive_and_ignored(activation_module, tmp_path, monkeypatch):
+    """An impossible pid raises OverflowError; info must not crash."""
+
+    def overflow(_pid, _signal):
+        raise OverflowError
+
+    monkeypatch.setattr(activation_module, "_signal_zero_supported", lambda: True)
+    monkeypatch.setattr(activation_module.os, "kill", overflow)
     assert activation_module.process_is_alive(2**40) is False
 
     config_path = _config_dir(tmp_path)
@@ -453,6 +469,8 @@ def test_out_of_range_pid_is_not_alive_and_ignored(activation_module, tmp_path):
 
 
 def test_permission_error_means_alive(activation_module, monkeypatch):
+    monkeypatch.setattr(activation_module, "_signal_zero_supported", lambda: True)
+
     def deny(_pid, _signal):
         raise PermissionError
 
@@ -461,10 +479,99 @@ def test_permission_error_means_alive(activation_module, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# Non-POSIX liveness (plan 074)
+# ---------------------------------------------------------------------------
+#
+# Windows can terminate the target for signal zero, so process probing is
+# unsupported there. A module-local seam stands in for the platform without
+# mutating global os.name, and both probes are forbidden during these tests.
+
+
+def _without_signal_probes(activation_module, monkeypatch):
+    """Declare the platform non-POSIX and forbid both process probes."""
+    monkeypatch.setattr(activation_module, "_signal_zero_supported", lambda: False, raising=False)
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("process probe ran without signal support")
+
+    monkeypatch.setattr(activation_module.os, "kill", forbidden)
+    monkeypatch.setattr(activation_module, "process_start_info", forbidden)
+
+
+def test_non_posix_direct_probe_is_unknown(activation_module, monkeypatch):
+    """Signal zero is never sent where it could terminate the target."""
+    _without_signal_probes(activation_module, monkeypatch)
+
+    assert activation_module.process_is_alive(os.getpid()) is None
+    # Invalid pids stay rejected: no process can have them, no probe needed.
+    assert activation_module.process_is_alive(0) is False
+    assert activation_module.process_is_alive(True) is False
+
+
+def test_non_posix_listing_marks_records_unverified(activation_module, tmp_path, monkeypatch):
+    config_path = _config_dir(tmp_path)
+    identities = _identities(activation_module, block=[(r"\becho\b", "Echo")])
+    _write_record(
+        activation_module,
+        config_path,
+        _record(
+            4100001,
+            revision=identities["revision"],
+            block_keys=identities["block_keys"],
+        ),
+    )
+    _without_signal_probes(activation_module, monkeypatch)
+
+    classified = activation_module.classify_activation_records(config_path, identities)
+
+    assert [record["state"] for record in classified] == ["unverified"]
+    assert activation_module.activation_exit_code(classified) == 2
+
+
+def _prune_directory(activation_module, directory_path):
+    """Run one prune pass over *directory_path* with nothing to keep."""
+    directory = activation_module._ActivationDirectory.open(directory_path)
+    assert directory is not None
+    with directory:
+        activation_module._prune_records(directory, keep="999999.json")
+
+
+def test_non_posix_old_records_survive_age_cleanup(activation_module, tmp_path, monkeypatch):
+    config_path = _config_dir(tmp_path)
+    directory = activation_module.activation_dir(config_path)
+    directory.mkdir()
+    old = directory / "4100002.json"
+    old.write_text(json.dumps(_record(4100002)), encoding="utf-8")
+    _age(old, 0)
+    _without_signal_probes(activation_module, monkeypatch)
+
+    _prune_directory(activation_module, directory)
+
+    assert old.exists()
+
+
+def test_non_posix_records_remain_subject_to_cap(activation_module, tmp_path, monkeypatch):
+    config_path = _config_dir(tmp_path)
+    directory = activation_module.activation_dir(config_path)
+    directory.mkdir()
+    monkeypatch.setattr(activation_module, "_MAX_RECORDS", 2)
+    for index in range(4):
+        entry = directory / f"{4100010 + index}.json"
+        entry.write_text(json.dumps(_record(4100010 + index)), encoding="utf-8")
+        _age(entry, index)
+    _without_signal_probes(activation_module, monkeypatch)
+
+    _prune_directory(activation_module, directory)
+
+    assert len(list(directory.glob("*.json"))) == 2
+
+
+# ---------------------------------------------------------------------------
 # Classification and exit codes
 # ---------------------------------------------------------------------------
 
 
+@_POSIX_ONLY
 def test_classification_counts_missing_and_extra(activation_module, tmp_path):
     config_path = _config_dir(tmp_path)
     disk = _identities(activation_module, block=[(r"\becho\b", "Echo")])
@@ -503,6 +610,7 @@ def test_activation_exit_codes(activation_module):
 # ---------------------------------------------------------------------------
 
 
+@_POSIX_ONLY
 def test_process_start_info_for_this_process(activation_module):
     token, started_at = activation_module.process_start_info(os.getpid())
     assert token
@@ -750,6 +858,7 @@ def _compact(pid: int, **overrides) -> dict:
 def _deterministic_writer(activation_module, monkeypatch) -> None:
     monkeypatch.setattr(activation_module, "_now_iso", lambda: "2026-12-21T00:00:00Z")
     monkeypatch.setattr(activation_module, "process_profile", lambda: "default")
+    monkeypatch.setattr(activation_module, "process_is_alive", lambda pid: True)
     monkeypatch.setattr(
         activation_module,
         "process_start_info",
@@ -893,6 +1002,7 @@ def test_activation_size_malformed_compact_is_rejected(activation_module, tmp_pa
     assert activation_module.read_activation_records(config_path) == []
 
 
+@_POSIX_ONLY
 def test_activation_size_compact_dead_record_is_pruned(activation_module, tmp_path):
     config_path = _config_dir(tmp_path)
     directory = activation_module.activation_dir(config_path)
